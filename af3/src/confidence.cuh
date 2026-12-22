@@ -144,6 +144,200 @@ __global__ void expectationTmChain64K(const float* __restrict__ logits, float* _
   tmOut[r] = weighted2 / total;
   tmChainOut[r] = hasChain ? (wChain / total) : 0.f;
 }
+
+// Fused Hopper WGMMA PAE head (--approx=2, REG:128 STACK:0, 50.7 KB SMEM, 2 CTAs/SM):
+// bf16 pair -> quad-lane LN -> resident 16 KB W_pae m64n64k16.f32.f16.f16 -> register softmax + PAE/TM/chainTM expectations.
+// Eliminates intermediate conf.ln and conf.logits [pairs, 64] HBM write/read traffic across all 5 samples.
+struct PaeFused90P {
+  const __nv_bfloat16* pair;
+  const half* wKm;           // [64][128] K-major f16 (ptc::kMajor(Wh(paeLogits), 128, 64))
+  const float* gm;
+  const float* bt;
+  const float* mask;
+  const float* centres;
+  const float* perBin;
+  const int* chainOf;
+  const float* tables;
+  float* paeOut;
+  float* tmOut;
+  float* tmChainOut;
+  size_t pairs;
+  int n;
+  int nc;
+};
+
+__global__ void __launch_bounds__(256, 2) paeFused90K(const __grid_constant__ PaeFused90P p) {
+#if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  using namespace tr90;
+  // SMEM: sW (16 KB) + sP[2] (32 KB) + sGm (512 B) + sBt (512 B) + sC (256 B) + sD (256 B) = 50,688 B
+  extern __shared__ __align__(1024) uint8_t paeSmem[];
+  uint8_t* sW = paeSmem;
+  uint8_t* sPAll = paeSmem + 16384;
+  float* sGm = reinterpret_cast<float*>(paeSmem + 49152);
+  float* sBt = sGm + 128;
+  float* sC  = sBt + 128;
+  float* sD  = sC + 64;
+
+  const int tid = threadIdx.x, cw = tid >> 7, t = tid & 127;
+  const int wiw = (t >> 5) & 3, lane = t & 31, g = lane >> 2, q = lane & 3;
+
+  // Load W_pae [64][128] f16 -> two 8 KB 128B-swizzled slabs (k=0..63 and k=64..127)
+#pragma unroll
+  for (int rep = 0; rep < 4; ++rep) {
+    const int i = tid + rep * 256; // 0..1023 uint4 = 16 KB
+    const uint32_t row = (uint32_t)(i >> 4), c16 = (uint32_t)(i & 15);
+    const uint32_t sl = c16 >> 3, col = (c16 & 7u) * 16u;
+    *reinterpret_cast<uint4*>(sW + sl * 8192u + swz(row, col)) = reinterpret_cast<const uint4*>(p.wKm)[i];
+  }
+  if (tid < 128) {
+    sGm[tid] = p.gm[tid];
+    sBt[tid] = p.bt[tid];
+    if (tid < 64) { sC[tid] = p.centres[tid]; sD[tid] = p.perBin[tid]; }
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  __syncthreads();
+
+  uint8_t* sP = sPAll + (size_t)cw * 16384u;
+  const uint32_t sPu = su(sP);
+  const uint64_t dw = desc(su(sW));
+  const bool pairs32 = p.pairs < (1ull << 32);
+  const uint32_t n32 = (uint32_t)p.n;
+
+  const size_t totalTiles = (p.pairs + 63u) >> 6;
+  const size_t stride = (size_t)gridDim.x * 2u;
+  for (size_t tile = (size_t)blockIdx.x * 2u + (size_t)cw; tile < totalTiles; tile += stride) {
+    const size_t rTile = tile << 6;
+    // Coalesced load of 64 rows x 128 bf16 (16 KB) into swizzled sP
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t idx = (uint32_t)(u * 128 + t);
+      const uint32_t row = idx >> 4, c16 = idx & 15u;
+      const uint32_t sl = c16 >> 3, col = (c16 & 7u) * 16u;
+      const size_t gr = rTile + (size_t)row;
+      const uint4 v = (gr < p.pairs) ? reinterpret_cast<const uint4*>(p.pair + gr * 128u)[c16] : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(sP + sl * 8192u + swz(row, col)) = v;
+    }
+    barSync(1 + cw);
+
+    // ldmatrix.x4 -> quad-lane LayerNorm -> f16 register fragments af[8][4]
+    uint32_t x0[16], x1[16];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t row = (uint32_t)(16 * wiw + (lane & 15));
+      const uint32_t col = (uint32_t)((u & 3) * 32 + (lane >> 4) * 16);
+      const uint32_t ptr = sPu + (uint32_t)(u >> 2) * 8192u + swz(row, col);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(x0[2 * u]), "=r"(x1[2 * u]), "=r"(x0[2 * u + 1]), "=r"(x1[2 * u + 1])
+                   : "r"(ptr) : "memory");
+    }
+    barSync(1 + cw);
+
+    float s0 = 0.f, s1 = 0.f, v0 = 0.f, v1 = 0.f;
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const float a0 = bflo(x0[nb]), a1 = bfhi(x0[nb]), b0 = bflo(x1[nb]), b1 = bfhi(x1[nb]);
+      s0 += a0 + a1; v0 = fmaf(a0, a0, fmaf(a1, a1, v0));
+      s1 += b0 + b1; v1 = fmaf(b0, b0, fmaf(b1, b1, v1));
+    }
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+    s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+    v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
+    v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+    const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
+    const float i0 = rsqrtf(fmaxf(fmaf(-m0, m0, v0 * (1.f / 128.f)), 0.f) + 1e-5f);
+    const float i1 = rsqrtf(fmaxf(fmaf(-m1, m1, v1 * (1.f / 128.f)), 0.f) + 1e-5f);
+    const float mi0 = -m0 * i0, mi1 = -m1 * i1;
+    uint32_t af[8][4];
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const int c = 8 * nb + 2 * q;
+      const float2 gm = *reinterpret_cast<const float2*>(sGm + c);
+      const float2 bt = *reinterpret_cast<const float2*>(sBt + c);
+      af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(fmaf(bflo(x0[nb]), i0, mi0), gm.x, bt.x), fmaf(fmaf(bfhi(x0[nb]), i0, mi0), gm.y, bt.y));
+      af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(fmaf(bflo(x1[nb]), i1, mi1), gm.x, bt.x), fmaf(fmaf(bfhi(x1[nb]), i1, mi1), gm.y, bt.y));
+    }
+    float acc[32];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    wgFence();
+    gout90::chainRS64(acc, af, dw);
+    wgCommit();
+    wgWait0();
+    fenceF(acc);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+
+    // Softmax + PAE / global TM / per-chain TM expectations directly in registers
+    auto reduceRow = [&](size_t row, int side) __attribute__((always_inline)) {
+      float mx = -INFINITY;
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb) {
+        mx = fmaxf(mx, acc[4 * nb + 2 * side]);
+        mx = fmaxf(mx, acc[4 * nb + 2 * side + 1]);
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+
+      const size_t safeR = (row < p.pairs) ? row : 0u;
+      int ca, cb;
+      if (pairs32) {
+        const uint32_t r32 = (uint32_t)safeR;
+        const uint32_t ri = r32 / n32;
+        ca = p.chainOf[ri];
+        cb = p.chainOf[r32 - ri * n32];
+      } else {
+        ca = p.chainOf[safeR / (size_t)p.n];
+        cb = p.chainOf[safeR % (size_t)p.n];
+      }
+      const bool hasChain = (ca >= 0 && cb >= 0);
+      const float* ct = hasChain ? (p.tables + ((size_t)ca * (size_t)p.nc + (size_t)cb) * 64u) : nullptr;
+
+      float total = 0.f, wPae = 0.f, wTm = 0.f, wCh = 0.f;
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb) {
+        const int b0 = 8 * nb + 2 * q;
+        const float p0 = expf(acc[4 * nb + 2 * side]     - mx);
+        const float p1 = expf(acc[4 * nb + 2 * side + 1] - mx);
+        total += p0 + p1;
+        wPae = fmaf(p0, sC[b0], fmaf(p1, sC[b0 + 1], wPae));
+        wTm  = fmaf(p0, sD[b0], fmaf(p1, sD[b0 + 1], wTm));
+        if (ct) {
+          const float2 t2 = __ldg(reinterpret_cast<const float2*>(ct + b0));
+          wCh = fmaf(p0, t2.x, fmaf(p1, t2.y, wCh));
+        }
+      }
+      total += __shfl_xor_sync(0xffffffffu, total, 1); total += __shfl_xor_sync(0xffffffffu, total, 2);
+      wPae  += __shfl_xor_sync(0xffffffffu, wPae, 1);  wPae  += __shfl_xor_sync(0xffffffffu, wPae, 2);
+      wTm   += __shfl_xor_sync(0xffffffffu, wTm, 1);   wTm   += __shfl_xor_sync(0xffffffffu, wTm, 2);
+      wCh   += __shfl_xor_sync(0xffffffffu, wCh, 1);   wCh   += __shfl_xor_sync(0xffffffffu, wCh, 2);
+
+      if (q == 0 && row < p.pairs) {
+        const float inv = 1.f / total;
+        p.paeOut[row] = wPae * inv * (p.mask ? p.mask[row] : 1.f);
+        p.tmOut[row]  = wTm * inv;
+        p.tmChainOut[row] = hasChain ? (wCh * inv) : 0.f;
+      }
+    };
+    const size_t rowA = rTile + (size_t)(16 * wiw + g);
+    reduceRow(rowA, 0);
+    reduceRow(rowA + 8u, 1);
+  }
+#endif
+}
+
+inline void launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
+                             const float* centres, const float* perBin, const int* chainOf, const float* tables,
+                             float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms) {
+#if LF_GIN90
+  PaeFused90P p{ reinterpret_cast<const __nv_bfloat16*>(pair), wKm, gm, bt, mask, centres, perBin, chainOf, tables,
+                 paeOut, tmOut, tmChainOut, pairs, n, nc };
+  constexpr size_t SMEM = 50688;
+  static LF_TLS bool ready = false;
+  if (!ready) { CK(cudaFuncSetAttribute(paeFused90K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+  const unsigned grid = (unsigned)std::min<size_t>((pairs + 127u) >> 7, (size_t)sms * 4u);
+  if (grid) paeFused90K<<<grid, 256, SMEM, STREAM>>>(p);
+#endif
+}
 // expectation over bins of softmax(logits) . centres, optionally symmetrised (logits[ij] + logits[ji])
 __global__ void expectationK(const float* logits, float* out, const float* mask, size_t rows, int bins,
                              const float* centres, int symmetricN, float scale,
@@ -910,13 +1104,34 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     ct = chainTmTables(M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"),
                        hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf");
   }
+  // chai-1's ipTM takes d0 from the tokens outside the anchor's chain (chai_lab/ranking/ptm.py): a term of its own
+  ChainTm co; float* tmOthers = nullptr;
+  if (M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) {
+    std::vector<float> seqBuf;
+    co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
+    tmOthers = scratch<float>("conf.tmOthers", pairs);
+  }
+  static const int paeFusedEnv = getenv("AF3_CONF_PAE_FUSED") ? atoi(getenv("AF3_CONF_PAE_FUSED")) : 1;
+  static const int paeSm90Sms = [] {
+    int dev = 0, maj = 0, sms = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    return (maj == 9) ? sms : 0;
+  }();
+  const bool usePaeFused = LF_GIN90 && confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 &&
+                           hopperKernels() && paeSm90Sms > 0 && lfmath::allowApprox2() &&
+                           !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                           C == 128 && NB == 64 && !tmOthers &&
+                           hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") &&
+                           !hasW(P + ".paeLogitsBias") && !hasW(P + ".paeInterLogits");
   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
   bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
   size_t rowsPer = chunked ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
-  float* ln = scratch<float>("conf.ln", rowsPer * C);
+  float* ln = (!needPde && usePaeFused) ? nullptr : scratch<float>("conf.ln", rowsPer * C);
   // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
   // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)
-  float* logits = scratch<float>("conf.logits", (chunked ? rowsPer : pairs) * NB);
+  float* logits = (!needPde && usePaeFused) ? nullptr : scratch<float>("conf.logits", (chunked ? rowsPer : pairs) * NB);
   ConfidenceOut out;
   // Only callers such as oracle comparisons and the sharded gather read PDE (H100A b5d5b28).
   float* pde = needPde ? scratch<float>("conf.pde", pairs) : nullptr;
@@ -950,20 +1165,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   };
   float* tmTerm = scratch<float>("conf.tmTerm", pairs);
   float* tmChain = scratch<float>("conf.tmChain", pairs);
-  // chai-1's ipTM takes d0 from the tokens outside the anchor's chain (chai_lab/ranking/ptm.py): a term of its own
-  ChainTm co; float* tmOthers = nullptr;
-  if (M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) {
-    std::vector<float> seqBuf;
-    co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
-    tmOthers = scratch<float>("conf.tmOthers", pairs);
-  }
   if (chunked) {
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
     // LN(z_ji)): one projection of the summed norms, its own chunk - the same logits up to rounding
     float* sym2 = needPde && !preSym ? scratch<float>("conf.symT", rowsPer * C) : nullptr;
     float* ln2 = needPde && !preSym ? scratch<float>("conf.ln2", rowsPer * C) : nullptr;
-    float* own = p16 ? scratch<float>("conf.own", rowsPer * C) : nullptr;
+    float* own = (p16 && (needPde || !usePaeFused)) ? scratch<float>("conf.own", rowsPer * C) : nullptr;
     auto ownRows = [&](size_t r0, size_t cnt) -> const float* {     // a chunk of the pair's rows, as f32
       if (!p16) return pair + r0 * C;
       ownRowsK<__nv_bfloat16><<<blocks(cnt * C), 256, 0, STREAM>>>(pair, own, r0, cnt, C);
@@ -994,7 +1202,12 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     const bool usePae16 = confOptOn && p16 && CONF_HALF && pae16Env > 0 && lfmath::allowApprox() &&
                           !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                           hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") && !hasW(P + ".paeInterLogits");
-    for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
+    if (usePaeFused) {
+      launchPaeFused90(pair, ptc::kMajor(Wh(P + ".paeLogits"), 128, 64),
+                       W(P + ".paeLogitsLnScale"), W(P + ".paeLogitsLnOffset"), pairMask,
+                       dCentres, dPerBin, ct.chainOf, ct.tables,
+                       pae, tmTerm, tmChain, pairs, n, ct.nc, paeSm90Sms);
+    } else for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       if (usePae16) {
         half* lnH = reinterpret_cast<half*>(ln);
