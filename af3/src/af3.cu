@@ -1327,7 +1327,8 @@ static int foldMain(int argc, char** argv) {
     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
-                        StructureScores ss; double score; std::future<StructureScores> scoring; };
+                        StructureScores ss; double score; std::future<StructureScores> scoring;
+                        ~SampleDone() { if (scoring.valid()) scoring.wait(); } };   // (fable #705: as std::async's future did)
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     static const bool confDeferOn = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
@@ -1388,27 +1389,44 @@ static int foldMain(int argc, char** argv) {
                            ctPtr, maxContactPtr);
         return;
       }
+      // (fable #705) while this sample's head runs: its structure's lines up to the B-factors, which wait for the head
+      const bool pool = matrixjson::hostPoolOn();
+      CifPrerender cifPre;
+      if (pool && haveOrder && cifTpl.ok && cifTpl.withB && cifPath(dp->path)) cifPre = cifPrerender(cifTpl, writtenCoordinates(dp->xk));
       confidenceWait(*slot);
-      // (a thread's start is ~70 us: below 256 tokens these three run where their results are asked for - the PAE's
-      // text in the file's thread, the two reductions in this one - and from 256 on threads of their own, now)
-      const auto ahead = n >= 256 ? std::launch::async : std::launch::deferred;
-      auto paeF = std::async(ahead, [slot, n] {
+      // (a thread's start is ~100 us: without the pool, below 256 tokens these three run where their results are asked
+      // for - the PAE's text in the file's thread, the two reductions in this one - and from 256 on threads of their
+      // own, now. With the pool they are a worker's at every size: a wake, not a start)
+      auto go = [&](auto&& f) {
+        return (pool || n >= 256) ? matrixjson::spawn(std::forward<decltype(f)>(f))
+                                  : std::async(std::launch::deferred, std::forward<decltype(f)>(f));
+      };
+      // (the futures and their guard first, so that no task is running unguarded if a later start throws)
+      std::future<std::vector<std::string>> paeF;
+      std::future<ptm::Chains> chainsF;
+      std::future<std::vector<double>> paeMinF;
+      matrixjson::WaitAll waitReductions(paeF, chainsF, paeMinF);
+      paeF = go([slot, n] {
         return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536));
       });
       // (the summary's chain scores and PAE minima: two n x n passes, 6 ms of 1,400 tokens' summary, from the head's
       // planes where they landed)
-      auto chainsF = std::async(ahead, [slot, n] { return confidencesChainScores(confidenceChainTerm(*slot), n); });
-      auto paeMinF = std::async(ahead, [slot, n] { return confidencesPaeMin(confidencePae(*slot), n); });
+      chainsF = go([slot, n] { return confidencesChainScores(confidenceChainTerm(*slot), n); });
+      paeMinF = go([slot, n] { return confidencesPaeMin(confidencePae(*slot), n); });
       confidenceFinishPlddt(*slot, dp->ck);
       auto confFile = [dp, n, dense, &contact, ctPtr, &paeF](const std::vector<size_t>& order) {
         writeConfidencesFile(dp->path, order, n, dense, dp->ck.plddt, contact, ctPtr, [&paeF] { return paeF.get(); });
       };
       std::future<void> fileF;
-      if (haveOrder) fileF = std::async(std::launch::async, [&confFile, &knownOrder] { confFile(knownOrder); });
+      matrixjson::WaitAll waitFile(fileF);
+      if (haveOrder) fileF = matrixjson::spawn([&confFile, &knownOrder] { confFile(knownOrder); });
       const bool templated = haveOrder && cifTpl.ok && cifPath(dp->path) && cifTpl.withB == (dp->ck.plddt.data() != nullptr);
-      auto structF = std::async(std::launch::async, [dp, templated, &cifTpl]() -> std::vector<size_t> {
+      std::future<std::vector<size_t>> structF;
+      matrixjson::WaitAll waitStructure(structF);
+      structF = matrixjson::spawn([dp, templated, &cifTpl, &cifPre]() -> std::vector<size_t> {
         if (!templated) return writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        writeCifTemplated(dp->path, cifTpl, writtenCoordinates(dp->xk), dp->ck.plddt.data());
+        if (cifPre.ok) writeCifPrerendered(dp->path, cifTpl, cifPre, dp->ck.plddt.data());
+        else writeCifTemplated(dp->path, cifTpl, writtenCoordinates(dp->xk), dp->ck.plddt.data());
         static const bool verify = getenv("AF3_CIF_VERIFY") && atoi(getenv("AF3_CIF_VERIFY"));
         if (verify) {
           auto slurp = [](const std::string& p) { std::string s; if (FILE* f = fopen(p.c_str(), "rb")) { char b[65536]; size_t g; while ((g = fread(b, 1, sizeof b, f)) > 0) s.append(b, g); fclose(f); } return s; };
@@ -1434,6 +1452,13 @@ static int foldMain(int argc, char** argv) {
         fprintf(stderr, "%s: the structure's record order is not the one its confidences were written in\n", dp->path.c_str()); lfExit(1);
       }
     };
+    // (fable #705: a pool task's future does not wait in its destructor. The samples' host work reads contact, the
+    // order, the mmCIF template and the slots - all declared above this guard, so on any way out of this scope it has
+    // ended before they go)
+    struct JoinHostWork {
+      std::vector<std::future<void>>& v;
+      ~JoinHostWork() { for (auto& w : v) if (w.valid()) w.wait(); }
+    } joinHostWork{hostWork};
     const bool shortHereAll = shortPair((size_t)t.n * t.n, t.C);
     const bool fastLaunchFirst = confFastOn && confDeferOn && !structural && shardedConf.empty() && !shortHereAll &&
                                  !(M.flag("trunk.dialect.chaiConfidence")) && cn > 0;
@@ -1459,7 +1484,7 @@ static int foldMain(int argc, char** argv) {
           // (the positions copied here, not in the scoring's thread: the sample's structure is written from them without
           // waiting for its scores)
           dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
-          dp->scoring = std::async(std::launch::async, [dp, &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
+          dp->scoring = matrixjson::spawn([dp, &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
           samplesFast[j] = std::move(d);
         }
         pdbTemplate();
@@ -1474,14 +1499,17 @@ static int foldMain(int argc, char** argv) {
         SampleDone* dp = samplesFast[k].get();
         done.push_back(std::move(samplesFast[k]));
         ConfDeferred* slot = &confSlots[k];
-        hostWork.push_back(std::async(std::launch::async, [dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
+        hostWork.push_back(matrixjson::spawn([dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
           sampleHost(dp, slot, contactText, contactTextPtr, maxContactPtr);
         }));
       };
       auto confStart = clock();
       // (the scoring started on its own thread while the first head is launched, not after it: at 200 tokens the five
       // heads take 6 ms and a sample's surface scan 5, so the last sample's scores were what the fold waited for)
-      auto scoringStarted = std::async(std::launch::async, startAllScoring);
+      hostWork.reserve(hostWork.size() + cn);      // (no growth, so no throw, between a sample's start and its future's place here)
+      std::future<void> scoringStarted;
+      matrixjson::WaitAll waitScoring(scoringStarted);       // (it reads samplesFast and this block's pointers)
+      scoringStarted = matrixjson::spawn(startAllScoring);
       for (int k = 0; k < (int)cn; ++k) {
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
         float* beta = pinBeta + (size_t)k * nD * 3;

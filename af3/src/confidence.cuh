@@ -1346,9 +1346,13 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
   auto chain = [&] { return std::vector<float>(d.pin + p, d.pin + 2 * p); };
   // (the planes' copies - 8 MB each at 1,400 tokens - beside the TM reduction where they are worth a thread; the TM
   // plane is read in place, not copied)
-  if (matrixjson::hostThreads(p, (size_t)1 << 18) > 1) {
-    auto planesDone = std::async(std::launch::async, planes);
-    auto chainDone = std::async(std::launch::async, chain);
+  // (fable #705: on pool workers, whose wake is a few us where a thread's start was ~100 - so from 256 tokens, not 724)
+  if (matrixjson::hostThreads(p, (size_t)1 << (matrixjson::hostPoolOn() ? 15 : 18)) > 1) {
+    std::future<void> planesDone;
+    std::future<std::vector<float>> chainDone;
+    matrixjson::WaitAll waitCopies(planesDone, chainDone);     // (they read d and out: waited for on every way out)
+    planesDone = matrixjson::spawn(planes);
+    chainDone = matrixjson::spawn(chain);
     confidenceTm(out, d.pin, {}, d.seqMask, d.n, d.hostSeq);
     out.tmTerm = chainDone.get();
     planesDone.get();

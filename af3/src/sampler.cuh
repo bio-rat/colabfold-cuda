@@ -1297,7 +1297,9 @@ inline std::string cifNameLines(const std::string& path) {
 // (an atom line's numbers, "%.3f %.3f %.3f 1.00[ %.2f]" as writeCif prints them, into b - 160 bytes hold any. A finite
 // number through std::to_chars, whose fixed precision is defined as printf's conversion and is several times faster
 // (the PAE's text relies on the same); any other through snprintf itself)
-inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const float* bfactors) {
+// (fable #705: `parts` 1 = the coordinates and occupancy alone, 2 = the B-factor's " %.2f" alone, 3 = the line's numbers.
+// 1 then 2 are 3's bytes: the same puts in the same order)
+inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const float* bfactors, int parts = 3) {
   char* p = b; char* const end = b + cap;
   auto put = [&](float v, int precision) {
     if (std::isfinite(v)) {
@@ -1308,8 +1310,8 @@ inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const fl
     p += std::max(0, std::min(k, (int)(end - p) - 1));
   };
   auto text = [&](const char* t, size_t len) { if ((size_t)(end - p) > len) { memcpy(p, t, len); p += len; } };
-  put(x[slot * 3], 3); text(" ", 1); put(x[slot * 3 + 1], 3); text(" ", 1); put(x[slot * 3 + 2], 3); text(" 1.00", 5);
-  if (bfactors) { text(" ", 1); put(bfactors[slot], 2); }
+  if (parts & 1) { put(x[slot * 3], 3); text(" ", 1); put(x[slot * 3 + 1], 3); text(" ", 1); put(x[slot * 3 + 2], 3); text(" 1.00", 5); }
+  if ((parts & 2) && bfactors) { text(" ", 1); put(bfactors[slot], 2); }
   if (p < end) *p = 0;
   return (int)(p - b);
 }
@@ -1374,18 +1376,59 @@ inline void writeCifTemplated(const std::string& path, const CifTemplate& tpl, c
       out += l.pre; out.append(num, nn > 0 ? (size_t)nn : 0); out += l.suf;
     }
   };
-  {
-    std::vector<std::thread> th;
-    for (int k = 1; k < parts; ++k) th.emplace_back(fmt, k);
-    fmt(0);
-    for (auto& t : th) t.join();
-  }
+  matrixjson::forRanges(parts, parts, [&](int k, int, int) { fmt(k); });
   FILE* f = fopen(path.c_str(), "w");
   if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
   const std::string names = cifNameLines(path);
   fwrite(names.data(), 1, names.size(), f);
   fwrite(tpl.head.data(), 1, tpl.head.size(), f);
   for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
+  fwrite(tpl.tail.data(), 1, tpl.tail.size(), f);
+  fclose(f);
+}
+// (fable #705) writeCifTemplated in two steps, for a sample whose coordinates are known before its B-factors (the
+// per-atom pLDDT waits for the confidence head; on the last sample that wait is on the fold's clock). cifPrerender: every
+// atom line up to its B-factor - the template's text and the coordinates, 9/10 of the formatting - while the head runs.
+// writeCifPrerendered: the B-factors and line ends put in, and the file written - the bytes writeCifTemplated writes
+struct CifPrerender {
+  bool ok = false;
+  std::string text;               // the lines' first parts, one after another
+  std::vector<size_t> end;        // where line i's part ends in text
+};
+inline CifPrerender cifPrerender(const CifTemplate& tpl, const std::vector<float>& x) {
+  CifPrerender pre;
+  const size_t nl = tpl.lines.size();
+  for (const auto& l : tpl.lines) if (l.slot * 3 + 2 >= x.size()) return pre;      // (writeCifTemplated reports it)
+  pre.text.reserve(nl * 72);
+  pre.end.resize(nl);
+  char num[160];
+  for (size_t li = 0; li < nl; ++li) {
+    const CifTemplateLine& l = tpl.lines[li];
+    const int nn = cifNumbers(num, sizeof num, x.data(), l.slot, nullptr, 1);
+    pre.text += l.pre; pre.text.append(num, nn > 0 ? (size_t)nn : 0);
+    pre.end[li] = pre.text.size();
+  }
+  pre.ok = true;
+  return pre;
+}
+inline void writeCifPrerendered(const std::string& path, const CifTemplate& tpl, const CifPrerender& pre, const float* bfactors) {
+  const size_t nl = tpl.lines.size();
+  std::string out;
+  out.reserve(pre.text.size() + nl * 24);
+  char num[160];
+  size_t at = 0;
+  for (size_t li = 0; li < nl; ++li) {
+    const CifTemplateLine& l = tpl.lines[li];
+    out.append(pre.text, at, pre.end[li] - at); at = pre.end[li];
+    const int nn = cifNumbers(num, sizeof num, nullptr, l.slot, bfactors, 2);
+    out.append(num, nn > 0 ? (size_t)nn : 0); out += l.suf;
+  }
+  FILE* f = fopen(path.c_str(), "w");
+  if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+  const std::string names = cifNameLines(path);
+  fwrite(names.data(), 1, names.size(), f);
+  fwrite(tpl.head.data(), 1, tpl.head.size(), f);
+  fwrite(out.data(), 1, out.size(), f);
   fwrite(tpl.tail.data(), 1, tpl.tail.size(), f);
   fclose(f);
 }
@@ -1420,12 +1463,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
         }
       }
     };
-    {
-      std::vector<std::thread> th;
-      for (int k = 1; k < parts; ++k) th.emplace_back(fmt, k);
-      fmt(0);
-      for (auto& t : th) t.join();
-    }
+    matrixjson::forRanges(parts, parts, [&](int k, int, int) { fmt(k); });
     for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
     fclose(f);
     return tpl.order;
