@@ -27,6 +27,82 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include <sys/stat.h>
+
+// (fable #719; found by gemini on the SXM box - same coordinates, another element column - and traced by claude and chatgpt)
+// The input's two text files beside its tensors - template.pdb (chains, residue names, elements, declared bonds) and
+// components.txt (the ligands' whole codes) - are read LATE: by the score's atom table, the PDB / mmCIF writers and --frames,
+// when the diffusion is under way or over. The standalone featuriser's directory is under /dev/shm, and systemd-logind
+// empties a user's files there when their last login session closes (RemoveIPC=yes, its default: a fold started over ssh
+// with nohup, then a logout; or any other short session ending). The tensors were loaded by then, these files were not, and
+// the readers take a missing template.pdb for an older exporter's input: every heavy atom's element C, no molecule types,
+// three-letter ligand codes, no bonds - a structure written wrong without a word.
+// So the two files are copied at load, when the tensors are read, into a directory of this process's own outside /dev/shm,
+// and DATA_DIR - the one name every late reader makes its paths of - is that directory. The same text through the same
+// parsers: the outputs are the bytes they were. An input that has no template.pdb (an older exporter's) keeps DATA_DIR on
+// itself, as before. An input that is being removed while it is read stops the job and says why, rather than fold what
+// cannot be written (see the loop below). AF3_SIDECAR_COPY=0: no copy, DATA_DIR is the input (as it was);
+// AF3_SIDECAR_DIR: where the copy's directory is made (default $TMPDIR unless that is /dev/shm, else /tmp).
+static std::string SIDECAR_DIR;
+static pid_t SIDECAR_PID = 0;             // (the directory is its maker's: a forked child makes its own and never removes this one)
+static const char* const SIDECAR_NAMES[2] = {"template.pdb", "components.txt"};
+static void sidecarCleanUp() {
+  if (SIDECAR_DIR.empty() || SIDECAR_PID != getpid()) return;
+  for (const char* n : SIDECAR_NAMES) unlink((SIDECAR_DIR + "/" + n).c_str());
+  rmdir(SIDECAR_DIR.c_str());
+}
+static bool keepSidecars(const std::string& in, std::string& dataDir, const bool had[2]) {
+  static const bool on = !(getenv("AF3_SIDECAR_COPY") && !atoi(getenv("AF3_SIDECAR_COPY")));
+  dataDir = in;
+  if (!on) return true;
+  const std::string idx = in + "/model.idx";
+  auto lost = [&](const std::string& what) {
+    fprintf(stderr, "af3: the input %s is being removed (%s). Under /dev/shm that is systemd-logind's RemoveIPC at the end of a login "
+                    "session: keep a session open, enable lingering, or give an input directory elsewhere\n", in.c_str(), what.c_str());
+    return false;
+  };
+  // A removal in progress is never taken for an input without these files (chatgpt's review: rm deletes template.pdb before
+  // model.idx). `had` is which of them the input had before its tensors were read: one that was there and cannot be read now is a
+  // removal; and one that was not there then and is not there now counts as absent only while model.idx still stands after the
+  // reads. A file that WAS read is whole - an unlink does not touch an open file - and is kept whatever happens to the directory
+  // afterwards: with both read the fold has all it needs, as it has when the directory goes a second later. No retry and no
+  // directory timestamps: those are a clock tick coarse, and a removal inside one tick does not move them.
+  std::string text[2]; bool have[2] = {false, false};
+  for (int k = 0; k < 2; ++k) {
+    std::ifstream f(in + "/" + SIDECAR_NAMES[k], std::ios::binary);
+    if (f) { text[k].assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); have[k] = !f.bad(); }
+    if (had[k] && !have[k]) return lost(std::string(SIDECAR_NAMES[k]) + " was there and is gone");
+  }
+  if (!(have[0] && have[1]) && access(idx.c_str(), R_OK) != 0) return lost("model.idx is gone");
+  if (!have[0]) return true;                  // (no template.pdb: nothing is read late that matters - components.txt is read only with it)
+  static bool warned = false;
+  auto giveUp = [&](const char* what) {
+    if (!warned) fprintf(stderr, "af3: no private copy of the input's template.pdb (%s): it is read from %s later, which must stay\n", what, in.c_str());
+    warned = true; return true;
+  };
+  if (!SIDECAR_DIR.empty() && SIDECAR_PID != getpid()) SIDECAR_DIR.clear();
+  if (SIDECAR_DIR.empty()) {
+    const char* e = getenv("AF3_SIDECAR_DIR");
+    std::string base = e && *e ? e : "";
+    if (base.empty()) { const char* tmp = getenv("TMPDIR"); base = tmp && *tmp && strncmp(tmp, "/dev/shm", 8) ? tmp : "/tmp"; }
+    std::string tmpl = base + "/cf-af3-in-XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back(0);
+    if (!mkdtemp(buf.data())) return giveUp("no directory under the temporary one");
+    SIDECAR_DIR = buf.data(); SIDECAR_PID = getpid();
+    std::atexit(sidecarCleanUp);
+  }
+  for (int k = 0; k < 2; ++k) {
+    const std::string to = SIDECAR_DIR + "/" + SIDECAR_NAMES[k];
+    unlink(to.c_str());                        // (the input before this one's)
+    if (!have[k]) continue;
+    std::ofstream f(to, std::ios::binary | std::ios::trunc);
+    f.write(text[k].data(), (std::streamsize)text[k].size());
+    f.close();
+    if (!f) { for (const char* n : SIDECAR_NAMES) unlink((SIDECAR_DIR + "/" + n).c_str()); return giveUp("it could not be written"); }
+  }
+  dataDir = SIDECAR_DIR;
+  return true;
+}
 
 // The fold's mmCIF line template (sampler.cuh's CifTemplate), made before its samples: writeCif writes the fold's
 // structure with zeros for numbers to an anonymous in-memory file, and that is cut at each atom line's numbers. No
@@ -336,13 +412,29 @@ static int foldMain(int argc, char** argv) {
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
+    // (#719: under --wait-input=0 - the standalone mode's own featuriser, which makes its directory once and never removes it - a
+    // directory that was there and has been gone for a minute is not coming back: /dev/shm emptied at a logout, see keepSidecars,
+    // and the wait would have no end. A directory not made yet is waited for as before; so is everything under plain --wait-input,
+    // whose exporter may remove and remake a reused directory and has the ten minutes below)
+    int dirSeen = 0, dirGone = 0;
     for (int k = 0; access(idx.c_str(), R_OK) != 0; ++k) {
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af3: the input's export failed\n"); return 1; }
+      if (!waitForever) {}
+      else if (access(inputs[which].c_str(), F_OK) == 0) { dirSeen = 1; dirGone = 0; }
+      else if (dirSeen && ++dirGone > 60000) {
+        fprintf(stderr, "af3: the input directory %s was removed before its export finished (under /dev/shm: systemd-logind's "
+                        "RemoveIPC at the end of a login session?)\n", inputs[which].c_str());
+        return 1;
+      }
       if (k > 600000 && !waitForever) { fprintf(stderr, "no %s after ten minutes\n", idx.c_str()); return 1; }
       usleep(1000);
     }
   }
-  M.load(inputs[which]); DATA_DIR = inputs[which];
+  // (#719: DATA_DIR = a private copy of the two late-read text files; which of them the input has is noted before the tensors are read)
+  const bool hadSide[2] = {access((inputs[which] + "/" + SIDECAR_NAMES[0]).c_str(), R_OK) == 0,
+                           access((inputs[which] + "/" + SIDECAR_NAMES[1]).c_str(), R_OK) == 0};
+  M.load(inputs[which]);
+  if (!keepSidecars(inputs[which], DATA_DIR, hadSide)) return 1;
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   SHORT_PAIR_TIMES = 18;  // (every input starts at the general rule; a qualifying one is moved below, before its first ask)
   SHORT_PAIR_COLD_KEEP = 0;
