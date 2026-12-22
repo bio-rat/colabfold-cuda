@@ -282,6 +282,42 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     // -10.8 ms SXM / -10.2 ms GH200. Only at the aligned stride: at ld == m they lost on the SXM)
     const int wantTile = tileEnv >= 0 ? tileEnv : np == 608 ? 30 : np == 400 ? 184 : (np == 800 && ld == 832) ? 29
                        : (np == 1008 && ld == 1024) ? 184 : (np == 1200 && ld == 1216) ? 201 : 0;
+    // (fable + claude #717, off-grid generality, not a score item: the widths BETWEEN the measured ones take the heuristic's first
+    // candidate, and next to 1,400 that is a coop tile: 1,376 and 1,392 tokens ran MORE milliseconds a contraction than 1,400.
+    // For 1008 < np < 1408 with no measured tile above, tile 201 (176x128_64x5, the tile 1,200 and 1,408 already run) is taken
+    // where the heuristic offers it among 16. That is asked in a request of its OWN: where 201 is not offered (1,120, 1,248,
+    // 1,296, 1,312 ...) or the list is off, the old request of 8 below runs untouched, so those widths keep their plan by
+    // construction and not by an assumption about how a 16-result list starts (chatgpt's review). np 1200 is left out: its
+    // aligned stride names its tile above, and at ld == m the tiles lost on the SXM (AF3_TRI16_LD=0; chatgpt + claude).
+    // The seven benchmark widths are not touched (named above or outside the range). Tile ids belong to a cuBLASLt build, so
+    // 201 is taken only on the two library versions it was mapped on - 12.8.4 (fable, GH200) and 13.1.1 (claude: same id, same
+    // shape); AF3_TC16_LT_OFFGRID=0 off, =2 on whatever the library (to map another version with --profile: the kernel names
+    // carry the tile shape), AF3_TC16_LT_SAY=1 prints the version and each width's pick once.
+    // Fold timer, trunk, 16a2 R10, 4 warm folds an arm, mirrored, cuBLASLt 13.1.1 (claude): 1,040 -0.86%, 1,184 level, 1,333
+    // +0.2%, 1,360 -0.93%, 1,376 -1.6%, 1,392 -1.5%; 12.8.4 (fable): 1,376 -1.1%, 1,392 -1.8%; H100 SXM
+    // (gemini): 1,376 -1.7%, 1,392 -1.6%. Bytes against the first candidate: equal on both GH200s at 1,344 / 1,376 / 1,392;
+    // on the SXM equal at 1,376 and against one of two reference runs at 1,392; the other, profiled, reference differed
+    // outside the coordinates. So: the same arithmetic, not a promise of the same bytes. The --profile overstates the gain
+    // (it said -11% a contraction at the last two).
+    // Ids 197 / 184 were mapped too and left out: 197 wins only on one card at 1,333, 184 loses 9.6% at 1,296)
+    static const int offEnv = getenv("AF3_TC16_LT_OFFGRID") ? atoi(getenv("AF3_TC16_LT_OFFGRID")) : 1;
+    static const bool sayEnv = getenv("AF3_TC16_LT_SAY") && atoi(getenv("AF3_TC16_LT_SAY"));
+    static const size_t ltVer = cublasLtGetVersion();
+    const bool offList = wantTile == 0 && tileEnv < 0 && np > 1008 && np < 1408 && np != 1200 &&
+                         (offEnv >= 2 || (offEnv == 1 && (ltVer == 120804 || ltVer == 130101)));
+    if (offList) {
+      cublasLtMatmulHeuristicResult_t res16[16]; int got16 = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, 16, res16, &got16) != CUBLAS_STATUS_SUCCESS) got16 = 0;
+      for (int i = 0; i < got16 && !pl.ok; ++i) {
+        if (res16[i].state != CUBLAS_STATUS_SUCCESS || res16[i].workspaceSize != 0) continue;
+        uint32_t tile = 0, splitk = 0; size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res16[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+            tile != 201u) continue;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res16[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+            splitk <= 1) { pl.algo = res16[i].algo; pl.ok = true; }
+      }
+    }
+    const bool offTook = pl.ok;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
     const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, wantTile ? 16 : 8, res, &got);
@@ -299,6 +335,12 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
         if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
             splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
       }
+    if (sayEnv) {
+      uint32_t tile = 0; size_t sz = 0;
+      if (pl.ok) cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+      fprintf(stderr, "tc16 cuBLASLt %zu: np %d ld %d -> %s tile %u%s\n", ltVer, np, ld, pl.ok ? "plan" : "no plan", tile,
+              offTook ? " (off-grid 201)" : offList ? " (off-grid: 201 not offered, old request)" : wantTile ? " (measured tile asked)" : "");
+    }
     it = plans.emplace(std::make_tuple(np, ld, cs, C), pl).first;
   }
   if (!it->second.ok) return false;

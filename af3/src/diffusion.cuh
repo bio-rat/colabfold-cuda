@@ -1432,7 +1432,7 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
 // gatedAddAdaLnBundledK bit-for-bit, with all 6 scale/shift loads hoisted (either before PDL_WAIT
 // when PRE_ALL=true, or batched before reduction when PRE_ALL=false) to prevent late-load serialization.
 template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT_BF16 = false, bool V8 = false, bool MB5 = false, bool E8X = false, bool FAST_A2 = false, bool ACT_F16 = false, bool SH_COND = false>
-__global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (MB5 ? 5 : 4))
+__global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : (SH_COND ? 8 : (MB5 ? 5 : 4)))
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
                   float e8 = 0.f, uint64_t aProp = 0, uint8_t* out8 = nullptr) {
@@ -2575,7 +2575,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                   const int m5 = 5 * period, smsSh = tri90::smCount();
                   const bool fp8Nw2 = (dgemm90::zy8N96(m5) == 2) || dgemm90::use522Ct(m5) ||
                                       (m5 > 1408 && (((m5 + 191) / 192) * 8 > smsSh) && (((m5 + 127) / 128) * 3 <= smsSh));
-                  const bool f16Nw2 = (period <= 4 * smsSh) || (period >= 10 * smsSh - 20);
+                  const bool f16Nw2 = (period <= 5 * smsSh) || (period >= 10 * smsSh - 20);
                   const bool shCond = DT_ACT_F16 && ((gaaShCondEnv >= 2) ||
                                       (gaaShCondEnv == 1 && (ADALN_X8 ? (gaaR72 && fp8Nw2) : f16Nw2)));
                   if (shCond) {
@@ -3870,7 +3870,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             } else if (qkvg8Mode == 6 && useO8 && tokV256 && heads == 16 && D == 48 && q8Tile == 0 && tk90::qk8R3Takes(n, NS, heads)) {
               uint8_t* qk8 = allocQk8();
               half* o16 = at(qkvg, 4 * Wd);
-              dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
+              if (qkv8Nw4 && grows > 1920 && grows <= 2048)
+                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              else
+                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
               static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
               if (qkExpandEnv > 0)
                 pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(B + ".qBias"), 1.f / QK8_S, (int)(qkExpandEnv > 1));

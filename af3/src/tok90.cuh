@@ -266,8 +266,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         gb[et] = QKV ? 0u : *reinterpret_cast<const uint32_t*>(Qs + BQ * D + (ql + 8) * D + e);
       }
     };
-    if constexpr (!SINGLE) loadGate();
-    if (!SINGLE && lane == 0) barArrive(qEmpty + (k & 1));
+    if constexpr (!SINGLE) {
+      loadGate();
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      __syncwarp();
+      if (lane == 0) barArrive(qEmpty + (k & 1));
+    }
     float o0[16], o1[8];
 #pragma unroll
     for (int i = 0; i < 16; ++i) o0[i] = 0.f;
@@ -9688,7 +9692,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     else                 go62(std::integral_constant<int, 64>{});
     return;
   }
-  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT == 22 && last > 48 && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
+  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && QT <= 22 && last > 48 && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
     const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
     p.items = heads * perH;
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));

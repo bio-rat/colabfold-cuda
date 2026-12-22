@@ -4108,7 +4108,7 @@ template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = fa
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert(NW == 1 || NW == 2 || NW == 3, "fp8ZeroYTileK NW");
+  static_assert(NW == 1 || NW == 2 || NW == 3 || NW == 4, "fp8ZeroYTileK NW");
   static_assert(BN == 96 || BN == 192 || BN == 256, "fp8ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -4133,9 +4133,12 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   auto loadA = [&](int s, int ch) {
     if constexpr (NW <= 2) {
       tma_load_2d(sA + s * AB, &p.tmX, bars + s, ch * BK, m0);
-    } else {
+    } else if constexpr (NW == 3) {
       tma_load_2d(sA + s * AB,           &p.tmX, bars + s, ch * BK, m0);
       tma_load_2d(sA + s * AB + 96 * BK, &p.tmX, bars + s, ch * BK, m0 + 96);
+    } else {
+      tma_load_2d(sA + s * AB,            &p.tmX, bars + s, ch * BK, m0);
+      tma_load_2d(sA + s * AB + 128 * BK, &p.tmX, bars + s, ch * BK, m0 + 128);
     }
   };
 
@@ -4166,7 +4169,13 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   float* sQb = reinterpret_cast<float*>(sm + ST * SB + 128);
   float2 qbPre = make_float2(0.f, 0.f);   // (float2: the original loads assume only 8-byte alignment of qBias)
   const bool qbStage = QK8 && p.qBias != nullptr && n0 < p.blkN && tid < BN / 2;
-  if constexpr (QK8) { if (qbStage) qbPre = __ldg(reinterpret_cast<const float2*>(p.qBias + n0) + tid); }
+  if constexpr (QK8) {
+    if (qbStage) {
+      qbPre = __ldg(reinterpret_cast<const float2*>(p.qBias + n0) + tid);
+      if constexpr (!LATE)
+        reinterpret_cast<float2*>(sQb)[tid] = make_float2(__fmul_rn(qbPre.x, p.qkS), __fmul_rn(qbPre.y, p.qkS));
+    }
+  }
   if constexpr (!LATE) {
     // (#643: this kernel's first global access is its output store, so its epilogue used to miss two constant-bank lines -
     //  the global-memory descriptor and the out / M / N / alpha line of the params - with the products done or in flight.
@@ -4184,9 +4193,12 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(smem_u32(sm) + (uint32_t)(ST * SB + 96)), "r"(t643) : "memory");
     }
   }
+  if constexpr (QK8 && !LATE) { __syncthreads(); }
   if constexpr (!LATE) { PDL_WAIT(); }
   PDL_TRIGGER();
-  if constexpr (QK8) { if (qbStage) reinterpret_cast<float2*>(sQb)[tid] = qbPre; }
+  if constexpr (QK8 && LATE) {
+    if (qbStage) reinterpret_cast<float2*>(sQb)[tid] = make_float2(__fmul_rn(qbPre.x, p.qkS), __fmul_rn(qbPre.y, p.qkS));
+  }
   if (tid == 0) {
     if (nch > 0) loadA(0, 0);
     if constexpr (NW > 1) {
@@ -4200,7 +4212,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       }
     }
   }
-  __syncthreads();
+  if constexpr (!(QK8 && !LATE)) { __syncthreads(); }
   if constexpr (NW == 1) {
     if (tid == 32) {
 #pragma unroll
@@ -4300,10 +4312,8 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
         const int ofs = head * 64 + d;
         float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = b0;
         if (isQ && p.qBias) {
-          const float2* qb = reinterpret_cast<const float2*>(sQb + (cc - n0));
-          const float2 v0 = qb[0], v1 = qb[1], v2 = qb[2], v3 = qb[3];
-          b0 = make_float4(__fmul_rn(v0.x, qs), __fmul_rn(v0.y, qs), __fmul_rn(v1.x, qs), __fmul_rn(v1.y, qs));
-          b1 = make_float4(__fmul_rn(v2.x, qs), __fmul_rn(v2.y, qs), __fmul_rn(v3.x, qs), __fmul_rn(v3.y, qs));
+          const float4* qb = reinterpret_cast<const float4*>(sQb + (cc - n0));
+          b0 = qb[0]; b1 = qb[1];
         }
 #pragma unroll
         for (int side = 0; side < 2; ++side) {
@@ -4399,7 +4409,7 @@ inline void launchFp8ZeroYTileBlk(const uint8_t* x8, const uint8_t* w8Perm32, ha
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
   p.warm = w8Perm32;
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
   for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
@@ -4419,7 +4429,7 @@ inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32,
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
   p.warm = w8Perm32;
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
   p.qk8 = qk8; p.qBias = qBias; p.qkS = qkS;
@@ -4437,7 +4447,7 @@ inline void launchFp8ZeroYTileBlkLate(const uint8_t* x8, const uint8_t* w8Perm32
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 2 ? 128 : 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N;
   for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];

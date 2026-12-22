@@ -285,6 +285,19 @@ inline bool blk32kRhAuto(int n) {
   if (last <= 32 || last > 48 || (qt1 % 4) == 1 || !lfmath::allowApprox2() || !approxExpAllowed()) return false;
   return pvHaccPlan(n, 4, 32, false, false).mode == 3;
 }
+// (claude #718, q704t / q705t / q707t) Off-grid 16-bit lengths with a short last key tile take the 4x3 form: 1..32 wide at 16 query
+// tiles (961-992, the SPLIT 4x4 body) and 1..16 wide at 4k + 2 (1,089-1,104 and 1,345-1,360: the 4x4 split ends in two triples a
+// head there, and the P8 pair items exist for LAST 64 / 32 only). GH200 16a2 R10 trunk, cuBLASLt 13.1.1, byte-identical: 968 -1.2%,
+// 976 -0.8%, 992 -1.1%, 1,104 -1.2%, 1,360 -1.1%. Not wider: the other tile counts are level at a last tile of 16 (1,168 +0.1%,
+// 1,232 +0.1%), and 33..48 loses (1,000 +0.9%, 1,008 +1.1%, 1,136 +0.4%, 1,200 +1.3%, 1,392 +0.9%). Level 2, mode 3 with
+// approximate exps only (measured there). One predicate for the dispatch and for both producers' layouts: 4x3 reads neither the
+// transposed bias (biasT16Takes) nor the packed Q (common.cuh q16PackedOn, never on at 16 query tiles). AF3_FL_SHORT16_4X3=0: 4x4
+inline bool short16To4x3(int n) {
+  static const bool on = !(getenv("AF3_FL_SHORT16_4X3") && !atoi(getenv("AF3_FL_SHORT16_4X3")));
+  const int last = (n - 1) % BK + 1, qt1 = (n + BQ - 1) / BQ;
+  if (!on || last > (qt1 == 16 ? 32 : 16) || n < 961 || n > 1408 || ((qt1 % 4) != 2 && qt1 != 16) || !lfmath::allowApprox2() || !approxExpAllowed()) return false;
+  return pvHaccPlan(n, 4, 32, false, false).mode == 3;
+}
 inline bool biasT16Takes(int n, int heads) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_S16_RH", "AF3_FL_LB", "AF3_FL_PV_HACC",
@@ -293,7 +306,7 @@ inline bool biasT16Takes(int n, int heads) {
     return true;
   }();
   if (!ok || !biasT16Env() || heads != 4) return false;
-  if (blk32kRhAuto(n)) return false;
+  if (blk32kRhAuto(n) || short16To4x3(n)) return false;
   const int qt1 = (n + BQ - 1) / BQ;
   if (n < 961 || n > flFastMax(false) || (qt1 % 4) == 1) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, 32, false, false);
@@ -7199,15 +7212,18 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
 #define AF3_PREB_NEXT 1   // (claude) streamRows8_4x4K PV8: the last tile of a step loads the next step's first bias tile early (PreB form)
 #endif
 // (claude, ChatGPT #154) 8-bit 4 rows x 4 query tiles: streamRows8_4x3K with a fourth tile, NST=3 (56 KiB stages)
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false>
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
-  constexpr int D = 32, NST = 3, QSLOTS = 1;
+  constexpr int D = 32, NST = 3, QSLOTS = QSL;
   // (fable, ChatGPT #477, mirroring Gemini's 16-bit P8: EXP_FMA == 26 is the EXP_FMA 24 kernel for QT = 4q + 2 with no triples - a group of
   //  EIGHT rows runs q quads on rows 0..3, q quads on rows 4..7 and ONE pair item of 8 rows x 2 query tiles: warpgroup wg takes query
   //  tile wg & 1 and rows 4 (wg >> 1) .. + 3 with the same BS8 quad loop. A pair stage holds bias 0 / 1, the second group's KV8P box in the
   //  place of bias 2 / 3 and that box's '|1' strip in a 2 KiB pad before the first group's box: 52 KiB a stage. Same arithmetic per
   //  (row, query tile, key tile) as the 4x4 + 4x3 mix: byte-identical output.)
+  // (#720, reported by @Danialgharaie: QSL == 2 keeps two Q slots, item k in slot k & 1, so an item's Q is requested while the item
+  //  before it still runs. V8T forms only: they have the 32 KiB to spare. Same arithmetic, byte-identical.)
+  static_assert(QSL == 1 || (QSL == 2 && V8T), "two Q slots need the V8T stage sizes");
   constexpr bool P8 = (EXP_FMA == 26);
   constexpr int EF = P8 ? 24 : EXP_FMA;
   static_assert(!P8 || (PV8 && V8T && !SPLIT), "P8 is a PV8 V8T form");
@@ -7247,7 +7263,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   constexpr bool MULTI_PROD = (EF == 24 && LAST == 64);
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, MULTI_PROD ? 2 : 1); barInit(empty + s, 16); }
-    barInit(qFull, 1); barInit(qEmpty, 16);
+    for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? (p.use195 ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && p.use246) ? 0x2c002c00u : 0x3c003c00u);
@@ -7477,21 +7493,23 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
       } else if (pt == 64) {
         int q0, row0, h; bool isPair;
-        const uint32_t qDst = su(smem) + O_Q;
+        const uint32_t qDst0 = su(smem) + O_Q;
         // (fable #664c: packed Q is read once, by this CTA only - first out of L2, so the re-read planes stay)
         const bool hintQ = qHintK;
         uint64_t polQ = 0; if (hintQ) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ));
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-          if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-          barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-          tma3H(hintQ, polQ, qDst,              &p.mq8, qFull, (qHpK ? 0 : h * D), q0,          row0 + h * qHpK);
-          tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ,     row0 + h * qHpK);
+          const int qs = QSLOTS == 2 ? (k & 1) : 0;
+          const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
+          if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
+          barExpect(qFull + qs, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
+          tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,          row0 + h * qHpK);
+          tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ,     row0 + h * qHpK);
           if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
-            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0,      row0 + 4 + h * qHpK);
-            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,      row0 + 4 + h * qHpK);
+            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
           } else {
-            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
-            if (!isPair) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
+            if (!isPair) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
           }
         }
       }
@@ -7504,20 +7522,22 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       };
       uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
-      const uint32_t qDst = su(smem) + O_Q;
+      const uint32_t qDst0 = su(smem) + O_Q;
       const bool hintQ1 = qHintK;   // (fable #664c, as in the multi-producer path)
       uint64_t polQ1 = 0; if (hintQ1) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ1));
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-        barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3H(hintQ1, polQ1, qDst,          &p.mq8, qFull, (qHpK ? 0 : h * D), q0,      row0 + h * qHpK);
-        tma3H(hintQ1, polQ1, qDst + Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ, row0 + h * qHpK);
+        const int qs = QSLOTS == 2 ? (k & 1) : 0;
+        const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
+        if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
+        barExpect(qFull + qs, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
+        tma3H(hintQ1, polQ1, qDst,          &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,      row0 + h * qHpK);
+        tma3H(hintQ1, polQ1, qDst + Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ, row0 + h * qHpK);
         if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
-          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0,      row0 + 4 + h * qHpK);
-          tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
+          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0,      row0 + 4 + h * qHpK);
+          tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
         } else {
-          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
-          if (!isPair) tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
+          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
+          if (!isPair) tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
         }
         const uint32_t stgBytes = P8 ? (uint32_t)(4 * BIAS_B + K_BLK) + V_TX   // (P8: 4 bias + one box, or 2 bias + two boxes - the same bytes)
                                     : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX;
@@ -7612,7 +7632,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + O_ONES) - v0Stage) << 12), 0);
   const uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
   constexpr uint64_t KD32_HI = ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62);
-  const uint64_t qd0 = desc32(q0Addr);   // (tile tq: + tq * Q_TILE / 16 in the address field)
+  const uint64_t qd0s = desc32(q0Addr);   // (tile tq: + tq * Q_TILE / 16 in the address field)
   constexpr bool BS8 = PV8 && V8T && (
 #if !defined(AF3_BS8) || AF3_BS8
     true
@@ -7620,7 +7640,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     false
 #endif
   );
-  const uint64_t qdBS0 = desc32(__shfl_sync(~0u, smBase + O_Q + (uint32_t)wg * (uint32_t)Q_TILE, 0));   // (BS8: [tq = wg][row])
+  const uint64_t qdBS0s = desc32(__shfl_sync(~0u, smBase + O_Q + (uint32_t)wg * (uint32_t)Q_TILE, 0));   // (BS8: [tq = wg][row])
   const uint32_t kdBS0 = (uint32_t)desc32(__shfl_sync(~0u, smBase + (uint32_t)KV0, 0));
   const uint32_t vBS0 = __shfl_sync(~0u, smBase + (uint32_t)(KV0 + K_BLK), 0);
   uint32_t u = 0;
@@ -7661,7 +7681,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   };
   int q0, row0, h; bool isPair;
   for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-    barWait(qFull, (uint32_t)(k & 1));
+    const int qs = QSLOTS == 2 ? (k & 1) : 0;
+    const uint64_t qSlotOff = QSLOTS == 2 ? (uint64_t)((uint32_t)__shfl_sync(~0u, qs, 0) * ((uint32_t)Q_TRIPLE >> 4)) : 0ull;   // (address field, 16 B units)
+    const uint64_t qd0 = qd0s + qSlotOff, qdBS0 = qdBS0s + qSlotOff;
+    barWait(qFull + qs, (uint32_t)((k / QSLOTS) & 1));
     // (P8 pair item: bias tile wg & 1, rows + 4 and the second box for warpgroups 2 / 3; packed and made warp-uniform here so isPair is
     //  dead across the key loop - Gemini's register note)
     const int bIdx = P8 ? __shfl_sync(~0u, isPair ? (wg & 1) : wg, 0) : wg;
@@ -8108,7 +8131,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           loadQK_Q(2, t, curS, curPh, carry, curW, curLast);
         }
         wgWait0(); fenceR(next); fenceR(carry); a1.fence();
-        if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
+        if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty + qs); }
         if constexpr (PV8 && AF3_PREB_NEXT && decltype(hasNext)::value && (LAST != 64 || !decltype(nxtLast)::value)) {
           const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
           const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
@@ -8178,7 +8201,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (lane == 0) barArrive(empty + curS);
           curS = nxtS; curPh = nxtPh;
         } else {
-          if (lane == 0) barArrive(qEmpty);
+          if (lane == 0) barArrive(qEmpty + qs);
           uint32_t ovf3 = 0u;
           softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovf3, v8BS(curS, 3), v8DescHi, p.pv8Th);
           ovfAll |= ovf3 >> 3;
@@ -8225,7 +8248,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           loadQK_Q(3, t, curS, curPh, next, curW, curLast);
         }
         wgWait0(); fenceR(carry); fenceR(next); a2.fence();
-        if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty); }
+        if constexpr (!decltype(hasNext)::value) { if (lane == 0) barArrive(qEmpty + qs); }
         if constexpr (PV8 && AF3_PREB_NEXT && decltype(hasNext)::value) {
           const int nxtS = (curS + 1 == NST) ? 0 : curS + 1;
           const uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0);
@@ -8264,6 +8287,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
 }
 
+// (#720) Two Q slots in the 8-bit 4x4 V8T kernel: by default for a tail of 33..48 keys from 1,089 to 1,408 tokens (one producer
+// warp; the 64-key tail has a warp for Q alone already). Same bytes. H100 SXM, R10 S5 T200, medians, warm folds: 1,200 tokens
+// 4,677.6 -> 4,670.2 ms (-8.45 paired, 7/8); 600 -2.5 (4/6), 800 +1.1, 1,000 -0.65, 1,400 +2.25 (1/8). GH200: level at 1,200 / 1,400.
+// AF3_FL8_QS2=1 every length, 0 never
+inline bool flQ8Slots2(int n, int lastKeys) {
+  static const int env = getenv("AF3_FL8_QS2") ? atoi(getenv("AF3_FL8_QS2")) : -1;
+  return env >= 0 ? env != 0 : (lastKeys == 48 && n >= 1089 && n <= 1408);
+}
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
@@ -8273,6 +8304,15 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 206848 + 8 * 8;
   constexpr size_t SMEM8T = 3 * 51200 + 2048 + 32768 + 8 * 8;   // (V8T: 188480)
+  constexpr size_t QS2_MORE = 32768 + 2 * 8;                    // (#720: the second Q slot and its two barriers: 221,264, P8 227,408)
+  auto launchQS = [&](auto oneSlot, auto twoSlots, size_t smem1, auto tag) {   // (tag: one ready flag a kernel pair)
+    const bool two = flQ8Slots2(ps.n, LAST);
+    auto kernel = two ? twoSlots : oneSlot;
+    const size_t smem = smem1 + (two ? QS2_MORE : 0);
+    static LF_TLS bool ready[2] = {false, false};
+    if (!ready[two]) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); ready[two] = true; }
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), smem, ps);
+  };
   auto goSplit = [&](auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, true, decltype(efTag)::value, true>;
     static LF_TLS bool ready = false;
@@ -8285,16 +8325,10 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       else if (mode == 3 && lfmath::allowApprox() && pv8Env() && ps.use195 && ps.outSc == 1.f) {   // (PV8, the split arm)
         if (ps.pv8t && ps.biasT) {
           ++V8T_LAUNCHES;
-          auto kernel = streamRows8_4x4K<LAST, true, 24, true, true, true, true>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
-          trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8T, ps);
+          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2>, SMEM8T, std::integral_constant<int, 0>{});
         } else if (ps.pv8t) {
           ++V8T_LAUNCHES;
-          auto kernel = streamRows8_4x4K<LAST, true, 24, true, true, true>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
-          trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8T, ps);
+          launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2>, SMEM8T, std::integral_constant<int, 4>{});
         } else {
         constexpr size_t SMEM8 = 207872 + 8 * 2560;
         auto kernel = streamRows8_4x4K<LAST, true, 24, true, true>;
@@ -8318,10 +8352,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       ps.items = ps.heads * (ps.rows / 8) * (2 * (qt1 / 4) + 1);
       ++V8T_LAUNCHES;
       auto launchP8 = [&](auto rhTag, auto btTag) {
-        auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); ready = true; }
-        trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_P8, ps);
+        launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 2>, SMEM_P8, std::integral_constant<int, 8 + (decltype(rhTag)::value ? 1 : 0) + (decltype(btTag)::value ? 2 : 0)>{});
       };
       if (useRh) { if (ps.biasT) launchP8(std::true_type{}, std::true_type{}); else launchP8(std::true_type{}, std::false_type{}); }
       else       { if (ps.biasT) launchP8(std::false_type{}, std::true_type{}); else launchP8(std::false_type{}, std::false_type{}); }
@@ -8339,18 +8370,12 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   auto goPv8 = [&](auto rhTag) {   // (PV8: #195's output scale 1 and V/256 producer; 207872 + 8 x 2560 B)
     if (ps.pv8t && ps.biasT) {
       ++V8T_LAUNCHES;
-      auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true>;
-      static LF_TLS bool ready = false;
-      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
-      trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8T, ps);
+      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 2>, SMEM8T, std::integral_constant<int, 12 + (decltype(rhTag)::value ? 1 : 0)>{});
       return;
     }
     if (ps.pv8t) {
       ++V8T_LAUNCHES;
-      auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true>;
-      static LF_TLS bool ready = false;
-      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
-      trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8T, ps);
+      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 2>, SMEM8T, std::integral_constant<int, 16 + (decltype(rhTag)::value ? 1 : 0)>{});
       return;
     }
     constexpr size_t SMEM8 = 207872 + 8 * 2560;
@@ -9501,7 +9526,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             // R2 S5 trunk, byte-identical: 1,088 -2.4%, 1,344 -3.1%, 960 -1.0%. Level 2 only, either env switch keeps the old choice)
             const bool avoid4x3L64 = last > 48 && fl4x3Env < 0 && fl4x4Env < 0 && use4x3_16 && pvHaccMode16 == 3 && approxExpAllowed() &&
                                      lfmath::allowApprox2();
-            const bool use4x4_16 = (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
+            const bool short4x3 = fl4x3Env < 0 && fl4x4Env < 0 && use4x3_16 && heads == 4 && pvHaccMode16 == 3 && short16To4x3(n);   // (claude #718)
+            const bool use4x4_16 = !short4x3 && (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
                                      fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600);
             if (qPacked && (!use4x4_16 || !p.qHp)) {
               fprintf(stderr, "flash90: 16b packed Q (AF3_Q16_PACKED) not taken at %d tokens (use4x4=%d qHp=%d)\n", n, (int)use4x4_16, p.qHp);

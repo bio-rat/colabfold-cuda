@@ -299,6 +299,9 @@ inline bool q16PackedOn(int n) {
     return true;
   }();
   const int qt1 = (n + 63) / 64;
+  // (claude #718: 4k + 2 query tiles with a last key tile of 1..16 run streamRows16_4x3K, which has no packed-Q reader: flash90.cuh
+  // short16To4x3. Excluded here by length alone, whatever the threshold override says)
+  if ((qt1 % 4) == 2 && (n - 1) % 64 < 16) return false;
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD && lo > 0 && n >= lo && n >= 1089 && n <= 1408 && n <= flFastMax(false) &&
          (n & 7) == 0 && (qt1 % 4) != 1 && qt1 != 16;
 }
