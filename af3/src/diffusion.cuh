@@ -2457,7 +2457,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     if (DT_ACT_F16 && !(v8 && gaaA2)) { fprintf(stderr, "DT_ACT_F16 requires W32K V8 FAST_A2 (e8)\n"); lfExit(1); }
                     static const int gaaShCondEnv = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : 1;
                     const int m5 = 5 * period, smsSh = tri90::smCount();
-                    const bool fp8Nw2 = (dgemm90::zy8N96(m5) == 2) || dgemm90::use522Ct(m5) ||
+                    const bool fp8Nw2 = (dgemm90::zy8N96(m5) == 2) ||
                                         (m5 > 1408 && (((m5 + 191) / 192) * 8 > smsSh) && (((m5 + 127) / 128) * 3 <= smsSh));
                     const bool shCond = DT_ACT_F16 && ((gaaShCondEnv >= 2) || (gaaShCondEnv == 1 && gaaR72 && fp8Nw2));
                     if (shCond) {
@@ -2573,9 +2573,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                   if (DT_ACT_F16 && !(v8 && gaaA2)) { fprintf(stderr, "DT_ACT_F16 requires W32K V8 FAST_A2 (f16)\n"); lfExit(1); }
                   static const int gaaShCondEnv = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : 1;
                   const int m5 = 5 * period, smsSh = tri90::smCount();
-                  const bool fp8Nw2 = (dgemm90::zy8N96(m5) == 2) || dgemm90::use522Ct(m5) ||
-                                      (m5 > 1408 && (((m5 + 191) / 192) * 8 > smsSh) && (((m5 + 127) / 128) * 3 <= smsSh));
-                  const bool f16Nw2 = (period <= 5 * smsSh) || (period >= 10 * smsSh - 20);
+                  const bool nw2Long = (m5 > 1408 && (((m5 + 191) / 192) * 8 > smsSh) && (((m5 + 127) / 128) * 3 <= smsSh));
+                  const bool fp8Nw2 = (dgemm90::zy8N96(m5) == 2) || nw2Long;
+                  const bool f16Nw2 = (period <= 4 * smsSh) || nw2Long || (((m5 + 191) / 192) * 3 > smsSh);
                   const bool shCond = DT_ACT_F16 && ((gaaShCondEnv >= 2) ||
                                       (gaaShCondEnv == 1 && (ADALN_X8 ? (gaaR72 && fp8Nw2) : f16Nw2)));
                   if (shCond) {
@@ -3867,11 +3867,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                   vtBlk = nullptr; vtBlkScale = 0.f;
                 }
               }
-            } else if (qkvg8Mode == 6 && useO8 && tokV256 && heads == 16 && D == 48 && q8Tile == 0 && tk90::qk8R3Takes(n, NS, heads)) {
+            } else if (qkvg8Mode == 6 && useO8 && tokV256 && heads == 16 && D == 48 &&
+                       ((q8Tile == 0 && tk90::qk8R3Takes(n, NS, heads)) ||
+                        ((q8Tile == 3 || q8Tile == 1) && tk90::qk8R4Takes(n, NS, heads)))) {
               uint8_t* qk8 = allocQk8();
               half* o16 = at(qkvg, 4 * Wd);
               static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
-              if (qkv8Nw4 && grows > 1920 && grows <= 2048)
+              if (q8Tile == 3)
+                dgemm90::launchFp8ZeroYTileBlkQk8<2, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              else if (q8Tile == 1)
+                dgemm90::launchFp8ZeroYTileBlkQk8<2, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
+              else if (qkv8Nw4 && grows > 1920 && grows <= 2048)
                 dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);
               else
                 dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(B + ".qBias"), QK8_S);

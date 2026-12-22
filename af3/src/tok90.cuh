@@ -606,6 +606,20 @@ inline bool qk8R3Takes(int n, int samples, int heads) {
   return tokUseR3_400(n, heads, (size_t)samples, sms) && tokS192ShortOn();
 #endif
 }
+inline int tokR4_128Env() { static const int v = getenv("AF3_TOK_R4_128") ? atoi(getenv("AF3_TOK_R4_128")) : 1; return v; }
+inline int tokW128Env()   { static const int v = getenv("AF3_TOK_W128") ? atoi(getenv("AF3_TOK_W128")) : 3; return v; }
+inline bool qk8R4On()     { static const bool on = !(getenv("AF3_QK8_200") && !atoi(getenv("AF3_QK8_200"))); return on; }
+inline bool qk8R4Takes(int n, int samples, int heads) {
+#ifdef LF_EF2_BUILD
+  (void)n; (void)samples; (void)heads;
+  return false;
+#else
+  if (!qk8R4On() || !hopperKernels()) return false;
+  const int sms = tokDeviceSms();
+  return tokUseR4_200(n, heads, (size_t)samples, sms) && tokS192ShortOn() && useTokShortApprox() &&
+         tokR4_128Env() > 0 && (tokW128Env() & 2) != 0;
+#endif
+}
 inline bool vt8Takes(int n, int samples, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)samples; (void)heads;
@@ -1946,15 +1960,17 @@ struct LayR400_128T {
   static constexpr int TAIL   = QK8 ? (3 * BIAS_T + 2 * KV_T) : (5 * BIAS_T + KV_T);   // 12,288 B (QK8) or 14,336 B (f16)
   static constexpr int OFF_T  = 3 * STAGE;                // 147,456 B (QK8) or 172,032 B (f16)
   static constexpr int QGS    = OFF_T + TAIL;             // 159,744 B (QK8) or 186,368 B (f16)
-  static constexpr int BARS   = QGS + 5 * KV_B;           // 190,464 B (QK8) or 217,088 B (f16)
-  static constexpr int BYTES  = BARS + 64;                // 190,528 B (QK8) or 217,152 B (f16) <= 232,448 B
+  static constexpr int GGS    = QK8 ? (QGS + 5 * 4096) : QGS; // 180,224 B (QK8 dedicated GGS) or 186,368 B (f16)
+  static constexpr int BARS   = GGS + 5 * KV_B;           // 210,944 B (QK8) or 217,088 B (f16)
+  static constexpr int BYTES  = BARS + 64;                // 211,008 B (QK8) or 217,152 B (f16) <= 232,448 B
   static constexpr int THREADS = 640;                     // 5 consumer WGs, 1 CTA/SM, 96 regs/t native
 };
 using LayR400_128 = LayR400_128T<false>;
 static_assert(LayR400_128T<false>::BYTES <= 232448 && LayR400_128T<true>::BYTES <= 232448, "tok90R400_128ctaK smem");
 static_assert(LayR400_128T<false>::STAGE % 1024 == 0 && LayR400_128T<false>::OFF_T % 1024 == 0 && LayR400_128T<false>::BIAS_T % 1024 == 0 &&
-              LayR400_128T<true>::STAGE % 1024 == 0 && LayR400_128T<true>::OFF_T % 1024 == 0 && LayR400_128T<true>::KV_T % 1024 == 0,
-              "tok90R400_128ctaK: SW128 K/V bases must be 1024-B aligned");
+              LayR400_128T<true>::STAGE % 1024 == 0 && LayR400_128T<true>::OFF_T % 1024 == 0 && LayR400_128T<true>::KV_T % 1024 == 0 &&
+              LayR400_128T<true>::QGS % 512 == 0,
+              "tok90R400_128ctaK: SW128 K/V and SW64 Q bases must be aligned");
 
 __host__ __device__ constexpr uint32_t r400PackA(int nB, int q0, int q1, int q2, int q3, int q4, int nS, int s0, int s1, int nAct) {
   return (uint32_t)nB | ((uint32_t)q0 << 3) | ((uint32_t)q1 << 6) | ((uint32_t)q2 << 9) |
@@ -2091,34 +2107,43 @@ __global__ void __launch_bounds__(LayR400_128T<QK8>::THREADS, 1) tok90R400_128ct
   PDL_WAIT(); PDL_TRIGGER();
   if (wg >= nAct) return;
 
-  if (tid == 0) {
-    if constexpr (QK8) {
+  auto syncAct = [&]() {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    if (nAct == 5) __syncthreads();
+    else asm volatile("bar.sync 1, %0;\n" :: "r"(nAct * 128) : "memory");
+  };
+  const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  uint32_t qa[QK8 ? 1 : 3][QK8 ? 1 : 4];
+  const uint32_t smBaseU = __shfl_sync(~0u, su(smem), 0);
+  const uint64_t dq0 = QK8 ? desc64(smBaseU + (uint32_t)(L::QGS + wg * 4096)) : 0ull, dq1 = dq0 + 2ull;
+  const uint32_t gSu = su(smem) + (uint32_t)(L::GGS + wg * KV_B);
+  if constexpr (QK8) {
+    // Dedicated L::QGS (20 KB) and L::GGS (30 KB) never collide: warps 0..2 (always < nAct since nAct >= 3)
+    // issue Q, stages 0..2, tail, and G immediately with zero startup syncAct() and zero RS-mode ldsm4x / qa regs.
+    if (tid == 0) {
       barExpect(qFull, (uint32_t)(nAct * 4096));
       for (int w = 0; w < nAct; ++w)
         tma3(su(smem) + (uint32_t)(L::QGS + w * 4096), &p.mq32, qFull, h * 64, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
-    } else {
+      issueTail(!bPre);
+    }
+    if (tid == 32) {
+      issueFull(0, 0, !bPre);
+      issueFull(2, 2, !bPre);
+    }
+    if (tid == 64) {
+      issueFull(1, 1, !bPre);
+      barExpect(qFull + 1, (uint32_t)(nAct * KV_B));
+      for (int w = 0; w < nAct; ++w)
+        tma3(su(smem) + (uint32_t)(L::GGS + w * KV_B), &p.mg, qFull + 1, 3 * Wd + h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
+    }
+  } else {
+    if (tid == 0) {
       barExpect(qFull, (uint32_t)(nAct * KV_B));
       for (int w = 0; w < nAct; ++w)
         tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull, h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
     }
-  }
-  if (tid == 32) {
-    issueFull(0, 0, !bPre);
-  }
-  if (tid == 64) {
-    issueFull(1, 1, !bPre);
-  }
-
-  const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  uint32_t qa[QK8 ? 2 : 3][4];
-  const uint32_t gSu = su(smem) + (uint32_t)(L::QGS + wg * KV_B);
-  if constexpr (QK8) {
-    barWait(qFull, 0);
-    const uint32_t qSu = su(smem) + (uint32_t)(L::QGS + wg * 4096);
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks)
-      ldsm4x(qa[ks], qSu + (uint32_t)(brow * 64 + (((2 * ks + bkb) ^ ((brow >> 1) & 3)) << 4)));
-  } else {
+    if (tid == 32) issueFull(0, 0, !bPre);
+    if (tid == 64) issueFull(1, 1, !bPre);
     float2 qbb[6];
 #pragma unroll
     for (int i = 0; i < 6; ++i)
@@ -2138,23 +2163,15 @@ __global__ void __launch_bounds__(LayR400_128T<QK8>::THREADS, 1) tok90R400_128ct
       qa[ks][0] = sc2(r4[0], qb0); qa[ks][1] = sc2(r4[1], qb0);
       qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
     }
-  }
-  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  auto syncAct = [&]() {
-    if (nAct == 5) __syncthreads();
-    else asm volatile("bar.sync 1, %0;\n" :: "r"(nAct * 128) : "memory");
-  };
-  syncAct();
-  if (tid == 0) {
-    issueFull(2, 2, !bPre);
-  }
-  if (tid == 32) {
-    barExpect(qFull + 1, (uint32_t)(nAct * KV_B));
-    for (int w = 0; w < nAct; ++w)
-      tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull + 1, 3 * Wd + h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
-  }
-  if (tid == 64) {
-    issueTail(!bPre);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    syncAct();
+    if (tid == 0) issueFull(2, 2, !bPre);
+    if (tid == 32) {
+      barExpect(qFull + 1, (uint32_t)(nAct * KV_B));
+      for (int w = 0; w < nAct; ++w)
+        tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull + 1, 3 * Wd + h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
+    }
+    if (tid == 64) issueTail(!bPre);
   }
 
   TokPvAcc<true, true> acc; acc.zero();
@@ -2162,7 +2179,7 @@ __global__ void __launch_bounds__(LayR400_128T<QK8>::THREADS, 1) tok90R400_128ct
   __half2 peaks = __float2half2_rn(-INFINITY), thresholdH{};
   uint32_t bFold = 0u, ovfBad = 0u;
 
-  auto loadAndQK = [&](auto& S, uint32_t st, int t) {
+  auto loadAndQK = [&](auto& S, uint32_t st, int t, auto waitQTag) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
     const uint32_t bS = st + (uint32_t)(myB * (compactT ? L::BIAS_T : BIAS_B));
@@ -2185,11 +2202,13 @@ __global__ void __launch_bounds__(LayR400_128T<QK8>::THREADS, 1) tok90R400_128ct
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
       }
     }
-    fenceR(S); wgFence();
+    fenceR(S);
+    if constexpr (QK8 && decltype(waitQTag)::value) barWait(qFull, 0);
+    wgFence();
     if constexpr (QK8) {
       const uint64_t dk = desc64(kS);
-      if constexpr (keys == 16) { fl90::mmaS8Tail(S, qa[0], dk); fl90::mmaS8Tail(S, qa[1], dk + 2ull); }
-      else                      { fl90::mmaS8(S, qa[0], dk);     fl90::mmaS8(S, qa[1], dk + 2ull); }
+      if constexpr (keys == 16) { fl90::mmaS8Tail_SS(S, dq0, dk); fl90::mmaS8Tail_SS(S, dq1, dk + 2ull); }
+      else                      { fl90::mmaS8_SS(S, dq0, dk);     fl90::mmaS8_SS(S, dq1, dk + 2ull); }
     } else {
       const uint64_t dk = desc128(kS);
       if constexpr (keys == 16) { mmaSTail(S, qa[0], dk); mmaSTail(S, qa[1], dk + 2ull); mmaSTail(S, qa[2], dk + 4ull); }
@@ -2210,33 +2229,33 @@ __global__ void __launch_bounds__(LayR400_128T<QK8>::THREADS, 1) tok90R400_128ct
   const uint32_t st0 = su(smem), st1 = st0 + (uint32_t)L::STAGE, st2 = st0 + (uint32_t)(2 * L::STAGE), stT = st0 + (uint32_t)L::OFF_T;
   uint32_t S0[16], S1[16];
 
-  barWait(full + 0, 0); loadAndQK(S0, st0, 0); wgWait0();
+  barWait(full + 0, 0); loadAndQK(S0, st0, 0, std::true_type{}); wgWait0();
   doPV(S0, st0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
 
-  barWait(full + 1, 0); loadAndQK(S1, st1, 1); wgWait1(); acc.fence(); syncAct();
+  barWait(full + 1, 0); loadAndQK(S1, st1, 1, std::false_type{}); wgWait1(); acc.fence(); syncAct();
   if (tid == 0) issueFull(3, 0, true);
   wgWait0();
   doPV(S1, st1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
-  barWait(full + 2, 0); loadAndQK(S0, st2, 2); wgWait1(); acc.fence(); syncAct();
+  barWait(full + 2, 0); loadAndQK(S0, st2, 2, std::false_type{}); wgWait1(); acc.fence(); syncAct();
   if (tid == 0) issueFull(4, 1, true);
   wgWait0();
   doPV(S0, st2, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
-  barWait(full + 0, 1); loadAndQK(S1, st0, 3); wgWait1(); acc.fence(); syncAct();
+  barWait(full + 0, 1); loadAndQK(S1, st0, 3, std::false_type{}); wgWait1(); acc.fence(); syncAct();
   if (tid == 0) issueFull(5, 2, true);
   wgWait0();
   doPV(S1, st0, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
-  barWait(full + 1, 1); loadAndQK(S0, st1, 4); wgWait0(); acc.fence();
+  barWait(full + 1, 1); loadAndQK(S0, st1, 4, std::false_type{}); wgWait0(); acc.fence();
   doPV(S0, st1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
-  barWait(full + 2, 1); loadAndQK(S1, st2, 5); wgWait0(); acc.fence();
+  barWait(full + 2, 1); loadAndQK(S1, st2, 5, std::false_type{}); wgWait0(); acc.fence();
   doPV(S1, st2, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
 
   barWait(full + 3, 0);
   uint32_t St[4];
-  loadAndQK(St, stT, 6); wgWait0(); acc.fence();
+  loadAndQK(St, stT, 6, std::false_type{}); wgWait0(); acc.fence();
   doPV(St, stT, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
 
   barWait(qFull + 1, 0);
@@ -2252,7 +2271,7 @@ __global__ void __launch_bounds__(LayR400_128T<QK8>::THREADS, 1) tok90R400_128ct
   tokCheckApproxOvf<true>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
   const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
   __syncwarp();
-  half* Ys = reinterpret_cast<half*>(smem + L::QGS + wg * KV_B) + (size_t)warp * 16 * D;
+  half* Ys = reinterpret_cast<half*>(smem + L::GGS + wg * KV_B) + (size_t)warp * 16 * D;
   if (p.halfEpi) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
 #pragma unroll
@@ -2375,13 +2394,14 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
         pt.mqT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides,
                            { 48u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
         TOK90_QK8_RAN = true;
-        static const bool tokR400_8 = getenv("AF3_TOK_R400_8") && atoi(getenv("AF3_TOK_R400_8")) != 0;
+        static const bool tokR400_8 = !(getenv("AF3_TOK_R400_8") && !atoi(getenv("AF3_TOK_R400_8")));
         if (tokR400_8 && !TOK90_VT8 && n > 384 && n <= 400 && heads == 16 && rows == 5 && tokDeviceSms() >= 128) {
           using L8 = LayR400_128T<true>;
           auto k8 = tok90R400_128ctaK<true, true>;
           static LF_TLS bool ready400_8 = false;
           if (!ready400_8) {
             CK(cudaFuncSetAttribute(k8, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L8::BYTES));
+            CK(cudaFuncSetAttribute(k8, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
             ready400_8 = true;
           }
           pdlLaunch(k8, dim3(16u, 8u, 1u), dim3(L8::THREADS), (size_t)L8::BYTES, pt);
@@ -2851,29 +2871,39 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
 //  reserved a row, 16-B chunk c of row r at chunk c ^ (r & 7), the two spare chunks untouched (patches/fable-tma96.cu), which is
 //  the layout an SW128 descriptor reads: QK takes the three K slices at +0 / +2 / +4, and PV is ONE m64n48 wgmma instead of
 //  n32 + n16. A tile then holds 8,192 B (tail 2,048 B) of shared memory for 6,144 (1,536) B of data.)
-template <bool W = false> struct LayR4_128T {
-  static constexpr int BIAS_T = BQ * 16 * 2;                     // 2,048 B
-  static constexpr int PL32_T = 16 * 32 * 2;                     // 1,024 B
-  static constexpr int PL16_T = 16 * 16 * 2;                     //   512 B
-  static constexpr int KV_T   = PL32_T + PL16_T;                 // 1,536 B of data in a tail K or V tile
-  static constexpr int KVP    = W ? 64 * 128 : KV_B;             // shared memory a K or V tile holds: 8,192 / 6,144 B
-  static constexpr int KVP_T  = W ? 16 * 128 : KV_T;             //                       the tail's: 2,048 / 1,536 B
-  static constexpr int STAGE  = 3 * BIAS_B + 2 * KVP;            // 36,864 B (>= BIAS_B + 4*KV_B = 32,768 B); W: 40,960 B
-  static constexpr int TAIL   = 3 * BIAS_T + 2 * KVP_T;          //  9,216 B (>= BIAS_T + 4*KV_T =  8,192 B); W: 10,240 B
-  static constexpr int OFF_T3 = 3 * STAGE;                       // 110,592 B
-  static constexpr int QGS    = OFF_T3 + TAIL;                   // 119,808 B
-  static constexpr int GGS    = QGS + 3 * KV_B;                  // 138,240 B
-  static constexpr int ONES   = GGS + 3 * KV_B;                  // 156,672 B
-  static constexpr int BARS   = ONES + 512;                      // 157,184 B
-  static constexpr int BYTES  = BARS + 6 * 8;                    // 157,232 B <= 232,448 B; W: 170,544 B
-  static constexpr int THREADS = 384;
+template <bool W = false, bool QK8 = false> struct LayR4_128T {
+  static constexpr int BIAS_T    = BQ * 16 * 2;                  // 2,048 B
+  static constexpr int PL32_T    = 16 * 32 * 2;                  // 1,024 B
+  static constexpr int PL16_T    = 16 * 16 * 2;                  //   512 B
+  static constexpr int KV_T      = PL32_T + PL16_T;              // 1,536 B of data in a tail K or V tile
+  static constexpr int K_SZ      = QK8 ? 4096 : (W ? 64 * 128 : KV_B);
+  static constexpr int V_SZ      = W ? 64 * 128 : KV_B;
+  static constexpr int KVP       = V_SZ;
+  static constexpr int KV_PAIR   = K_SZ + V_SZ;                  // 12,288 B (W && QK8 or !W) / 16,384 B (W && !QK8)
+  static constexpr int K_T       = QK8 ? 1024 : (W ? 16 * 128 : KV_T);
+  static constexpr int V_T       = W ? 16 * 128 : KV_T;
+  static constexpr int KVP_T     = V_T;
+  static constexpr int KV_PAIR_T = K_T + V_T;                    //  3,072 B (W && QK8 or !W) /  4,096 B (W && !QK8)
+  static constexpr int STAGE     = 3 * BIAS_B + KV_PAIR;         // 36,864 B (W && QK8 or !W); W && !QK8: 40,960 B
+  static constexpr int TAIL      = 3 * BIAS_T + KV_PAIR_T;       //  9,216 B (W && QK8 or !W); W && !QK8: 10,240 B
+  static constexpr int OFF_T3    = 3 * STAGE;                    // 110,592 B (W && QK8)
+  static constexpr int Q_SLOT    = QK8 ? 4096 : KV_B;
+  static constexpr int QGS       = OFF_T3 + TAIL;                // 119,808 B (W && QK8)
+  static constexpr int GGS       = QGS + 3 * Q_SLOT;             // 132,096 B (QK8) / 138,240 B (!QK8)
+  static constexpr int ONES      = GGS + 3 * KV_B;               // 150,528 B (QK8) / 156,672 B (!QK8)
+  static constexpr int BARS      = ONES + 512;                   // 151,040 B (QK8) / 157,184 B (!QK8)
+  static constexpr int BYTES     = BARS + 6 * 8;                 // 151,088 B (W && QK8) / 157,232 B (!W) / 170,544 B (W && !QK8)
+  static constexpr int THREADS   = 384;
 };
-using LayR4_128 = LayR4_128T<false>;
-static_assert(LayR4_128::BYTES <= 232448 && LayR4_128T<true>::BYTES <= 232448, "tok90R4_128ctaK smem");
-static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 1024 == 0 && (3 * LayR4_128T<true>::BIAS_T) % 1024 == 0,
-              "tok90R4_128ctaK: SW128 K / V tiles need 1,024-B aligned bases");
+using LayR4_128 = LayR4_128T<false, false>;
+static_assert(LayR4_128::BYTES <= 232448 && LayR4_128T<true>::BYTES <= 232448 && LayR4_128T<true, true>::BYTES <= 171008, "tok90R4_128ctaK smem");
+static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 1024 == 0 && (3 * LayR4_128T<true>::BIAS_T) % 1024 == 0 &&
+              LayR4_128T<true, true>::STAGE % 1024 == 0 && LayR4_128T<true, true>::OFF_T3 % 1024 == 0 &&
+              LayR4_128T<true, true>::KV_PAIR % 1024 == 0 && LayR4_128T<true, true>::KV_PAIR_T % 1024 == 0 &&
+              LayR4_128T<true, true>::QGS % 512 == 0,
+              "tok90R4_128ctaK: SW128 K / V tiles need 1,024-B aligned bases and SW64 Q/K need 512-B aligned bases");
 
-template <bool E8, int AP_MODE = 0, bool W128 = false>
+template <bool E8, int AP_MODE = 0, bool W128 = false, bool QK8 = false>
 __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const __grid_constant__ R2TailParams p) {
   constexpr bool APPROX = (AP_MODE > 0);
   constexpr bool S192 = (AP_MODE >= 2);
@@ -2881,7 +2911,8 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   constexpr bool PV_HACC = S192;
 #if LF_FL90
   static_assert(!W128 || AP_MODE == 0 || AP_MODE == 2, "tok90R4_128ctaK: the one-box K / V form is built for the plain and the S192 + ONES paths");
-  using L = LayR4_128T<W128>;
+  static_assert(!QK8 || (W128 && AP_MODE == 2), "tok90R4_128ctaK: QK8 requires W128 && AP_MODE == 2");
+  using L = LayR4_128T<W128, QK8>;
   constexpr int Wd = 16 * D;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -2908,10 +2939,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
         int rowV; uint32_t base;
         if (rr < 192) {
           rowV = rr & 63;
-          base = (uint32_t)((rr >> 6) * L::STAGE + (shareKV ? 3 * BIAS_B : BIAS_B + sv * 2 * L::KVP) + L::KVP);
+          base = (uint32_t)((rr >> 6) * L::STAGE + (shareKV ? 3 * BIAS_B : BIAS_B + sv * L::KV_PAIR) + L::K_SZ);
         } else {
           rowV = rr - 192;
-          base = (uint32_t)(L::OFF_T3 + (shareKV ? 3 * L::BIAS_T : L::BIAS_T + sv * 2 * L::KVP_T) + L::KVP_T);
+          base = (uint32_t)(L::OFF_T3 + (shareKV ? 3 * L::BIAS_T : L::BIAS_T + sv * L::KV_PAIR_T) + L::K_T);
         }
         *reinterpret_cast<uint4*>(smem + base + rowV * 128 + ((6 ^ (rowV & 7)) << 4)) = make_uint4(0x1c001c00u, 0x1c001c00u, 0x1c001c00u, 0x1c001c00u);
       }
@@ -2919,13 +2950,17 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
 
-  float2 qbb[6];
+  float2 qbb[QK8 ? 1 : 6];
+  if constexpr (!QK8) {
 #pragma unroll
-  for (int i = 0; i < 6; ++i)
-    qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
+    for (int i = 0; i < 6; ++i)
+      qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
+  }
 
-  const uint32_t fullStageBytes = shareKV ? (uint32_t)(3 * BIAS_B + 2 * KV_B) : (uint32_t)(BIAS_B + nAct * 2 * KV_B);
-  const uint32_t tailStageBytes = shareKV ? (uint32_t)(3 * L::BIAS_T + 2 * L::KV_T) : (uint32_t)(L::BIAS_T + nAct * 2 * L::KV_T);
+  constexpr int K_TX = QK8 ? 4096 : KV_B;
+  constexpr int KT_TX = QK8 ? 1024 : L::KV_T;
+  const uint32_t fullStageBytes = shareKV ? (uint32_t)(3 * BIAS_B + K_TX + KV_B) : (uint32_t)(BIAS_B + nAct * (K_TX + KV_B));
+  const uint32_t tailStageBytes = shareKV ? (uint32_t)(3 * L::BIAS_T + KT_TX + L::KV_T) : (uint32_t)(L::BIAS_T + nAct * (KT_TX + L::KV_T));
 
   auto issueFullKV = [&](int t, bool needBias) {
     const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
@@ -2941,7 +2976,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     }
     if (shareKV) {
       const uint32_t kv = st + 3 * BIAS_B;
-      if constexpr (W128) {
+      if constexpr (QK8) {
+        tma3(kv,           &p.mq32, full + t, 1024 + h * 64,  t * BK, blk);
+        tma3(kv + L::K_SZ, &p.mq,   full + t, 2 * Wd + h * D, t * BK, blk);
+      } else if constexpr (W128) {
         tma3(kv,          &p.mq32, full + t, Wd + h * D,     t * BK, blk);
         tma3(kv + L::KVP, &p.mq32, full + t, 2 * Wd + h * D, t * BK, blk);
       } else {
@@ -2952,8 +2990,11 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     } else {
       for (int s = 0; s < nAct; ++s) {
-        const uint32_t kv = st + BIAS_B + (uint32_t)(s * 2 * L::KVP);
-        if constexpr (W128) {
+        const uint32_t kv = st + BIAS_B + (uint32_t)(s * L::KV_PAIR);
+        if constexpr (QK8) {
+          tma3(kv,           &p.mq32, full + t, 1024 + h * 64,  t * BK, sBase + s);
+          tma3(kv + L::K_SZ, &p.mq,   full + t, 2 * Wd + h * D, t * BK, sBase + s);
+        } else if constexpr (W128) {
           tma3(kv,          &p.mq32, full + t, Wd + h * D,     t * BK, sBase + s);
           tma3(kv + L::KVP, &p.mq32, full + t, 2 * Wd + h * D, t * BK, sBase + s);
         } else {
@@ -2979,7 +3020,10 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     }
     if (shareKV) {
       const uint32_t kv = stT + 3 * L::BIAS_T;
-      if constexpr (W128) {
+      if constexpr (QK8) {
+        tma3(kv,          &p.mq32T, full + 3, 1024 + h * 64,  3 * BK, blk);
+        tma3(kv + L::K_T, &p.mqT,   full + 3, 2 * Wd + h * D, 3 * BK, blk);
+      } else if constexpr (W128) {
         tma3(kv,            &p.mq32T, full + 3, Wd + h * D,     3 * BK, blk);
         tma3(kv + L::KVP_T, &p.mq32T, full + 3, 2 * Wd + h * D, 3 * BK, blk);
       } else {
@@ -2990,8 +3034,11 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     } else {
       for (int s = 0; s < nAct; ++s) {
-        const uint32_t kv = stT + L::BIAS_T + (uint32_t)(s * 2 * L::KVP_T);
-        if constexpr (W128) {
+        const uint32_t kv = stT + L::BIAS_T + (uint32_t)(s * L::KV_PAIR_T);
+        if constexpr (QK8) {
+          tma3(kv,          &p.mq32T, full + 3, 1024 + h * 64,  3 * BK, sBase + s);
+          tma3(kv + L::K_T, &p.mqT,   full + 3, 2 * Wd + h * D, 3 * BK, sBase + s);
+        } else if constexpr (W128) {
           tma3(kv,            &p.mq32T, full + 3, Wd + h * D,     3 * BK, sBase + s);
           tma3(kv + L::KVP_T, &p.mq32T, full + 3, 2 * Wd + h * D, 3 * BK, sBase + s);
         } else {
@@ -3041,7 +3088,32 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   }
   __syncthreads();
   PDL_WAIT(); PDL_TRIGGER();
-  if constexpr (W128) {
+  if constexpr (QK8) {
+    if (wg >= nAct) return;
+    if ((tid & 127) == 0) {
+      barExpect(qFullW + wg, 4096u);
+      tma3(su(smem) + L::QGS + (uint32_t)(wg * 4096), &p.mq32, qFullW + wg, h * 64, q0, row);
+    }
+    if (tid == 32) {
+      issueFullKV(0, !bPre);
+      issueFullKV(1, !bPre);
+    }
+    if (tid == 64) {
+      issueFullKV(2, !bPre);
+      issueTailKV(!bPre);
+    }
+    if (tid == 96) {
+      barExpect(gFull, (uint32_t)(nAct * KV_B));
+      if (shareKV) {
+        tma3(su(smem) + L::GGS + 0 * KV_B, &p.mg, gFull, 3 * Wd + h * D, 0 * BQ, blk);
+        tma3(su(smem) + L::GGS + 1 * KV_B, &p.mg, gFull, 3 * Wd + h * D, 1 * BQ, blk);
+        tma3(su(smem) + L::GGS + 2 * KV_B, &p.mg, gFull, 3 * Wd + h * D, 3 * BQ, blk);
+      } else {
+        for (int s = 0; s < nAct; ++s)
+          tma3(su(smem) + L::GGS + s * KV_B, &p.mg, gFull, 3 * Wd + h * D, 2 * BQ, sBase + s);
+      }
+    }
+  } else if constexpr (W128) {
     if (wg >= nAct) return;
     if ((tid & 127) == 0) {
       barExpect(qFullW + wg, (uint32_t)KV_B);
@@ -3078,22 +3150,26 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   if (wg >= nAct) return;
   }
 
-  const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  barWait(W128 ? (qFullW + wg) : qFull, 0);
-  const uint32_t qSu = su(smem) + (uint32_t)(L::QGS + wg * KV_B);
-  uint32_t qa[3][4];
+  const uint32_t smBaseU = __shfl_sync(~0u, su(smem), 0);
+  const uint64_t dq0 = QK8 ? desc64(smBaseU + (uint32_t)(L::QGS + wg * 4096)) : 0ull, dq1 = dq0 + 2ull;
+  uint32_t qa[QK8 ? 1 : 3][QK8 ? 1 : 4];
+  if constexpr (!QK8) {
+    const float qs = p.scale * LOG2E;
+    barWait(W128 ? (qFullW + wg) : qFull, 0);
+    const uint32_t qSu = su(smem) + (uint32_t)(L::QGS + wg * KV_B);
 #pragma unroll
-  for (int ks = 0; ks < 3; ++ks) {
-    uint32_t r4[4];
-    ldsm4x(r4, qSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
-    const float2 qb0 = qbb[2 * ks], qb1 = qbb[2 * ks + 1];
-    auto sc2 = [&](uint32_t raw, float2 qb) -> uint32_t {
-      const float2 f = __half22float2(asH2(raw));
-      return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
-    };
-    qa[ks][0] = sc2(r4[0], qb0); qa[ks][1] = sc2(r4[1], qb0);
-    qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
+    for (int ks = 0; ks < 3; ++ks) {
+      uint32_t r4[4];
+      ldsm4x(r4, qSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
+      const float2 qb0 = qbb[2 * ks], qb1 = qbb[2 * ks + 1];
+      auto sc2 = [&](uint32_t raw, float2 qb) -> uint32_t {
+        const float2 f = __half22float2(asH2(raw));
+        return pack2((f.x + qb.x) * qs, (f.y + qb.y) * qs);
+      };
+      qa[ks][0] = sc2(r4[0], qb0); qa[ks][1] = sc2(r4[1], qb0);
+      qa[ks][2] = sc2(r4[2], qb1); qa[ks][3] = sc2(r4[3], qb1);
+    }
   }
 
   TokPvAcc<PV_HACC, ONES> acc; acc.zero();
@@ -3103,13 +3179,13 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   __half2 peaks = __float2half2_rn(-INFINITY), thresholdH{};
   uint32_t bFold = 0u, ovfBad = 0u;
 
-  auto loadAndQK = [&](auto& S, uint32_t st, int t) {
+  auto loadAndQK = [&](auto& S, uint32_t st, int t, auto waitQTag) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
     constexpr int B_SZ = compactT ? L::BIAS_T : BIAS_B;
-    constexpr int KV_SZ = compactT ? L::KVP_T : L::KVP;
+    constexpr int PAIR_SZ = compactT ? L::KV_PAIR_T : L::KV_PAIR;
     const uint32_t bS = shareKV ? (st + (uint32_t)(wg * B_SZ)) : st;
-    const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * 2 * KV_SZ));
+    const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * PAIR_SZ));
     if constexpr (compactT) {
       uint32_t r4[4];
       ldsm4x(r4, bS + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
@@ -3130,15 +3206,23 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
       }
     }
-    fenceR(S); wgFence();
-    const uint64_t dk64 = W128 ? desc128(kS) : desc64(kS);
-    if constexpr (W128) {
-      if constexpr (keys == 16) { mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], dk64 + 4ull); }
-      else                      { mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], dk64 + 4ull); }
-    } else if constexpr (keys == 16) {
-      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + L::PL32_T));
+    fenceR(S);
+    if constexpr (QK8 && decltype(waitQTag)::value) barWait(qFullW + wg, 0);
+    wgFence();
+    if constexpr (QK8) {
+      const uint64_t dk = desc64(kS);
+      if constexpr (keys == 16) { fl90::mmaS8Tail_SS(S, dq0, dk); fl90::mmaS8Tail_SS(S, dq1, dk + 2ull); }
+      else                      { fl90::mmaS8_SS(S, dq0, dk);     fl90::mmaS8_SS(S, dq1, dk + 2ull); }
     } else {
-      mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
+      const uint64_t dk64 = W128 ? desc128(kS) : desc64(kS);
+      if constexpr (W128) {
+        if constexpr (keys == 16) { mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], dk64 + 4ull); }
+        else                      { mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], dk64 + 4ull); }
+      } else if constexpr (keys == 16) {
+        mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + L::PL32_T));
+      } else {
+        mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
+      }
     }
     wgCommit();
   };
@@ -3221,10 +3305,11 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       constexpr int FIRST_M = decltype(firstTag)::value;
       constexpr bool compactT = (keys == 16);
       constexpr int B_SZ = compactT ? L::BIAS_T : BIAS_B;
-      constexpr int KV_SZ = compactT ? L::KVP_T : L::KVP;
+      constexpr int PAIR_SZ = compactT ? L::KV_PAIR_T : L::KV_PAIR;
+      constexpr int K_CUR = compactT ? L::K_T : L::K_SZ;
       fenceR(S);
-      const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * 2 * KV_SZ));
-      const uint32_t vS = kS + (uint32_t)KV_SZ;
+      const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * PAIR_SZ));
+      const uint32_t vS = kS + (uint32_t)K_CUR;
       const uint32_t v64Lo = (uint32_t)desc64(vS);
       const uint32_t v32 = vS + (compactT ? L::PL32_T : PL32);
       const uint32_t onesAddr = su(smem) + (uint32_t)L::ONES;
@@ -3242,15 +3327,15 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   const uint32_t st3 = st0 + (uint32_t)L::OFF_T3;
 
   uint32_t S0[16], S1[16];
-  if constexpr (W128) {
+  if constexpr (W128 && !QK8) {
     if (tid == 32) {
       issueFullKV(1, !bPre);
       issueFullKV(2, !bPre);
     }
   }
   barWait(full + 0, 0);
-  loadAndQK(S0, st0, 0);
-  if constexpr (W128) {
+  loadAndQK(S0, st0, 0, std::true_type{});
+  if constexpr (W128 && !QK8) {
     if (tid == 32) {
       issueTailKV(!bPre);
       barExpect(gFull, (uint32_t)(nAct * KV_B));
@@ -3268,20 +3353,20 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   if constexpr (S192) pvFromS192(S0, st0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
   else { softmaxAndScale(S0, 0); issuePVAndSumL(S0, st0); }
   barWait(full + 1, 0);
-  loadAndQK(S1, st1, 1);
+  loadAndQK(S1, st1, 1, std::false_type{});
   wgWait0();
   acc.fence();
   if constexpr (S192) pvFromS192(S1, st1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
   else { softmaxAndScale(S1, 1); issuePVAndSumL(S1, st1); }
   barWait(full + 2, 0);
-  loadAndQK(S0, st2, 2);
+  loadAndQK(S0, st2, 2, std::false_type{});
   wgWait0();
   acc.fence();
   if constexpr (S192) pvFromS192(S0, st2, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
   else { softmaxAndScale(S0, 2); issuePVAndSumL(S0, st2); }
   barWait(full + 3, 0);
   uint32_t S3[4];
-  loadAndQK(S3, st3, 3);
+  loadAndQK(S3, st3, 3, std::false_type{});
   wgWait0();
   acc.fence();
   const uint32_t gSu = su(smem) + (uint32_t)(L::GGS + wg * KV_B);
@@ -3409,7 +3494,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   const dim3 grid((unsigned)heads, (unsigned)rows, 1u);
   const bool useApprox = useTokShortApprox();
   const int apMode = !useApprox ? 0 : ((TOK90_V256 && tokS192ShortOn()) ? 2 : 1);
-  static const int r4_128 = getenv("AF3_TOK_R4_128") ? atoi(getenv("AF3_TOK_R4_128")) : 1;
+  const int r4_128 = tokR4_128Env();
   if (r4_128 > 0 && heads == 16 && rows == 5 && tokDeviceSms() >= 128) {
     const dim3 grid128((unsigned)heads, 8u, 1u);
     // (launched with 171,008 B although the kernel uses 157,232: that puts this one kernel of the 200-token block loop in the
@@ -3421,6 +3506,28 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     constexpr int smemStep196 = 167936 - 1024 + 4096;
     static_assert((int)LayR4_128::BYTES <= smemStep196 && smemStep196 <= 232448, "tok90R4_128ctaK launch smem");
     const size_t smem128 = step196 ? (size_t)smemStep196 : (size_t)LayR4_128::BYTES;
+    const int tokW128 = tokW128Env();   // bit 0: plain path, bit 1: S192 + ONES path
+    if (TOK90_QK8 && pt.e8 > 0.f && apMode == 2 && (tokW128 & 2)) {
+      static_assert((int)LayR4_128T<true, true>::BYTES <= smemStep196, "tok90R4_128ctaK QK8 launch smem");
+      R2TailParams pq = pt;
+      pq.mq32  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_QK8,
+                         { 2048ull, (uint64_t)n, rows }, { 2048ull, (uint64_t)n * 2048ull },
+                         { 64u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
+      pq.mq32T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_QK8,
+                         { 2048ull, (uint64_t)n, rows }, { 2048ull, (uint64_t)n * 2048ull },
+                         { 64u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
+      pq.mq    = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+      pq.mqT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+      TOK90_QK8_RAN = true;
+      auto kq = tok90R4_128ctaK<true, 2, true, true>;
+      static LF_TLS bool readyQk8 = false;
+      if (!readyQk8) {
+        CK(cudaFuncSetAttribute(kq, cudaFuncAttributeMaxDynamicSharedMemorySize, smemStep196));
+        readyQk8 = true;
+      }
+      pdlLaunch(kq, grid128, dim3(LayR4_128::THREADS), (size_t)smemStep196, pq);
+      return;
+    }
     auto go128 = [&](auto e8Tag, auto apTag) {
       constexpr bool E8 = decltype(e8Tag)::value;
       constexpr int AP = decltype(apTag)::value;
@@ -3433,7 +3540,6 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
       pdlLaunch(k, grid128, dim3(LayR4_128::THREADS), smem128, pt);
     };
     // (plain softmax path: K / V tiles as one 96-B SW128 box each. AF3_TOK_W128=0: the two-box form)
-    static const int tokW128 = getenv("AF3_TOK_W128") ? atoi(getenv("AF3_TOK_W128")) : 3;   // bit 0: plain path, bit 1: S192 + ONES path
     auto goW = [&](auto e8Tag, auto apTag) {
       constexpr bool E8 = decltype(e8Tag)::value;
       constexpr int AP = decltype(apTag)::value;
