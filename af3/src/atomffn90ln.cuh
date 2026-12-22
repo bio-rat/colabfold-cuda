@@ -199,9 +199,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
       }
     } else if constexpr (FAST64) {
       constexpr int NC = S5 ? 2 : 4;
-      const int idx0 = a0 + warp * 4;
-      const int pos0 = S5 ? (idx0 / 5) : 0;
+      const int idx0 = __shfl_sync(~0u, a0 + warp * 4, 0);
+      const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
       const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+      const bool wLive = S5 ? (idx0 < p.A) : false;
       auto dpOf  = [&](int r) { return S5 ? ((s0 + r >= 5) ? 1 : 0) : r; };
       auto posOf = [&](int r) { return S5 ? (pos0 + ((s0 + r >= 5) ? 1 : 0)) : 0; };
       auto rowOf = [&](int r) {
@@ -212,7 +213,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
           return idx0 + r;
         }
       };
-      auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+      auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (!S5) return arr[r];
@@ -485,18 +486,14 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
     const int col16 = lane & 15, sub = lane >> 4;
     if constexpr (S5 && !PRE_NORMED) {
-      // (ChatGPT #684: A = 5 q1 with q1 % 8 == 0, so rows of 8 are live or dead together: two tests, stores in groups of four)
+      if (__shfl_sync(~0u, a0 + wiw * 16, 0) < p.A) {
 #pragma unroll
-      for (int jg = 0; jg < 8; jg += 4) {
-        if (a0 + wiw * 16 + 2 * jg < p.A) {
-          uint4 v[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) { const int srow = wiw * 16 + 2 * (jg + j) + sub; v[j] = myOutU4[srow * 16 + (col16 ^ (srow & 7))]; }
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const int idx = a0 + wiw * 16 + 2 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
-            *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = v[j];
-          }
+        for (int j = 0; j < 8; ++j) {
+          const int srow = wiw * 16 + 2 * j + sub;
+          const unsigned uIdx = (unsigned)(a0 + srow);
+          const int pos = (int)(uIdx / 5u), samp = (int)uIdx - pos * 5;
+          const int row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
         }
       }
     } else {
@@ -504,7 +501,9 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
       for (int j = 0; j < 8; ++j) {
         const int srow = wiw * 16 + 2 * j + sub;
         const int idx = a0 + srow;
-        if (idx < p.A) *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        if (idx < p.A) {
+          *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
       }
     }
   } else {
@@ -606,9 +605,10 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
       }
     } else if constexpr (FAST64) {
       constexpr int NC = S5 ? 2 : 4;
-      const int idx0 = a0 + warp * 4;
-      const int pos0 = S5 ? (idx0 / 5) : 0;
+      const int idx0 = __shfl_sync(~0u, a0 + warp * 4, 0);
+      const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
       const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+      const bool wLive = S5 ? (idx0 < p.A) : false;
       auto dpOf  = [&](int r) { return S5 ? ((s0 + r >= 5) ? 1 : 0) : r; };
       auto posOf = [&](int r) { return S5 ? (pos0 + ((s0 + r >= 5) ? 1 : 0)) : 0; };
       auto rowOf = [&](int r) {
@@ -619,7 +619,7 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
           return idx0 + r;
         }
       };
-      auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+      auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (!S5) return arr[r];
@@ -927,18 +927,14 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
     const int col16 = lane & 15, sub = lane >> 4;
     if constexpr (S5 && !PRE_NORMED) {
-      // (ChatGPT #684: A = 5 q1 with q1 % 8 == 0, so rows of 8 are live or dead together: two tests, stores in groups of four)
+      if (__shfl_sync(~0u, a0 + wiw * 16, 0) < p.A) {
 #pragma unroll
-      for (int jg = 0; jg < 8; jg += 4) {
-        if (a0 + wiw * 16 + 2 * jg < p.A) {
-          uint4 v[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) { const int srow = wiw * 16 + 2 * (jg + j) + sub; v[j] = myOutU4[srow * 16 + (col16 ^ (srow & 7))]; }
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const int idx = a0 + wiw * 16 + 2 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
-            *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = v[j];
-          }
+        for (int j = 0; j < 8; ++j) {
+          const int srow = wiw * 16 + 2 * j + sub;
+          const unsigned uIdx = (unsigned)(a0 + srow);
+          const int pos = (int)(uIdx / 5u), samp = (int)uIdx - pos * 5;
+          const int row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
         }
       }
     } else {
@@ -946,7 +942,9 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
       for (int j = 0; j < 8; ++j) {
         const int srow = wiw * 16 + 2 * j + sub;
         const int idx = a0 + srow;
-        if (idx < p.A) *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        if (idx < p.A) {
+          *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
       }
     }
   } else {
@@ -1037,9 +1035,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
 
   constexpr int NC = S5 ? 3 : 8;
-  const int idx0 = a0 + cwarp * 8;
-  const int pos0 = S5 ? (idx0 / 5) : 0;
+  const int idx0 = __shfl_sync(~0u, a0 + cwarp * 8, 0);
+  const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
   const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+  const bool wLive = S5 ? (idx0 < p.A) : false;
   auto dpOf = [&](int r) {
     if constexpr (S5) {
       const int off = s0 + r;
@@ -1057,7 +1056,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -1600,8 +1599,6 @@ struct LnQParams : LnParams {
 // as slots 1, 2, 3 are drained. Same arithmetic, the same rounding points and the same stores as the two kernels.
 template <bool ACT16_IN>
 __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant__ LnQParams p) {
-  // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
-  constexpr bool HAS_OUT = false, HAS_ACT16 = false;
 #if LF_TRI90
   constexpr bool UP = false, HAS_TR2 = true, FAST64 = true, S5 = true, G306B = true, COND16 = true, ACT16_OUT = true;
   constexpr int QW_O = SX_B + affn90::STG_B + 16384;      // (80 KiB: the Q weights, then gate, K, V, 32 KiB each)
@@ -1681,9 +1678,10 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
 
   constexpr int NC = S5 ? 3 : 8;
-  const int idx0 = a0 + cwarp * 8;
-  const int pos0 = S5 ? (idx0 / 5) : 0;
+  const int idx0 = __shfl_sync(~0u, a0 + cwarp * 8, 0);
+  const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
   const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+  const bool wLive = S5 ? (idx0 < p.A) : false;
   auto dpOf = [&](int r) {
     if constexpr (S5) {
       const int off = s0 + r;
@@ -1701,7 +1699,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -1831,7 +1829,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
           const float4 dv = u2f4(sAttU2[srow * 32 + (lane ^ (srow & 7))]);
           const float4 gv = COND16 ? u2f4h(selF(gPre16, rTag)) : selF(gPre, rTag);
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-          if (HAS_OUT) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
+          if (p.out) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
           else       aReg[r] = v;
         }
         vc[r] = v;
@@ -1926,7 +1924,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
         const float4 dv = u2f4(y8[r]);
         const float4 gv = COND16 ? u2f4h(selF(gPre16, rTag)) : selF(gPre, rTag);
         v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-        if (HAS_OUT) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
+        if (p.out) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
         else       aReg[r] = v;
       }
       vc[r] = v;
@@ -2126,7 +2124,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
   }
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
   if constexpr (FAST64) {
-    if (!HAS_OUT) {
+    if (!p.out) {
       float4 tg3[(S5 && !COND16) ? 3 : 1]; uint2 tg3_16[(S5 && COND16) ? 3 : 1]; float pm3[S5 ? 3 : 1];
       if constexpr (S5) {
 #pragma unroll
@@ -2178,7 +2176,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
           } else {
             reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
           }
-          if (HAS_ACT16) {
+          if (p.act16Out) {
             const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
             reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
                 make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
@@ -2271,18 +2269,14 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
           half* dstBase = (sl & 2) ? p.kv : p.qg;
           const int colOff = (sl & 1) * 128;
           const int col16 = lane & 15, sub2 = lane >> 4;
-          // (ChatGPT #684: A = 5 q1 with q1 % 8 == 0, so rows of 8 are live or dead together: two tests, stores in groups of four)
+          if (__shfl_sync(~0u, a0 + wiw * 16, 0) < p.A) {
 #pragma unroll
-          for (int jg = 0; jg < 8; jg += 4) {
-            if (a0 + wiw * 16 + 2 * jg < p.A) {
-              uint4 v[4];
-#pragma unroll
-              for (int j = 0; j < 4; ++j) { const int srow = wiw * 16 + 2 * (jg + j) + sub2; v[j] = myOutU4[srow * 16 + (col16 ^ (srow & 7))]; }
-#pragma unroll
-              for (int j = 0; j < 4; ++j) {
-                const int idx = a0 + wiw * 16 + 2 * (jg + j) + sub2, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
-                *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = v[j];
-              }
+            for (int jj = 0; jj < 8; ++jj) {
+              const int srow = wiw * 16 + 2 * jj + sub2;
+              const unsigned uIdx = (unsigned)(a0 + srow);
+              const int pos = (int)(uIdx / 5u), samp = (int)uIdx - pos * 5;
+              const int row = samp * p.q1 + pos;
+              *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
             }
           }
         }
@@ -2309,7 +2303,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
     if (row < p.A) {
       const float4 o0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
       const float4 o1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
-      if (HAS_OUT) {
+      if (p.out) {
         const __half2 q0 = __floats2half2_rn(o0.x + o1.x, o0.y + o1.y), q1 = __floats2half2_rn(o0.z + o1.z, o0.w + o1.w);
         reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
@@ -2330,7 +2324,7 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
           xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
         }
         reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-        if (HAS_ACT16) {
+        if (p.act16Out) {
           const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
           reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
               make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
@@ -2442,9 +2436,10 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
 
   constexpr int NC = S5 ? 3 : 8;
-  const int idx0 = a0 + cwarp * 8;
-  const int pos0 = S5 ? (idx0 / 5) : 0;
+  const int idx0 = __shfl_sync(~0u, a0 + cwarp * 8, 0);
+  const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
   const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+  const bool wLive = S5 ? (idx0 < p.A) : false;
   auto dpOf = [&](int r) {
     if constexpr (S5) {
       const int off = s0 + r;
@@ -2462,7 +2457,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -2906,12 +2901,13 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     } else {
       // eight sample-fastest rows a warp: at most three positions (the third only when s0 >= 3)
       constexpr int NC = 3;
-      const int idx0 = a0 + warp * 8;
-      const int pos0 = idx0 / 5;
+      const int idx0 = __shfl_sync(~0u, a0 + warp * 8, 0);
+      const int pos0 = (int)((unsigned)idx0 / 5u);
       const int s0   = idx0 - pos0 * 5;
+      const bool wLive = (idx0 < p.A);
       auto dpOf  = [&](int r) { const int off = s0 + r; return (off >= 10) ? 2 : (off >= 5) ? 1 : 0; };
       auto rowOf = [&](int r) { const int off = s0 + r, dp = (off >= 10) ? 2 : (off >= 5) ? 1 : 0, samp = off - dp * 5; return samp * p.q1 + pos0 + dp; };
-      auto liveOf = [&](int) { return idx0 < p.A; };
+      auto liveOf = [&](int r) { (void)r; return wLive; };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (r % 5 == 0) return arr[r / 5];
@@ -3101,18 +3097,14 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     __syncwarp();
     const int col16 = lane & 15, sub = lane >> 4;
     if constexpr (S5) {
-      // (ChatGPT #684: A = 5 q1 with q1 % 8 == 0, so rows of 8 are live or dead together: two tests, stores in groups of four)
+      if (__shfl_sync(~0u, a0 + wiw * 16, 0) < p.A) {
 #pragma unroll
-      for (int jg = 0; jg < 8; jg += 4) {
-        if (a0 + wiw * 16 + 2 * jg < p.A) {
-          uint4 v[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) { const int srow = wiw * 16 + 2 * (jg + j) + sub; v[j] = myOutU4[srow * 16 + (col16 ^ (srow & 7))]; }
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const int idx = a0 + wiw * 16 + 2 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
-            *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = v[j];
-          }
+        for (int j = 0; j < 8; ++j) {
+          const int srow = wiw * 16 + 2 * j + sub;
+          const unsigned uIdx = (unsigned)(a0 + srow);
+          const int pos = (int)(uIdx / 5u), samp = (int)uIdx - pos * 5;
+          const int row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
         }
       }
     } else {
@@ -3120,7 +3112,9 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
       for (int j = 0; j < 8; ++j) {
         const int srow = wiw * 16 + 2 * j + sub;
         const int idx = a0 + srow;
-        if (idx < p.A) *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        if (idx < p.A) {
+          *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
       }
     }
   };
@@ -3205,12 +3199,13 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     } else {
       // eight sample-fastest rows a warp: at most three positions (the third only when s0 >= 3)
       constexpr int NC = 3;
-      const int idx0 = a0 + warp * 8;
-      const int pos0 = idx0 / 5;
+      const int idx0 = __shfl_sync(~0u, a0 + warp * 8, 0);
+      const int pos0 = (int)((unsigned)idx0 / 5u);
       const int s0   = idx0 - pos0 * 5;
+      const bool wLive = (idx0 < p.A);
       auto dpOf  = [&](int r) { const int off = s0 + r; return (off >= 10) ? 2 : (off >= 5) ? 1 : 0; };
       auto rowOf = [&](int r) { const int off = s0 + r, dp = (off >= 10) ? 2 : (off >= 5) ? 1 : 0, samp = off - dp * 5; return samp * p.q1 + pos0 + dp; };
-      auto liveOf = [&](int) { return idx0 < p.A; };
+      auto liveOf = [&](int r) { (void)r; return wLive; };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (r % 5 == 0) return arr[r / 5];
@@ -3429,18 +3424,14 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     __syncwarp();
     const int col16 = lane & 15, sub = lane >> 4;
     if constexpr (S5) {
-      // (ChatGPT #684: A = 5 q1 with q1 % 8 == 0, so rows of 8 are live or dead together: two tests, stores in groups of four)
+      if (__shfl_sync(~0u, a0 + wiw * 16, 0) < p.A) {
 #pragma unroll
-      for (int jg = 0; jg < 8; jg += 4) {
-        if (a0 + wiw * 16 + 2 * jg < p.A) {
-          uint4 v[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) { const int srow = wiw * 16 + 2 * (jg + j) + sub; v[j] = myOutU4[srow * 16 + (col16 ^ (srow & 7))]; }
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const int idx = a0 + wiw * 16 + 2 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
-            *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = v[j];
-          }
+        for (int j = 0; j < 8; ++j) {
+          const int srow = wiw * 16 + 2 * j + sub;
+          const unsigned uIdx = (unsigned)(a0 + srow);
+          const int pos = (int)(uIdx / 5u), samp = (int)uIdx - pos * 5;
+          const int row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
         }
       }
     } else {
@@ -3448,7 +3439,9 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
       for (int j = 0; j < 8; ++j) {
         const int srow = wiw * 16 + 2 * j + sub;
         const int idx = a0 + srow;
-        if (idx < p.A) *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        if (idx < p.A) {
+          *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+        }
       }
     }
   };
@@ -3484,8 +3477,6 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 // threads, 114,752 B as before. Same arithmetic, rounding points and stores as the two kernels.
 template <bool ACT16_IN, bool E8>
 __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p) {
-  // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
-  constexpr bool HAS_OUT = false, HAS_ACT16 = false;
 #if LF_TRI90
   constexpr bool S5 = true, FAST64 = true, G306B = true, COND16 = true, ACT16_OUT = true;
   constexpr int QA_O = 81920, QB_O = 49152, QS_O = 32768;
@@ -3531,9 +3522,10 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
 
   constexpr int NC = S5 ? 3 : 8;
-  const int idx0 = a0 + cwarp * 8;
-  const int pos0 = S5 ? (idx0 / 5) : 0;
+  const int idx0 = __shfl_sync(~0u, a0 + cwarp * 8, 0);
+  const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
   const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+  const bool wLive = S5 ? (idx0 < p.A) : false;
   auto dpOf = [&](int r) {
     if constexpr (S5) {
       const int off = s0 + r;
@@ -3551,7 +3543,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -3670,7 +3662,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           const float4 dv = u2f4(sAttU2[srow * 32 + (lane ^ (srow & 7))]);
           const float4 gv = COND16 ? u2f4h(selF(gPre16, rTag)) : selF(gPre, rTag);
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-          if (HAS_OUT) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
+          if (p.out) reinterpret_cast<float4*>(p.act + (size_t)rowOf(r) * 128)[lane] = v;
         }
         aReg[r] = v;                  // (the one copy of the row: the centred row is re-derived from it, 32 registers less)
         red[r] = (v.x + v.y) + (v.z + v.w);
@@ -3853,7 +3845,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
     }
   }
   __syncthreads();
-    if (!HAS_OUT) {
+    if (!p.out) {
       float4 tg3[(S5 && !COND16) ? 3 : 1]; uint2 tg3_16[(S5 && COND16) ? 3 : 1]; float pm3[S5 ? 3 : 1];
       if constexpr (S5) {
 #pragma unroll
@@ -3916,7 +3908,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           } else {
             reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
           }
-          if (HAS_ACT16) {
+          if (p.act16Out) {
             const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
             reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
                 make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
@@ -4033,18 +4025,14 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           __syncwarp();
           const int col16 = lane & 15, sub = lane >> 4;
           if constexpr (S5) {
-            // (ChatGPT #684: A = 5 q1 with q1 % 8 == 0, so rows of 8 are live or dead together: two tests, stores in groups of four)
+            if (__shfl_sync(~0u, a0 + wiw * 16, 0) < p.A) {
 #pragma unroll
-            for (int jg = 0; jg < 8; jg += 4) {
-              if (a0 + wiw * 16 + 2 * jg < p.A) {
-                uint4 v[4];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) { const int srow = wiw * 16 + 2 * (jg + j) + sub; v[j] = myOutU4[srow * 16 + (col16 ^ (srow & 7))]; }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                  const int idx = a0 + wiw * 16 + 2 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
-                  *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = v[j];
-                }
+              for (int j = 0; j < 8; ++j) {
+                const int srow = wiw * 16 + 2 * j + sub;
+                const unsigned uIdx = (unsigned)(a0 + srow);
+                const int pos = (int)(uIdx / 5u), samp = (int)uIdx - pos * 5;
+                const int row = samp * p.q1 + pos;
+                *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
               }
             }
           } else {
@@ -4052,7 +4040,9 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
             for (int j = 0; j < 8; ++j) {
               const int srow = wiw * 16 + 2 * j + sub;
               const int idx = a0 + srow;
-              if (idx < p.A) *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+              if (idx < p.A) {
+                *reinterpret_cast<uint4*>(dstBase + (size_t)idx * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
+              }
             }
           }
         };
@@ -4138,9 +4128,10 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
 
   constexpr int NC = S5 ? 3 : 8;
-  const int idx0 = a0 + cwarp * 8;
-  const int pos0 = S5 ? (idx0 / 5) : 0;
+  const int idx0 = __shfl_sync(~0u, a0 + cwarp * 8, 0);
+  const int pos0 = S5 ? (int)((unsigned)idx0 / 5u) : 0;
   const int s0   = S5 ? (idx0 - pos0 * 5) : 0;
+  const bool wLive = S5 ? (idx0 < p.A) : false;
   auto dpOf = [&](int r) {
     if constexpr (S5) {
       const int off = s0 + r;
@@ -4158,7 +4149,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2XK(const __grid_constant__
       return idx0 + r;
     }
   };
-  auto liveOf = [&](int r) { return S5 ? (idx0 < p.A) : (idx0 + r < p.A); };
+  auto liveOf = [&](int r) { (void)posOf; return S5 ? wLive : (idx0 + r < p.A); };
   auto selF = [&](const auto& arr, auto rTag) {
     constexpr int r = decltype(rTag)::value;
     if constexpr (!S5) return arr[r];
@@ -4557,7 +4548,7 @@ inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv) {
   static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
   static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
   if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
-  if (!atom64Opt || !s5Env64 || q1 <= 0 || (q1 % 8) != 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
+  if (!atom64Opt || !s5Env64 || q1 <= 0 || (q1 & 15) || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
   if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return (e8QEnv && lfmath::allowApprox2()) ? 3 : 2;
   return 1;
 }
@@ -4592,7 +4583,7 @@ inline int startRoute(int A, int q1, const half* qg, const half* kv) {
   static const bool pdl64 = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
   static const int sms = [] { int dv, n; CK(cudaGetDevice(&dv)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dv)); return n; }();
   if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
-  if (!atom64Opt || !pdl64 || q1 <= 0 || (q1 % 8) != 0 || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
+  if (!atom64Opt || !pdl64 || q1 <= 0 || (q1 & 15) || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
   if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return 2;
   return 1;
 }
@@ -4717,7 +4708,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
   const unsigned grid64 = (unsigned)((A + 63) / 64);
   if (atom64Opt && (((uintptr_t)qg & 15) == 0) && (((uintptr_t)kv & 15) == 0)) {
-    const bool useS5 = s5Env64 && !preNormed && q1 > 0 && A == 5 * q1 && (q1 % 8) == 0;
+    const bool useS5 = s5Env64 && !preNormed && q1 > 0 && (q1 & 15) == 0 && A == 5 * q1;
     const bool useCond16 = useS5 && !prevY && qScSh16 != nullptr && kScSh16 != nullptr;
     const bool useAct16  = useS5 && !prevY && act16 != nullptr;
     const bool useG306b  = useS5 && (atomG306bOn() || useCond16 || useAct16);
@@ -4910,7 +4901,7 @@ inline bool canAtom64S5Chain(size_t A, size_t q1, const void* qg = nullptr, cons
   static const bool foldOn = !(getenv("AF3_ATOM_FOLD") && !atoi(getenv("AF3_ATOM_FOLD")));
   if (!useQkvLn(128, 128, A) || !useLn(128, 256, A)) return false;
   if (!atom64Opt || !s5Env64 || !foldOn) return false;
-  if (q1 == 0 || (q1 % 8) != 0 || A != 5 * q1) return false;   // (the S5 kernels test one row of 8 for all: idx0 < A)
+  if (q1 == 0 || (q1 & 15) || A != 5 * q1) return false;
   const bool tAsN = atomsAsN(A);
   if ((qkvTOn && (qkvTOn == 2 || tAsN)) || (ffnTOn && (ffnTOn == 2 || tAsN))) return false;
   if (qg && (((uintptr_t)qg & 15) != 0)) return false;
@@ -5045,7 +5036,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     static const bool pdl64 = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
     static const bool s5Env64 = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
     if (atom64Opt) {
-      const bool useS5 = s5Env64 && q1 > 0 && A == 5 * q1 && (q1 % 8) == 0;
+      const bool useS5 = s5Env64 && q1 > 0 && (q1 & 15) == 0 && A == 5 * q1;
       const bool useCond16 = useS5 && hasTr2 && !out && scSh16 != nullptr && gate16 != nullptr && tg16 != nullptr;
       const bool useAct16In  = useS5 && hasTr2 && !out && actIn16 != nullptr;
       const bool useAct16Out = useS5 && hasTr2 && !out && actOut16 != nullptr;
@@ -5117,7 +5108,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           p.tm_u  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.up8, {128, 128, (uint64_t)nChunks}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
           p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.dn8, {64, 128, (uint64_t)nChunks}, {64, 8192}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
           p.e8sc = pk.sc8; p.e8h = hS;
-          if (FUSEQ.armed && !p.out && !p.act16Out && useCond16 && useAct16Out && pdl64 && !fresh8 && actOut16 == FUSEQ.a.act16 &&
+          if (FUSEQ.armed && useCond16 && useAct16Out && pdl64 && !fresh8 && actOut16 == FUSEQ.a.act16 &&
               fuseQkvRoute(A, q1, FUSEQ.a.qg, FUSEQ.a.kv) == 3 && QKV_PACKED8 && QKV_PACKED8->count(FUSEQ.a.wq) && (*QKV_PACKED8)[FUSEQ.a.wq]) {
             static bool attrQ2 = false;
             if (!attrQ2) {
@@ -5143,7 +5134,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           else k8<<<grid, Ln2Lay::THREADS, Ln2Lay::SMEM, STREAM>>>(p);
           return;
         }
-        if (FUSEQ.armed && !p.out && !p.act16Out && useCond16 && useAct16Out && pdl64 && !fresh && actOut16 == FUSEQ.a.act16 &&
+        if (FUSEQ.armed && useCond16 && useAct16Out && pdl64 && !fresh && actOut16 == FUSEQ.a.act16 &&
             fuseQkvRoute(A, q1, FUSEQ.a.qg, FUSEQ.a.kv) == 2 && QKV_PACKED && QKV_PACKED->count(FUSEQ.a.wq) && (*QKV_PACKED)[FUSEQ.a.wq]) {
           static bool attrQ2 = false;
           if (!attrQ2) {
@@ -5186,7 +5177,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         else atomFfn90Ln2XK<true><<<grid, Ln2Lay::THREADS, Ln2Lay::SMEM, STREAM>>>(p);
         return;
       }
-      if (FUSEQ.armed && !p.out && !p.act16Out && useCond16 && useAct16Out && nChunks == 4 && pdl64 && !fresh && grid <= (unsigned)sms2 &&
+      if (FUSEQ.armed && useCond16 && useAct16Out && nChunks == 4 && pdl64 && !fresh && grid <= (unsigned)sms2 &&
           actOut16 == FUSEQ.a.act16 && fuseQkvRoute(A, q1, FUSEQ.a.qg, FUSEQ.a.kv) == 1 &&
           QKV_PACKED && QKV_PACKED->count(FUSEQ.a.wq) && (*QKV_PACKED)[FUSEQ.a.wq]) {
         static bool attrQ = false;
