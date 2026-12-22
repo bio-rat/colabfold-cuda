@@ -2686,7 +2686,7 @@ inline void streamRows8(const Params& p, int sms) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, ps);
   };
   static const bool s8Rh = !(getenv("AF3_FL_S8_RH") && !atoi(getenv("AF3_FL_S8_RH"))); // Board #90: ROW_HEADS=true (-168 ms 1200 8b, -90 ms 1400 8b!)
   if constexpr (!GATED && PREFIX == 20) {
@@ -3313,7 +3313,7 @@ inline bool launchQ6FoldCl2(const Params& p, unsigned blocks) {
   at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
-  cfg.numAttrs = (trunkPdlMask() & (1 << 3)) ? 2 : 1;
+  cfg.numAttrs = (trunkPdlMask(false, p.n) & (1 << 3)) ? 2 : 1;
   CK(cudaLaunchKernelEx(&cfg, k, p));
   return true;
 }
@@ -3375,7 +3375,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
           at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
           at[1].val.programmaticStreamSerializationAllowed = 1;
           cfg.attrs = at;
-          cfg.numAttrs = (trunkPdlMask() & (1 << 3)) ? 2 : 1;
+          cfg.numAttrs = (trunkPdlMask(E8, p.n) & (1 << 3)) ? 2 : 1;
           CK(cudaLaunchKernelEx(&cfg, kCl2, p));
           return true;
         };
@@ -3416,7 +3416,7 @@ inline void mixedQueriesN(const Params& p, int sms) {
       fprintf(stderr, "flash90: HACC_PV_T CL2 launch unavailable for scaled V (n=%d)\n", p.n);
       lfExit(1);
     }
-    trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(E8, p.n), kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   if constexpr (NST == 4 && LAST == 16 && TILES >= 5) {
     static const bool pipeEnv = (TILES >= 7) ? !(getenv("AF3_FL_PIPE") && !atoi(getenv("AF3_FL_PIPE")))
@@ -3507,7 +3507,7 @@ inline void medBias2Q(const Params& p, int sms) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(E8, p.n), kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   if constexpr (!E8) {
     if (mp >= 2) {
@@ -3541,7 +3541,7 @@ inline void shortBias200(const Params& p, unsigned blocks) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   if (s200Pipe >= 2 && use192sLevel2()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 24>{}); return; }
   if (s200Pipe >= 2 && use279Approx()) { PV_HACC_USED = true; go(std::true_type{}, std::true_type{}, std::integral_constant<int, 25>{}); return; }
@@ -3566,7 +3566,7 @@ inline void medBias(const Params& p, int sms) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   auto goPipe = [&](auto nstTag) {
     if (medPipe >= 2) go(nstTag, std::true_type{}, std::true_type{});
@@ -3597,7 +3597,7 @@ inline void longBias(const Params& p, int sms) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(E8, p.n), kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   if constexpr (!E8) {
     if (lbPipe >= 2) {
@@ -3623,7 +3623,7 @@ inline void keepKV(const Params& p) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  trunkPdlLaunch<3>(kernel, dim3((unsigned)(4 * p.rows)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+  trunkPdlLaunchMask<3>(trunkPdlMask(E8, p.n), kernel, dim3((unsigned)(4 * p.rows)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
 // R=4 rows x TQ=2 query tiles (6 KiB/unit vs 8 KiB/unit QQ/longBias and 10 KiB/unit 4x1: -25%..-40% TMA bytes, -50% bias traffic).
 // Each of the 4 consumer WGs owns 1 row and processes 2 query tiles in turn against the same K/V stage; Q is loaded 64B-swizzled
@@ -4264,7 +4264,7 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     auto kernel = streamRows16_4x2K<LAST, RH, EF, SOLO, HACC>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag, auto soloTag) {
     if (useHacc == 3 && lfmath::allowApprox()) go(rhTag, std::integral_constant<int, 24>{}, soloTag, std::true_type{});
@@ -4967,7 +4967,7 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -6212,7 +6212,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   if constexpr (LAST == 48) {
     if (!ps.qHp && useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
@@ -6233,7 +6233,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); ready = true; }
           if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
-          trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_P8, ps);
+          trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_P8, ps);
         };
         if (ps.qHp) goP8(std::true_type{});
         else        goP8(std::false_type{});
@@ -6254,7 +6254,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
           ++BIAST16_LAUNCHES;
-          trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+          trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         };
         if (ps.qHp) launchBT(std::true_type{});
         else        launchBT(std::false_type{});
@@ -6266,7 +6266,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         auto kernel = streamRows16_4x4K<LAST, true, 24, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-        trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         return;
       }
     }
@@ -6275,7 +6275,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value, false, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-        trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         return;
       }
     }
@@ -6283,7 +6283,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -6813,7 +6813,7 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
     auto kernel = streamRows8_4x2K<LAST, RH, EF, SOLO, HACC>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   auto goPv8 = [&](auto rhTag) {   // (PV8: 199680 + 8 x 2560 B)
     if (p.pv8t) {   // (V8T: 4 x 34816 + 2048 + 2 x 16384 + 12 x 8 = 174176 B)
@@ -6822,14 +6822,14 @@ inline void streamRows8_4x2(const Params& p, int sms, bool useRh, bool oddSolo =
       auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true, true>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8T)); ready = true; }
-      trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8T, p);
+      trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8T, p);
       return;
     }
     constexpr size_t SMEM8 = 199680 + 8 * 2560;
     auto kernel = streamRows8_4x2K<LAST, decltype(rhTag)::value, 24, false, true, true>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM8, p);
   };
   auto goEf = [&](auto rhTag, auto soloTag) {
     if constexpr (!decltype(soloTag)::value) {
@@ -7194,7 +7194,7 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
     auto kernel = streamRows8_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -8311,13 +8311,13 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     const size_t smem = smem1 + (two ? QS2_MORE : 0);
     static LF_TLS bool ready[2] = {false, false};
     if (!ready[two]) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); ready[two] = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), smem, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), smem, ps);
   };
   auto goSplit = [&](auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, true, decltype(efTag)::value, true>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   if constexpr (LAST == 48) {
     if (useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
@@ -8334,7 +8334,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
         auto kernel = streamRows8_4x4K<LAST, true, 24, true, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
-        trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
+        trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
         }
       }
       else                     goSplit(std::integral_constant<int, 24>{});
@@ -8365,7 +8365,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goPv8 = [&](auto rhTag) {   // (PV8: #195's output scale 1 and V/256 producer; 207872 + 8 x 2560 B)
     if (ps.pv8t && ps.biasT) {
@@ -8382,7 +8382,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM8)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
+    trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM8, ps);
   };
   auto goEf = [&](auto rhTag) {
     if (!approxExpAllowed())                     go(rhTag, std::integral_constant<int, 0>{});
@@ -8752,7 +8752,7 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
   };
   if (d16Ef == 27)      go(std::integral_constant<int, 27>{});
   else if (d16Ef == 25) go(std::integral_constant<int, 25>{});
@@ -9134,7 +9134,7 @@ inline void streamRows16_D16_4x4(const Params& p, int sms) {
   auto kernel = streamRows16_D16_4x4K<LAST>;
   static LF_TLS bool ready = false;
   if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+  trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
 }
 // The output projection owns the gate. Removing its shared memory
 // reservation from both query buffers makes room for a fourth stage (H100A 663f837 / 31bcd0bd).
@@ -9166,7 +9166,7 @@ inline void streamRows16(const Params& p, int sms, bool useQq, bool useRh, int q
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
       ready = true;
     }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
   };
   auto goEf = [&](auto nstTag, auto pipeTag, auto peaksTag, auto erelTag, auto qqTag, auto rhTag, auto btTag) {
     if (s16Ef == 6) go(nstTag, pipeTag, peaksTag, erelTag, qqTag, rhTag, btTag, std::integral_constant<int, 6>{});
@@ -9612,7 +9612,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
                     ready = true;
                   }
-                  trunkPdlLaunch<3>(kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+                  trunkPdlLaunchMask<3>(trunkPdlMask(true, p.n), kernel, dim3(blocks), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
                 };
                 const bool s192l2 = use192sLevel2();
                 const bool s279 = !s192l2 && use279Approx();
@@ -10083,7 +10083,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
               ready = true;
             }
-            trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
           };
           if (d16Pipe && useShort192s()) { PV_HACC_USED = true; go(std::true_type{}, std::integral_constant<int, 24>{}); }
           else if (d16Pipe) go(std::true_type{}, std::integral_constant<int, 0>{});
@@ -10098,8 +10098,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (d16Pipe && ((d16_4x2 == 1 && qt == 16) || (d16_4x2 >= 2 && qt >= d16MinQt))) {
           static const int d16KvL2p = getenv("AF3_FL_D16_KVL2P") ? atoi(getenv("AF3_FL_D16_KVL2P")) : 3;
           static const bool d16_4x4On = !(getenv("AF3_FL_D16_4X4") && !atoi(getenv("AF3_FL_D16_4X4")));
-          static const int d16MinQt4 = getenv("AF3_FL_D16_4X4_MINQT") ? atoi(getenv("AF3_FL_D16_4X4_MINQT")) : 19;
-          const bool useD16_4x4 = d16_4x4On && qt >= d16MinQt4 && qt >= 9 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && use279Approx() && use192sLevel2();
+          static const char* d16MinQt4Env = getenv("AF3_FL_D16_4X4_MINQT");
+          static const int d16MinQt4 = d16MinQt4Env ? atoi(d16MinQt4Env) : 19;
+          const bool d16QtOk = d16MinQt4Env ? (qt >= d16MinQt4) : (qt == 13 || qt >= d16MinQt4);
+          const bool useD16_4x4 = d16_4x4On && d16QtOk && qt >= 9 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && use279Approx() && use192sLevel2();
           p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { 16u, 64u, 4u },
                           CU_TENSOR_MAP_SWIZZLE_NONE, qL2pGlob);
           const cuuint64_t shape4[] = { W, (cuuint64_t)n, 4u, r };
@@ -10141,7 +10143,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
               ready = true;
             }
-            trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
           };
           if (d16Pipe) go(std::true_type{});
           else go(std::false_type{});

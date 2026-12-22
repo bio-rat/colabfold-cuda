@@ -3327,7 +3327,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                           tr ? std::array<uint32_t, 3>{ 64, 1, (uint32_t)ew } : std::array<uint32_t, 3>{ 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
     auto launchE = [&](auto kern, bool& attr) {
       if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K<edge>"); attr = true; }
-      trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
+      trunkPdlLaunchMask<5>(trunkPdlMask(e8, n), kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
     };
     static LF_TLS bool attrSE = false, attrRE = false, attrE8E = false, attrE8EO = false, attrSEO = false, attrSEW = false, attrSEWF = false;
     if (e8 && gtOpt && gt3Use(p.tiles, sms, true, er == 4 && !e48)) {
@@ -3365,13 +3365,13 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
       if (goE8 && goutTrans3W1hOn() && p.inv1 >= 1.f / (16.f * 512.f)) {
         fl90::PV_HACC_USED = true;
-        if (w2Res) { p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0; trunkPdlLaunch<5>((goutTrans3K<ParamsTE, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p); }
-        else       trunkPdlLaunch<5>((goutTrans3K<ParamsTE, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+        if (w2Res) { p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p); }
+        else       trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
       } else if (goE8) {
-        if (w2Res) trunkPdlLaunch<5>((goutTrans3K<ParamsTE, true, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
-        else       trunkPdlLaunch<5>((goutTrans3K<ParamsTE, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+        if (w2Res) trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
+        else       trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsTE, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
       }
-      else trunkPdlLaunch<5>(gt3Ab() ? goutTrans3K<ParamsTE, true> : goutTrans3K<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+      else trunkPdlLaunchMask<5>(trunkPdlMask(true, n), gt3Ab() ? goutTrans3K<ParamsTE, true> : goutTrans3K<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
     } else if (e8) {
       if (gtOpt) launchE(goutTrans90K<false, ParamsTE, true, true, false>, attrE8EO);
       else       launchE(goutTrans90K<false, ParamsTE, true, false, false>, attrE8E);
@@ -3390,14 +3390,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           if (fast5) {
             static LF_TLS bool attr3FEAb5 = false;
             if (!attr3FEAb5) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, true, true>), (size_t)LayT3F16_5::SMEM, "gout90::goutTrans3F16K<edge,H16,PP,AB128,FAST5>"); attr3FEAb5 = true; }
-            trunkPdlLaunch<5>((goutTrans3F16K<ParamsTE, true, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3F16_5::NTHR), (size_t)LayT3F16_5::SMEM, p);
+            trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3F16K<ParamsTE, true, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3F16_5::NTHR), (size_t)LayT3F16_5::SMEM, p);
           } else {
             if (!attr3FEAb) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, true, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,H16,PP,AB128>"); attr3FEAb = true; }
-            trunkPdlLaunch<5>((goutTrans3F16K<ParamsTE, true, true, false, true, false>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+            trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3F16K<ParamsTE, true, true, false, true, false>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
           }
         } else {
           if (!attr3FE) { smemAttrNamed((goutTrans3F16K<ParamsTE, false, true, false, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,F32,PP>"); attr3FE = true; }
-          trunkPdlLaunch<5>(goutTrans3F16K<ParamsTE, false, true, false, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+          trunkPdlLaunchMask<5>(trunkPdlMask(false, n), goutTrans3F16K<ParamsTE, false, true, false, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
         }
       } else {
         launchE(goutTrans90K<false, ParamsTE, false, true, true, true>, attrSEWF);
@@ -3417,7 +3417,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   fillE8(p);
   auto launch = [&](auto kern, bool& attr) {
     if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
-    trunkPdlLaunch<5>(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
+    trunkPdlLaunchMask<5>(trunkPdlMask(e8, n), kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, p);
   };
   static LF_TLS bool attrS = false, attrR = false, attrE8 = false, attrE8O = false, attrSO = false, attrSW = false, attrSWF = false;
   if (e8 && gtOpt && gt3Use(p.tiles, sms)) {
@@ -3452,13 +3452,13 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
     if (goE8 && goutTrans3W1hOn() && p.inv1 >= 1.f / (16.f * 512.f)) {
       fl90::PV_HACC_USED = true;
-      if (w2Res) { p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0; trunkPdlLaunch<5>((goutTrans3K<ParamsT, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p); }
-      else       trunkPdlLaunch<5>((goutTrans3K<ParamsT, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+      if (w2Res) { p.narrow = gt3Narrow(p.tiles, sms) ? 1 : 0; trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p); }
+      else       trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
     } else if (goE8) {
-      if (w2Res) trunkPdlLaunch<5>((goutTrans3K<ParamsT, true, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
-      else       trunkPdlLaunch<5>((goutTrans3K<ParamsT, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+      if (w2Res) trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true, false, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, p);
+      else       trunkPdlLaunchMask<5>(trunkPdlMask(true, n), (goutTrans3K<ParamsT, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
     }
-    else trunkPdlLaunch<5>(gt3Ab() ? goutTrans3K<ParamsT, true> : goutTrans3K<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+    else trunkPdlLaunchMask<5>(trunkPdlMask(true, n), gt3Ab() ? goutTrans3K<ParamsT, true> : goutTrans3K<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
   } else if (e8) {
     if (gtOpt) launch(goutTrans90K<false, ParamsT, true, true, false>, attrE8O);
     else       launch(goutTrans90K<false, ParamsT, true, false, false>, attrE8);
@@ -3477,14 +3477,14 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         if (fast5) {
           static LF_TLS bool attr3FAb5 = false;
           if (!attr3FAb5) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, true, true>), (size_t)LayT3F16_5::SMEM, "gout90::goutTrans3F16K<H16,PP,AB128,FAST5>"); attr3FAb5 = true; }
-          trunkPdlLaunch<5>((goutTrans3F16K<ParamsT, true, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3F16_5::NTHR), (size_t)LayT3F16_5::SMEM, p);
+          trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3F16K<ParamsT, true, true, false, true, true>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3F16_5::NTHR), (size_t)LayT3F16_5::SMEM, p);
         } else {
           if (!attr3FAb) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, true, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H16,PP,AB128>"); attr3FAb = true; }
-          trunkPdlLaunch<5>((goutTrans3F16K<ParamsT, true, true, false, true, false>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+          trunkPdlLaunchMask<5>(trunkPdlMask(false, n), (goutTrans3F16K<ParamsT, true, true, false, true, false>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
         }
       } else {
         if (!attr3F) { smemAttrNamed((goutTrans3F16K<ParamsT, false, true, false, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<F32,PP>"); attr3F = true; }
-        trunkPdlLaunch<5>(goutTrans3F16K<ParamsT, false, true, false, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+        trunkPdlLaunchMask<5>(trunkPdlMask(false, n), goutTrans3F16K<ParamsT, false, true, false, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
       }
     } else {
       launch(goutTrans90K<false, ParamsT, false, true, true, true>, attrSWF);

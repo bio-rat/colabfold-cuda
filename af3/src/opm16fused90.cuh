@@ -444,12 +444,15 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
 #endif
 }
 
+inline bool canRun3Wg();
 inline bool canRun(bool pair16, int n, int S, int cm, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
   static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
-  // (claude, OB0 12-19 GH200 #1 q135/q136: 385 instead of 600 - at 400 tokens 22 warm folds an arm: 16a 621.97 -> 620.20 ms,
-  //  16p 649.95 -> 648.85 (16p bit-identical; 16a the same fused kernel it already runs from 600 on); 200 flat, so not lower)
-  static const int minN = getenv("AF3_OPM16_FUSED_MINN") ? atoi(getenv("AF3_OPM16_FUSED_MINN")) : 385;
+  // (claude, OB0 12-19 GH200 #1 q135/q136: 385 for plain 16-bit; gemini + claude q733t 12-22: 200 for the 3-warpgroup approx form -
+  //  H100 SXM 16a2 R10 n=6 ABBA 24/24 TRK wins: 200 -2.70/-1.15 ms (6/6), 256 -1.50/-1.50 (6/6 TRK), 320 -2.75/-1.35 (6/6 TRK),
+  //  384 -7.15/-6.60 (6/6 TRK), q733t natural chains -.0000 +- .0000, 0 redos. Explicit AF3_OPM16_FUSED_MINN overrides)
+  static const char* minNEnv = getenv("AF3_OPM16_FUSED_MINN");
+  const int minN = minNEnv ? atoi(minNEnv) : (canRun3Wg() ? 200 : 385);
   return on && hopper && pair16 && n >= minN && S >= 256 && cm == 64 && oCh == O && cCh == C;
 }
 

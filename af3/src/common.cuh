@@ -2305,17 +2305,36 @@ inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&.
   cfg.attrs = at; cfg.numAttrs = 1;
   CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
 }
-inline int trunkPdlMask() {
-  static const int m = [] {
-    if (!pdlOn()) return 0;
-    const char* e = getenv("AF3_TRUNK_PDL");
-    return e ? atoi(e) : 62;
+inline int trunkPdlEnv() {
+  static const int e = [] {
+    const char* s = getenv("AF3_TRUNK_PDL");
+    return s ? atoi(s) : -1;
   }();
-  return m;
+  return e;
+}
+inline int trunkPdlMask() {
+  if (!pdlOn()) return 0;
+  const int e = trunkPdlEnv();
+  return e >= 0 ? e : 62;
+}
+// Danial Gharaie #7966299915 / NEON #7965340403 + Alex Naka #7968741123/#7968914337 + KITE #7968939924:
+// Per-launch trunk PDL bitmask (evaluated per call, never static-cached across jobs; AF3_TRUNK_PDL incl. 0 & AF3_PDL=0 always override):
+//   - 8-bit trunk (mode8): mask 62 for n < 385; mask 6 (bits 3,4,5 off) for n >= 385.
+//   - 16-bit trunk (!mode8): mask 54 (bit 3 off) for n < 769; mask 6 (bits 3,4,5 off) for n >= 769.
+inline int trunkPdlMask(bool mode8, int n) {
+  if (!pdlOn()) return 0;
+  const int e = trunkPdlEnv();
+  if (e >= 0) return e;
+  return mode8 ? (n >= 385 ? 6 : 62) : (n >= 769 ? 6 : 54);
 }
 template <int BIT, class... KA, class... A>
 inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
   if (trunkPdlMask() & (1 << BIT)) pdlLaunch(k, grid, block, smem, std::forward<A>(args)...);
+  else k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...);
+}
+template <int BIT, class... KA, class... A>
+inline void trunkPdlLaunchMask(int mask, void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (mask & (1 << BIT)) pdlLaunch(k, grid, block, smem, std::forward<A>(args)...);
   else k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...);
 }
 // A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
