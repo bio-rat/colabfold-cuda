@@ -1395,12 +1395,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const void* cB = (outgoing && !fuseTin8) ? (const void*)b8 : (const void*)a8;
           if (!outgoing) tin90::stLateIs(6);
           if (p8Step == 2) {
-            if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false)) {
+            if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false, n)) {
               p8Step = 0;
               triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
             }
           } else {
-            if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true)) p8Step = 0;
+            if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true, n)) p8Step = 0;
             triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
           }
           if (!outgoing) tin90::stLateIs(5);
