@@ -1391,6 +1391,14 @@ static int foldMain(int argc, char** argv) {
       }
       // (fable #705) while this sample's head runs: its structure's lines up to the B-factors, which wait for the head
       const bool pool = matrixjson::hostPoolOn();
+      // (fable #711) and its confidences file's pages, the contact matrix's text at its place among them
+      ConfidencesAhead ahead;
+      std::future<void> aheadF;
+      matrixjson::WaitAll waitAhead(aheadF);
+      if (pool && haveOrder && confidencesAheadOn())
+        aheadF = matrixjson::spawn([&ahead, dp, &knownOrder, n, dense, &contact, ctPtr] {
+          confidencesAhead(ahead, dp->path, knownOrder, n, dense, !contact.empty(), contact.empty() ? nullptr : ctPtr);
+        });
       CifPrerender cifPre;
       if (pool && haveOrder && cifTpl.ok && cifTpl.withB && cifPath(dp->path)) cifPre = cifPrerender(cifTpl, writtenCoordinates(dp->xk));
       confidenceWait(*slot);
@@ -1414,8 +1422,10 @@ static int foldMain(int argc, char** argv) {
       chainsF = go([slot, n] { return confidencesChainScores(confidenceChainTerm(*slot), n); });
       paeMinF = go([slot, n] { return confidencesPaeMin(confidencePae(*slot), n); });
       confidenceFinishPlddt(*slot, dp->ck);
-      auto confFile = [dp, n, dense, &contact, ctPtr, &paeF](const std::vector<size_t>& order) {
-        writeConfidencesFile(dp->path, order, n, dense, dp->ck.plddt, contact, ctPtr, [&paeF] { return paeF.get(); });
+      auto confFile = [dp, n, dense, &contact, ctPtr, &paeF, &ahead, &aheadF, &knownOrder](const std::vector<size_t>& order) {
+        if (aheadF.valid()) aheadF.get();
+        writeConfidencesFile(dp->path, order, n, dense, dp->ck.plddt, contact, ctPtr, [&paeF] { return paeF.get(); },
+                             &order == &knownOrder ? &ahead : nullptr);
       };
       std::future<void> fileF;
       matrixjson::WaitAll waitFile(fileF);

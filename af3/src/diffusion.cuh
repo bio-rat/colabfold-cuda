@@ -4640,6 +4640,8 @@ struct DiffusionFold {
   const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
   const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
+  const int8_t *preWn8 = nullptr, *preCn8 = nullptr; int8_t* preCn8Win = nullptr;
+  const float *preWn8Sc = nullptr, *preCn8Sc = nullptr; float* preCn8ScWin = nullptr;
   bool preNorm16Safe = false, preRaw16Safe = false;
 };
 inline LF_TLS bool GRAPHS = true;
@@ -4919,39 +4921,514 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
   cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
   cublasLtMatmulDescDestroy(op);
 }
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+// #707: wNorm INT8 (s8.s8.s32) Hopper WGMMA kernel + balanced power-of-two per-channel gauge (Arm K).
+// Strict 8a2-only path (useRaw8 && allowApprox2 && hopperKernels); AF3_PRE_G_WN8=0 reverts to cuBLASLt FP16.
+namespace prewn8 {
+__device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ int8_t q8Clamp(float v) {
+  int q = __float2int_rn(v);
+  if (q > 127) q = 127;
+  else if (q < -127) q = -127;
+  return (int8_t)q;
+}
+
+// Cached once per wNorm pointer: channel maxima max_n |W[k, n]| + nonfinite check on W and bias.
+__global__ void preWn8WChanMaxK(const half* __restrict__ wn, const half* __restrict__ bn,
+                                int N, uint32_t* __restrict__ dWMaxBits, uint32_t* __restrict__ dWBad) {
+  const int k = blockIdx.x, tid = threadIdx.x;
+  float mx = 0.f;
+  int bad = 0;
+  const half* row = wn + (size_t)k * N;
+  for (int n = tid; n < N; n += 256) {
+    const uint16_t u = __half_as_ushort(row[n]);
+    if ((u & 0x7c00u) == 0x7c00u) bad = 1;
+    else mx = fmaxf(mx, fabsf(__half2float(__ushort_as_half(u))));
+    if (k == 0) {
+      const uint16_t bu = __half_as_ushort(bn[n]);
+      if ((bu & 0x7c00u) == 0x7c00u) bad = 1;
+    }
+  }
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  bad = __any_sync(~0u, bad);
+  __shared__ float sMx[8];
+  __shared__ int sBad[8];
+  if ((tid & 31) == 0) { sMx[tid >> 5] = mx; sBad[tid >> 5] = bad; }
+  __syncthreads();
+  if (tid < 8) {
+    float v = sMx[tid];
+    int b = sBad[tid];
+    for (int o = 4; o; o >>= 1) {
+      v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+      b |= __shfl_xor_sync(0xffu, b, o);
+    }
+    if (tid == 0) {
+      dWMaxBits[k] = __float_as_uint(v);
+      if (b) atomicOr(dWBad, 1u);
+    }
+  }
+}
+
+// Per-fold global channel maxima over ALL rows = S * n of LayerNormed pre.cn [rows, 384].
+// 132 CTAs x 384 threads: 100% coalesced 768B row reads, 132 atomics/channel (zero contention).
+__global__ void __launch_bounds__(384)
+preWn8XChanMaxK(const half* __restrict__ cn, size_t rows, uint32_t* __restrict__ dXMaxBits, uint32_t* __restrict__ dBad) {
+  const int k = threadIdx.x;
+  float mx = 0.f;
+  int bad = 0;
+  for (size_t r = blockIdx.x; r < rows; r += gridDim.x) {
+    const uint16_t u = __half_as_ushort(cn[r * 384 + k]);
+    if ((u & 0x7c00u) == 0x7c00u) bad = 1;
+    else mx = fmaxf(mx, fabsf(__half2float(__ushort_as_half(u))));
+  }
+  if (mx > 0.f) atomicMax(dXMaxBits + k, __float_as_uint(mx));
+  if (bad) atomicOr(dBad, 1u);
+}
+
+// Balanced power-of-two channel gauge: g_k = 2^round(0.5 * log2(max|W_k| / max|x_k|)), clamped to [-16, 16].
+__global__ void preWn8GaugeK(const uint32_t* __restrict__ dWMaxBits, const uint32_t* __restrict__ dXMaxBits,
+                             float* __restrict__ dG, float* __restrict__ dInvG) {
+  const int k = threadIdx.x;
+  if (k >= 384) return;
+  const float wm = __uint_as_float(dWMaxBits[k]);
+  const float xm = __uint_as_float(dXMaxBits[k]);
+  float gk = 1.f, invGk = 1.f;
+  if (wm > 0.f && xm > 0.f && isfinite(wm) && isfinite(xm)) {
+    float e = roundf(0.5f * log2f(wm / xm));
+    e = fminf(fmaxf(e, -16.f), 16.f);
+    gk = exp2f(e);
+    invGk = exp2f(-e);
+  }
+  dG[k] = gk;
+  dInvG[k] = invGk;
+}
+
+// Fresh weight repack per fold: wn [384, N] half -> W8 [N, 384] int8 + wScale [N] float (1 scale/col, FP32 scaling).
+__global__ void __launch_bounds__(256)
+preWn8PackWK(const half* __restrict__ wn, const float* __restrict__ dInvG,
+             int8_t* __restrict__ W8, float* __restrict__ wScale, int N) {
+  extern __shared__ float smPack[];
+  float* sW = smPack;                // 32 * 385 floats (0 bank conflicts on transpose)
+  float* sInvG = sW + 32 * 385;      // 384 floats
+  float* sMax = sInvG + 384;         // 8 * 32 floats
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int n0 = blockIdx.x * 32;
+  for (int i = tid; i < 384; i += 256) sInvG[i] = dInvG[i];
+  __syncthreads();
+
+  float cmax = 0.f;
+  const int col = n0 + lane;
+#pragma unroll 4
+  for (int k = warp; k < 384; k += 8) {
+    const float v = __half2float(wn[(size_t)k * N + col]) * sInvG[k];
+    cmax = fmaxf(cmax, fabsf(v));
+    sW[lane * 385 + k] = v;
+  }
+  sMax[warp * 32 + lane] = cmax;
+  __syncthreads();
+
+  if (tid < 32) {
+    float m = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, sMax[w * 32 + tid]);
+    wScale[n0 + tid] = m > 0.f ? (m * (1.f / 127.f)) : 0.f;
+    sMax[tid] = m > 0.f ? (127.f / m) : 0.f;
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int lc = warp * 4 + c;
+    const float inv = sMax[lc];
+    const float* src = sW + lc * 385;
+    uint32_t* dst = reinterpret_cast<uint32_t*>(W8 + (size_t)(n0 + lc) * 384);
+#pragma unroll
+    for (int t = 0; t < 3; ++t) {
+      const int k0 = t * 128 + lane * 4;
+      const uint32_t b0 = (uint8_t)q8Clamp(src[k0 + 0] * inv);
+      const uint32_t b1 = (uint8_t)q8Clamp(src[k0 + 1] * inv);
+      const uint32_t b2 = (uint8_t)q8Clamp(src[k0 + 2] * inv);
+      const uint32_t b3 = (uint8_t)q8Clamp(src[k0 + 3] * inv);
+      dst[t * 32 + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+  }
+}
+
+// Per-row activation pack: cn [rows, 384] half -> X8 [rows, 384] int8 + xScale [rows] float (FP32 gauge + scale).
+__global__ void __launch_bounds__(256)
+preWn8PackXK(const half* __restrict__ cn, const float* __restrict__ dG,
+             int8_t* __restrict__ X8, float* __restrict__ xScale, size_t rows) {
+  __shared__ float sG[384];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  for (int i = tid; i < 384; i += 256) sG[i] = dG[i];
+  __syncthreads();
+
+  const size_t r = (size_t)blockIdx.x * 8 + warp;
+  if (r >= rows) return;
+  const uint2* src = reinterpret_cast<const uint2*>(cn + r * 384);
+  float v[12];
+  float rmax = 0.f;
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const uint2 u = src[t * 32 + lane];
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    const int k0 = t * 128 + lane * 4;
+    v[t * 4 + 0] = f0.x * sG[k0 + 0];
+    v[t * 4 + 1] = f0.y * sG[k0 + 1];
+    v[t * 4 + 2] = f1.x * sG[k0 + 2];
+    v[t * 4 + 3] = f1.y * sG[k0 + 3];
+    rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(v[t * 4 + 0]), fabsf(v[t * 4 + 1])),
+                             fmaxf(fabsf(v[t * 4 + 2]), fabsf(v[t * 4 + 3]))));
+  }
+  for (int o = 16; o; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(~0u, rmax, o));
+  const float sc = rmax > 0.f ? (rmax * (1.f / 127.f)) : 0.f;
+  const float inv = rmax > 0.f ? (127.f / rmax) : 0.f;
+  if (lane == 0) xScale[r] = sc;
+  uint32_t* dst = reinterpret_cast<uint32_t*>(X8 + r * 384);
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const uint32_t b0 = (uint8_t)q8Clamp(v[t * 4 + 0] * inv);
+    const uint32_t b1 = (uint8_t)q8Clamp(v[t * 4 + 1] * inv);
+    const uint32_t b2 = (uint8_t)q8Clamp(v[t * 4 + 2] * inv);
+    const uint32_t b3 = (uint8_t)q8Clamp(v[t * 4 + 3] * inv);
+    dst[t * 32 + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+}
+
+struct ParamsS8 {
+  CUtensorMap tmA, tmB, tmD;
+  const float* rowSc;
+  const float* wSc;
+  const half* bias;
+  int M, N;
+};
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ void barInit(uint64_t* b, int cnt) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(cnt) : "memory");
+}
+__device__ __forceinline__ void barExpect(uint64_t* b, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(su(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void barArrive(uint64_t* b) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(su(b)) : "memory");
+}
+__device__ __forceinline__ void barWait(uint64_t* b, int phase) {
+  uint32_t a = su(b);
+  asm volatile("{\n .reg .pred p;\n L_%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @p bra D_%=;\n bra L_%=;\n D_%=:\n}\n"
+               :: "r"(a), "r"(phase) : "memory");
+}
+__device__ __forceinline__ void tmaLoad2D(uint32_t dst, const CUtensorMap* tm, uint64_t* b, int c0, int c1) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
+               :: "r"(dst), "l"(tm), "r"(c0), "r"(c1), "r"(su(b)) : "memory");
+}
+__device__ __forceinline__ void tmaStore2D(const CUtensorMap* tm, uint32_t src, int c0, int c1) {
+  asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];\n"
+               :: "l"(tm), "r"(c0), "r"(c1), "r"(src) : "memory");
+}
+__device__ __forceinline__ uint64_t desc128(uint32_t addr) {
+  return ((uint64_t)((addr >> 4) & 0x3fffu)) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
+}
+__device__ __forceinline__ void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+template <int N> __device__ __forceinline__ void wgWait() { asm volatile("wgmma.wait_group.sync.aligned %0;\n" :: "n"(N) : "memory"); }
+template <int SD>
+__device__ __forceinline__ void igmma256(int32_t (&d)[128], uint64_t a, uint64_t b) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n256k32.s32.s8.s8 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79,"
+    "%80,%81,%82,%83,%84,%85,%86,%87,%88,%89,%90,%91,%92,%93,%94,%95,"
+    "%96,%97,%98,%99,%100,%101,%102,%103,%104,%105,%106,%107,%108,%109,%110,%111,"
+    "%112,%113,%114,%115,%116,%117,%118,%119,%120,%121,%122,%123,%124,%125,%126,%127}, %128, %129, %130;\n"
+    : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+      "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+      "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+      "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),
+      "+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),
+      "+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47]),
+      "+r"(d[48]),"+r"(d[49]),"+r"(d[50]),"+r"(d[51]),"+r"(d[52]),"+r"(d[53]),"+r"(d[54]),"+r"(d[55]),
+      "+r"(d[56]),"+r"(d[57]),"+r"(d[58]),"+r"(d[59]),"+r"(d[60]),"+r"(d[61]),"+r"(d[62]),"+r"(d[63]),
+      "+r"(d[64]),"+r"(d[65]),"+r"(d[66]),"+r"(d[67]),"+r"(d[68]),"+r"(d[69]),"+r"(d[70]),"+r"(d[71]),
+      "+r"(d[72]),"+r"(d[73]),"+r"(d[74]),"+r"(d[75]),"+r"(d[76]),"+r"(d[77]),"+r"(d[78]),"+r"(d[79]),
+      "+r"(d[80]),"+r"(d[81]),"+r"(d[82]),"+r"(d[83]),"+r"(d[84]),"+r"(d[85]),"+r"(d[86]),"+r"(d[87]),
+      "+r"(d[88]),"+r"(d[89]),"+r"(d[90]),"+r"(d[91]),"+r"(d[92]),"+r"(d[93]),"+r"(d[94]),"+r"(d[95]),
+      "+r"(d[96]),"+r"(d[97]),"+r"(d[98]),"+r"(d[99]),"+r"(d[100]),"+r"(d[101]),"+r"(d[102]),"+r"(d[103]),
+      "+r"(d[104]),"+r"(d[105]),"+r"(d[106]),"+r"(d[107]),"+r"(d[108]),"+r"(d[109]),"+r"(d[110]),"+r"(d[111]),
+      "+r"(d[112]),"+r"(d[113]),"+r"(d[114]),"+r"(d[115]),"+r"(d[116]),"+r"(d[117]),"+r"(d[118]),"+r"(d[119]),
+      "+r"(d[120]),"+r"(d[121]),"+r"(d[122]),"+r"(d[123]),"+r"(d[124]),"+r"(d[125]),"+r"(d[126]),"+r"(d[127])
+    : "l"(a), "l"(b), "n"(SD));
+}
+#endif
+
+// N-stationary persistent m64n256k32.s32.s8.s8 WGMMA GEMM (K=384, N%256==0) with SWIZZLE_128B TMA store.
+__global__ void __launch_bounds__(384, 1) preWn8_n256K(const __grid_constant__ ParamsS8 p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int NST_A = 3;
+  constexpr int AB = 128 * 128;    // 16 KiB per 128-K chunk
+  constexpr int BB = 256 * 128;    // 32 KiB per 128-K chunk
+  constexpr int OB = 64 * 128 * 2; // 16 KiB per 128-col half
+  extern __shared__ __align__(1024) uint8_t smGemm[];
+  uint8_t* sB = smGemm;                                 // 96 KiB
+  uint8_t* sA = sB + 3 * BB;                            // 48 KiB
+  uint8_t* sOut = sA + NST_A * AB;                      // 64 KiB
+  float* sWsc = reinterpret_cast<float*>(sOut + 4 * OB); // 1024 B
+  float* sBias = sWsc + 256;                             // 1024 B
+  uint64_t* bFull = reinterpret_cast<uint64_t*>(sBias + 256);
+  uint64_t* bEmpty = bFull + 1;
+  uint64_t* aFull = bEmpty + 1;
+  uint64_t* aEmpty = aFull + NST_A;
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int nTiles = p.N >> 8;
+  const int mTiles = (p.M + 127) / 128;
+  const int totalMT = nTiles * mTiles;
+  const int tBeg = ((int)blockIdx.x * totalMT) / (int)gridDim.x;
+  const int tEnd = (((int)blockIdx.x + 1) * totalMT) / (int)gridDim.x;
+
+  if (tid == 0) {
+    barInit(bFull, 1); barInit(bEmpty, 2);
+    for (int s = 0; s < NST_A; ++s) { barInit(aFull + s, 1); barInit(aEmpty + s, 2); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (tBeg >= tEnd) return;
+  const int ntBeg = tBeg / mTiles, ntEnd = (tEnd - 1) / mTiles;
+
+  if (wg == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    if (tid == 0) {
+      int aStep = 0;
+      for (int nt = ntBeg, wIter = 0; nt <= ntEnd; ++nt, ++wIter) {
+        const int mBeg = (nt == ntBeg) ? (tBeg % mTiles) : 0;
+        const int mEnd = (nt == ntEnd) ? (((tEnd - 1) % mTiles) + 1) : mTiles;
+        if (wIter > 0) barWait(bEmpty, (wIter - 1) & 1);
+        const int n0 = nt * 256;
+        barExpect(bFull, 3 * BB);
+#pragma unroll
+        for (int kc = 0; kc < 3; ++kc) {
+          tmaLoad2D(su(sB + kc * BB),             &p.tmB, bFull, kc * 128, n0);
+          tmaLoad2D(su(sB + kc * BB + 128 * 128), &p.tmB, bFull, kc * 128, n0 + 128);
+        }
+        for (int mt = mBeg; mt < mEnd; ++mt) {
+          const int m0 = mt * 128;
+#pragma unroll
+          for (int kc = 0; kc < 3; ++kc) {
+            const int st = aStep % NST_A, ph = (aStep / NST_A) & 1;
+            if (aStep >= NST_A) barWait(aEmpty + st, ph ^ 1);
+            barExpect(aFull + st, AB);
+            tmaLoad2D(su(sA + st * AB),            &p.tmA, aFull + st, kc * 128, m0);
+            tmaLoad2D(su(sA + st * AB + 64 * 128), &p.tmA, aFull + st, kc * 128, m0 + 64);
+            ++aStep;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n");
+  const int cwg = wg - 1, ltid = tid - 128, g = lane >> 2, tig = lane & 3, row0 = wiw * 16 + g, row1 = row0 + 8;
+  int aStep = 0;
+  for (int nt = ntBeg, wIter = 0; nt <= ntEnd; ++nt, ++wIter) {
+    const int mBeg = (nt == ntBeg) ? (tBeg % mTiles) : 0;
+    const int mEnd = (nt == ntEnd) ? (((tEnd - 1) % mTiles) + 1) : mTiles;
+    const int n0 = nt * 256;
+    sBias[ltid] = __half2float(p.bias[n0 + ltid]);
+    sWsc[ltid]  = p.wSc[n0 + ltid];
+    barWait(bFull, wIter & 1);
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+
+    for (int mt = mBeg; mt < mEnd; ++mt) {
+      const int m0 = mt * 128 + cwg * 64, r0 = m0 + row0, r1 = m0 + row1;
+      const float rsc0 = (r0 < p.M) ? __ldg(p.rowSc + r0) : 0.f;
+      const float rsc1 = (r1 < p.M) ? __ldg(p.rowSc + r1) : 0.f;
+      int32_t iacc[128];
+#pragma unroll
+      for (int kc = 0; kc < 3; ++kc) {
+        const int st = aStep % NST_A, ph = (aStep / NST_A) & 1;
+        barWait(aFull + st, ph);
+        const uint32_t aBase = su(sA + st * AB + cwg * 64 * 128);
+        const uint32_t bBase = su(sB + kc * BB);
+        wgFence();
+        if (kc == 0) igmma256<0>(iacc, desc128(aBase +  0), desc128(bBase +  0));
+        else         igmma256<1>(iacc, desc128(aBase +  0), desc128(bBase +  0));
+        igmma256<1>(iacc, desc128(aBase + 32), desc128(bBase + 32));
+        igmma256<1>(iacc, desc128(aBase + 64), desc128(bBase + 64));
+        igmma256<1>(iacc, desc128(aBase + 96), desc128(bBase + 96));
+        wgCommit();
+        if (kc > 0) {
+          wgWait<1>();
+          if ((tid & 127) == 0) barArrive(aEmpty + ((aStep - 1) % NST_A));
+        }
+        ++aStep;
+      }
+      wgWait<0>();
+      if ((tid & 127) == 0) barArrive(aEmpty + ((aStep - 1) % NST_A));
+      if (m0 >= p.M) continue;
+
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        if ((tid & 127) == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+        asm volatile("bar.sync %0, 128;\n" :: "r"(cwg + 2) : "memory");
+        uint8_t* myOut = sOut + (cwg * 2 + h) * OB;
+        half2* o0L = reinterpret_cast<half2*>(myOut + row0 * 128);
+        half2* o1L = reinterpret_cast<half2*>(myOut + row1 * 128);
+        half2* o0R = reinterpret_cast<half2*>(myOut + 8192 + row0 * 128);
+        half2* o1R = reinterpret_cast<half2*>(myOut + 8192 + row1 * 128);
+#pragma unroll
+        for (int jj = 0; jj < 16; ++jj) {
+          const int j = h * 16 + jj;
+          const float2 bs = *reinterpret_cast<const float2*>(sBias + j * 8 + tig * 2);
+          const float2 ws = *reinterpret_cast<const float2*>(sWsc  + j * 8 + tig * 2);
+          const int swc = ((jj & 7) ^ g) * 4 + tig;
+          const half2 h0 = __floats2half2_rn(fmaf((float)iacc[4*j+0], rsc0*ws.x, bs.x), fmaf((float)iacc[4*j+1], rsc0*ws.y, bs.y));
+          const half2 h1 = __floats2half2_rn(fmaf((float)iacc[4*j+2], rsc1*ws.x, bs.x), fmaf((float)iacc[4*j+3], rsc1*ws.y, bs.y));
+          if (jj < 8) { o0L[swc] = h0; o1L[swc] = h1; } else { o0R[swc] = h0; o1R[swc] = h1; }
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        asm volatile("bar.sync %0, 128;\n" :: "r"(cwg + 2) : "memory");
+        if ((tid & 127) == 0) {
+          tmaStore2D(&p.tmD, su(myOut),        n0 + h * 128,      m0);
+          tmaStore2D(&p.tmD, su(myOut) + 8192, n0 + h * 128 + 64, m0);
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+      }
+    }
+    // Both consumer WGs must finish reading sBias/sWsc/sB before next nt overwrites them.
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    if ((tid & 127) == 0) barArrive(bEmpty);
+  }
+  asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+struct CachedWMax { uint32_t* dMaxBits = nullptr; bool bad = false; };
+inline CachedWMax getWChanMax(const half* wn, const half* bn, int N) {
+  static std::map<const half*, CachedWMax> cache;
+  static const bool hook = (FORGET_HOOKS.push_back([] {
+    for (auto& kv : cache) if (kv.second.dMaxBits) cudaFree(kv.second.dMaxBits);
+    cache.clear();
+  }), true);
+  (void)hook;
+  auto it = cache.find(wn);
+  if (it != cache.end()) return it->second;
+  CachedWMax c{};
+  CK(cudaMalloc(&c.dMaxBits, 385 * sizeof(uint32_t)));
+  CK(cudaMemsetAsync(c.dMaxBits, 0, 385 * sizeof(uint32_t), STREAM));
+  preWn8WChanMaxK<<<384, 256, 0, STREAM>>>(wn, bn, N, c.dMaxBits, c.dMaxBits + 384);
+  uint32_t hBad = 0;
+  CK(cudaMemcpyAsync(&hBad, c.dMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  c.bad = (hBad != 0);
+  cache[wn] = c;
+  return c;
+}
+
+inline int smCount() {
+  static int n = 0;
+  if (!n) {
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev));
+    if (n <= 0) n = 132;
+  }
+  return n;
+}
+
+inline void makeMap2D(CUtensorMap* m, const void* ptr, int rows, int cols, int boxR, int boxC,
+                      CUtensorMapDataType dt, int eb) {
+  cuuint64_t dims[2] = { (cuuint64_t)cols, (cuuint64_t)rows };
+  cuuint64_t strides[1] = { (cuuint64_t)cols * (cuuint64_t)eb };
+  cuuint32_t box[2] = { (cuuint32_t)boxC, (cuuint32_t)boxR };
+  cuuint32_t elem[2] = { 1, 1 };
+  CUresult r = tc5a::encoder()(m, dt, 2, const_cast<void*>(ptr), dims, strides, box, elem,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "prewn8: cuTensorMapEncodeTiled err %d\n", (int)r); lfExit(1); }
+}
+
+inline void ensureAttr() {
+  constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
+  constexpr size_t SMEM_N256  = 3 * 256 * 128 + 3 * 128 * 128 + 4 * 64 * 128 * 2 + 3072;
+  static LF_TLS bool aPack = false, aGemm = false;
+  if (!aPack) { smemAttrNamed(preWn8PackWK, SMEM_PACKW, "prewn8::preWn8PackWK"); aPack = true; }
+  if (!aGemm) { smemAttrNamed(preWn8_n256K, SMEM_N256,  "prewn8::preWn8_n256K"); aGemm = true; }
+}
+
+inline void gemm(const int8_t* X8, const float* rowSc, const int8_t* W8, const float* wSc,
+                 const half* bias, half* D, int M, int N, bool planOnly = false) {
+  constexpr size_t SMEM_N256 = 3 * 256 * 128 + 3 * 128 * 128 + 4 * 64 * 128 * 2 + 3072;
+  ensureAttr();
+  if (planOnly || M <= 0 || N <= 0) return;
+  ParamsS8 p{};
+  makeMap2D(&p.tmA, X8, M, 384, 64, 128, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1);
+  makeMap2D(&p.tmB, W8, N, 384, 128, 128, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1);
+  makeMap2D(&p.tmD, D,  M, N,   64, 64,  CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2);
+  p.rowSc = rowSc; p.wSc = wSc; p.bias = bias; p.M = M; p.N = N;
+  const int totalMT = (N >> 8) * ((M + 127) / 128);
+  const int grid = std::min(smCount(), std::max(1, totalMT));
+  preWn8_n256K<<<(unsigned)grid, 384, SMEM_N256, STREAM>>>(p);
+}
+} // namespace prewn8
+#endif
+
 // the window's inputs: `levels` levels' rows of the compact tables from level s on (s read from the sampler's loop state when
 // that is given - a loop body's first kernel, launched without early start, so the step index is the one the body before left)
 __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int S,
                              const uint64_t* __restrict__ cn, uint64_t* __restrict__ cnWin,
                              const uint64_t* __restrict__ condT, uint64_t* __restrict__ condTWin,
-                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win) {
+                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win,
+                             const uint64_t* __restrict__ cn8 = nullptr, uint64_t* __restrict__ cn8Win = nullptr,
+                             const float* __restrict__ cn8Sc = nullptr, float* __restrict__ cn8ScWin = nullptr,
+                             size_t rowsPerLevel = 0) {
   const int s = dStepIdx ? dStepIdx[0] : sHost;
   const size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // (an 8-byte word of the window)
-  if (w < wordsH * levels) {
+  if ((cn || condT) && w < wordsH * levels) {
     size_t level = (size_t)s + w / wordsH; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
     const size_t src = level * wordsH + w % wordsH;
-    cnWin[w] = cn[src];
+    if (cn) cnWin[w] = cn[src];
     if (condT) condTWin[w] = condT[src];
   }
-  if (cond8 && w < words8 * levels) {
+  if ((cond8 || cn8) && w < words8 * levels) {
     size_t level = (size_t)s + w / words8; if (level > (size_t)S - 1) level = (size_t)S - 1;
-    cond8Win[w] = cond8[level * words8 + w % words8];
+    const size_t src = level * words8 + w % words8;
+    if (cond8) cond8Win[w] = cond8[src];
+    if (cn8) cn8Win[w] = cn8[src];
+  }
+  if (cn8Sc && w < rowsPerLevel * levels) {
+    size_t level = (size_t)s + w / rowsPerLevel; if (level > (size_t)S - 1) level = (size_t)S - 1;
+    cn8ScWin[w] = cn8Sc[level * rowsPerLevel + w % rowsPerLevel];
   }
 }
 inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
   if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
   const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
+  const size_t nCopy = (f.preCn || f.preCondT) ? (wordsH * levels) : (words8 * levels);
   if (!planOnly)
-  preGWinCopyK<<<blocks(wordsH * levels), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
+  preGWinCopyK<<<blocks(nCopy), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
       reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
       reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
-      reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win));
+      reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win),
+      reinterpret_cast<const uint64_t*>(f.preCn8), reinterpret_cast<uint64_t*>(f.preCn8Win),
+      f.preCn8Sc, f.preCn8ScWin, (size_t)f.n);
   // (a product stays under 2^30 elements, as the whole table's chunks do: whole levels a call)
   const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
   const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
-  for (size_t r0 = 0; r0 < rows; r0 += perN)
-    preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, (int)std::min(perN, rows - r0), f.preCc, false,
+  for (size_t r0 = 0; r0 < rows; r0 += perN) {
+    const int r = (int)std::min(perN, rows - r0);
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    if (f.preWn8) prewn8::gemm(f.preCn8Win + r0 * Cc, f.preCn8ScWin + r0, f.preWn8, f.preWn8Sc, f.preBn,
+                               DT_PRE_GN + r0 * f.preLdn, r, f.preLdn, planOnly);
+    else
+#endif
+    preGLtGemm(f.preWn, f.preCnWin + r0 * Cc, DT_PRE_GN + r0 * f.preLdn, f.preBn, f.preLdn, r, f.preCc, false,
                nullptr, nullptr, planOnly, !f.preNorm16Safe);
+  }
   for (size_t r0 = 0; r0 < rows; r0 += perR) {
     const int r = (int)std::min(perR, rows - r0);
     if (f.preCond8) preGLtGemm(f.preW8, f.preCond8Win + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, true,
@@ -5016,6 +5493,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
   f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
+  f.preWn8 = f.preCn8 = nullptr; f.preCn8Win = nullptr; f.preWn8Sc = f.preCn8Sc = nullptr; f.preCn8ScWin = nullptr;
   static const bool preGOn = !(getenv("AF3_PRE_G") && !atoi(getenv("AF3_PRE_G")));
   static const bool preGLtOn = !(getenv("AF3_PRE_G_LT") && !atoi(getenv("AF3_PRE_G_LT")));
   TransformerCache& tc = TCACHE;
@@ -5023,7 +5501,6 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
-    const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
     // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
     // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
@@ -5032,27 +5509,38 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     // AF3_PRE_G_WIN=0: never a window; =n: a window of n levels (at least a body's) even where the table fits
     static const int preGWinEnv = getenv("AF3_PRE_G_WIN") ? atoi(getenv("AF3_PRE_G_WIN")) : -1;
     const bool ltForm = preGLtOn && (Cc & 31) == 0 && (ldn & 15) == 0 && (ldr & 15) == 0;
+    static const int raw8Env = getenv("AF3_PRE_G_RAW8") ? atoi(getenv("AF3_PRE_G_RAW8")) : -1;
+    const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && (fp8Tensor() || fp8TriHopper()) && (raw8Env >= 2 || af3OrOb0Pre))
+                                      : (fp8TriHopper() && (af3OwnPre || ob0ApproxOk));
+    static const int wn8Env = getenv("AF3_PRE_G_WN8") ? atoi(getenv("AF3_PRE_G_WN8")) : 1;
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    const bool wantWn8 = ltForm && wn8Env > 0 && useRaw8 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
+                         && hopperKernels() && Cc == 384 && (ldn & 255) == 0;
+#else
+    const bool wantWn8 = false;
+#endif
+    const size_t wn8BaseBytes = wantWn8 ? ((size_t)ldn * ((size_t)Cc + 4) + rows * ((size_t)Cc + 4)) : 0;
+    const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4 + wn8BaseBytes;
     const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
     const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
     int win = winForm && preGWinEnv > 0 ? winLevels : 0;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
-    auto winBytes = [&](int w) { return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca) * 2 + rows * (size_t)Ca * 4; };
+    auto winBytes = [&](int w) {
+      return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca + (wantWn8 ? (Cc + 4) : 0)) * 2 + rows * (size_t)Ca * 4 + wn8BaseBytes;
+    };
     bool take = false;
     if (Cc == Cs) {
-      if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
+      if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8" });
       if (!win && !take && winForm) win = winLevels;
-      if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT" });
+      if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8" });
     }
     const size_t gRows = win ? (size_t)win * n : rows;
     if (take) {
       DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
       DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
       if (ltForm) {
-        // Exact same precision contract as diffusionTransformer (line 1655):
-        // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3 (and OB0 under --approx) in 8-bit mode.
-        static const int raw8Env = getenv("AF3_PRE_G_RAW8") ? atoi(getenv("AF3_PRE_G_RAW8")) : -1;
-        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && (fp8Tensor() || fp8TriHopper()) && (raw8Env >= 2 || af3OrOb0Pre))
-                                          : (fp8TriHopper() && (af3OwnPre || ob0ApproxOk));
+        // wRaw uses e4m3 FP8 on Hopper AF3 (and OB0 under --approx) in 8-bit mode.
+        // wNorm uses FP16 by default, or #707 INT8 + balanced power-of-two channel gauge in 8a2 (AF3_PRE_G_WN8=0 reverts).
         const half* wn = Wh(tc.wNorm);
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);
@@ -5067,11 +5555,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         static const int f16AnyEnv = getenv("AF3_PRE_G_F16_ANY") ? atoi(getenv("AF3_PRE_G_F16_ANY")) : 1;
         const bool wantF16Pre = (af3OwnPre || (f16AnyEnv > 0 && ob0ApproxOk)) && preGF16Active();
         PreGWBound wnB{}, wrB{};
-        if (wantF16Pre) {
-          wnB = preGWeightBound(wn, bn, ldn, Cc);
-          if (!useRaw8) wrB = preGWeightBound(wr, br, ldr, Cc);
-        }
-        bool norm16Safe = false, raw16Safe = false;
+        if (wantF16Pre && !wantWn8) wnB = preGWeightBound(wn, bn, ldn, Cc);
+        if (wantF16Pre && !useRaw8) wrB = preGWeightBound(wr, br, ldr, Cc);
+        bool norm16Safe = false, raw16Safe = false, useWn8 = false;
+        int8_t *wn8 = nullptr, *cn8 = nullptr;
+        float *wn8Sc = nullptr, *cn8Sc = nullptr;
         if (useRaw8) {
           struct PackedW8 { uint8_t* w = nullptr; float* dInvSc = nullptr; };
           static std::map<const half*, PackedW8> packedRaw8;
@@ -5099,22 +5587,79 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
           const size_t elems4 = (rows * Cc) >> 2;
           preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
-          if (wantF16Pre && !wnB.bad) {
-            uint32_t hNB = 0;
-            CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
-            CK(cudaStreamSynchronize(STREAM));
-            const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
-            float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
-            norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
-            if (getenv("AF3_PRE_G_F16_DBG"))
-              fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+          if (wantWn8) {
+            const auto wMax = prewn8::getWChanMax(wn, bn, ldn);
+            if (!wMax.bad) {
+              uint32_t* dXMaxBits = scratch<uint32_t>("pre.wn8XMax", 385);
+              CK(cudaMemsetAsync(dXMaxBits, 0, 385 * sizeof(uint32_t), STREAM));
+              prewn8::preWn8XChanMaxK<<<(unsigned)prewn8::smCount(), 384, 0, STREAM>>>(cn, rows, dXMaxBits, dXMaxBits + 384);
+              uint32_t hXBad = 0;
+              CK(cudaMemcpyAsync(&hXBad, dXMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+              CK(cudaStreamSynchronize(STREAM));
+              if (!hXBad) {
+                useWn8 = true;
+                prewn8::ensureAttr();
+                float* dGauge = scratch<float>("pre.wn8Gauge", 768);
+                float* dInvG = dGauge + 384;
+                wn8 = scratch<int8_t>("pre.wn8", (size_t)ldn * Cc);
+                wn8Sc = scratch<float>("pre.wn8Sc", ldn);
+                cn8 = scratch<int8_t>("pre.cn8", rows * Cc);
+                cn8Sc = scratch<float>("pre.cn8Sc", rows);
+                constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
+                prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG);
+                prewn8::preWn8PackWK<<<(unsigned)(ldn / 32), 256, SMEM_PACKW, STREAM>>>(wn, dInvG, wn8, wn8Sc, ldn);
+                prewn8::preWn8PackXK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, rows);
+              }
+            }
+            if (getenv("AF3_PRE_G_WN8_DBG")) {
+              fprintf(stderr, "preWn8: use=%d rows=%zu ldn=%d win=%d wBad=%d\n", (int)useWn8, rows, ldn, win, (int)wMax.bad);
+              if (useWn8 && atoi(getenv("AF3_PRE_G_WN8_DBG")) >= 2) {
+                CK(cudaStreamSynchronize(STREAM));
+                std::vector<int8_t> hW(std::min<size_t>((size_t)ldn * Cc, 1 << 20)), hX(std::min<size_t>(rows * Cc, 1 << 20));
+                std::vector<float> hWs(ldn), hXs(rows);
+                CK(cudaMemcpy(hW.data(), wn8, hW.size(), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hX.data(), cn8, hX.size(), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hWs.data(), wn8Sc, (size_t)ldn * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hXs.data(), cn8Sc, rows * 4, cudaMemcpyDeviceToHost));
+                uint64_t cw = 14695981039346656037ull, cx = 14695981039346656037ull;
+                for (auto b : hW) cw = (cw ^ (uint8_t)b) * 1099511628211ull;
+                for (auto f_ : hWs) { uint32_t u; memcpy(&u, &f_, 4); cw = (cw ^ u) * 1099511628211ull; }
+                for (auto b : hX) cx = (cx ^ (uint8_t)b) * 1099511628211ull;
+                for (auto f_ : hXs) { uint32_t u; memcpy(&u, &f_, 4); cx = (cx ^ u) * 1099511628211ull; }
+                fprintf(stderr, "preWn8Hash: W=%016llx X=%016llx\n", (unsigned long long)cw, (unsigned long long)cx);
+              }
+            }
+          }
+#endif
+          if (!useWn8 && wantF16Pre) {
+            if (wantWn8) wnB = preGWeightBound(wn, bn, ldn, Cc);
+            if (!wnB.bad) {
+              uint32_t hNB = 0;
+              CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+              CK(cudaStreamSynchronize(STREAM));
+              const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
+              float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
+              norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
+              if (getenv("AF3_PRE_G_F16_DBG"))
+                fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+            }
           }
           if (win) {
             f.preCond8 = cond8; f.preCond8Win = scratch<uint8_t>("pre.cond8Win", gRows * Cc);
             f.preW8 = pw.w; f.preDInvSc = pw.dInvSc; f.preDInvScX = dInvScX; f.preCondT = nullptr; f.preCondTWin = nullptr;
+            if (useWn8) {
+              f.preWn8 = wn8; f.preWn8Sc = wn8Sc; f.preCn8 = cn8; f.preCn8Sc = cn8Sc;
+              f.preCn8Win = scratch<int8_t>("pre.cn8Win", gRows * Cc);
+              f.preCn8ScWin = scratch<float>("pre.cn8ScWin", gRows);
+            }
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
             const size_t r = std::min(perN, rows - r0);
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+            if (useWn8) prewn8::gemm(cn8 + r0 * Cc, cn8Sc + r0, wn8, wn8Sc, bn, DT_PRE_GN + r0 * ldn, (int)r, ldn, false);
+            else
+#endif
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
           }
           for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
@@ -5158,11 +5703,12 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         if (win) {
           f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
           f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
-          f.preCn = cn; f.preCnWin = scratch<half>("pre.cnWin", gRows * Cc);
+          f.preCn = useWn8 ? nullptr : cn;
+          f.preCnWin = useWn8 ? nullptr : scratch<half>("pre.cnWin", gRows * Cc);
           // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
           // count's first products of the process run eagerly once)
-          static LF_TLS std::set<std::tuple<int, int, int, int, bool, bool, bool>> ranEager;      // (rows, the two widths, K, e4m3, f16N, f16R)
-          const bool f16n = f.preNorm16Safe && preGF16Active();
+          static LF_TLS std::set<std::tuple<int, int, int, int, bool, int, bool>> ranEager;      // (rows, the two widths, K, e4m3, nMode, f16R)
+          const int f16n = useWn8 ? 2 : ((f.preNorm16Safe && preGF16Active()) ? 1 : 0);
           const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
           for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
             preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);

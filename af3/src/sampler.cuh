@@ -2,6 +2,12 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include <charconv>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <atomic>
+#include <cerrno>
 #include "matrixjson.cuh"
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
@@ -1596,6 +1602,94 @@ inline std::string confidencesChainId(int a) {
   std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
   return id;
 }
+// (fable #711) A confidences file whose pages exist before its bytes do. On a host with 4 KB pages a file's first write
+// costs 2 to 3 times a write onto pages that are there (ext4, x86: 2.2 ms against 0.9 for 4.5 MB, 14 against 8 for 27),
+// and the last sample's file is the end of the fold's clock. Half of the file - the contact matrix's text - is the
+// trunk's, known before a sample's head has run; what precedes it is the atoms' chain ids and their pLDDT, and a pLDDT
+// prints as five characters unless it is below 10 or 100. So, while the head runs and where no file of that name exists:
+// a temporary beside it (created exclusively, this sample's own) gets the contact text where it will stand if every
+// pLDDT is of five, and zeros up to the size the PAE's text is expected to take. When the head is in, its text goes onto
+// those pages, the contact text is written again only if the head came out another length, the temporary is cut to its
+// length and renamed to the file's name. A name that exists already - a rerun's file, a link, anything - is written the
+// plain way, as it was (replacing a file by a rename frees its blocks at the very end: 100 ms for 27 MB on that host).
+// The temporary is removed on every way out and a file's bytes are what they were. Any failure: the plain way.
+// AF3_FILE_AHEAD=0: every file the plain way.
+struct ConfidencesAhead {
+  int fd = -1;                               // the temporary
+  std::string path, temp;
+  size_t ctAt = 0, ctSize = 0;               // where the contact text stands in it, and how long it is
+  ConfidencesAhead() = default;
+  ConfidencesAhead(const ConfidencesAhead&) = delete;
+  ConfidencesAhead& operator=(const ConfidencesAhead&) = delete;
+  ~ConfidencesAhead() { drop(); }
+  void drop() {
+    if (fd >= 0) { ::close(fd); fd = -1; }
+    if (!temp.empty()) { ::unlink(temp.c_str()); temp.clear(); }       // (only ever this sample's temporary)
+    ctSize = 0;
+  }
+  static bool put(int fd, const char* p, size_t len, size_t at) {
+    while (len) {
+      const ssize_t w = ::pwrite(fd, p, len, (off_t)at);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) return false;
+      p += w; at += (size_t)w; len -= (size_t)w;
+    }
+    return true;
+  }
+};
+// 1 (default) on, 0 off; for tests: 2 / 4 = the head guessed three bytes long / short (the contact text is put twice),
+// 3 = the last step fails (dropped, and the file written the plain way)
+inline int confidencesAheadMode() {
+  static const int m = getenv("AF3_FILE_AHEAD") ? atoi(getenv("AF3_FILE_AHEAD")) : 1;
+  return m;
+}
+inline bool confidencesAheadOn() { return confidencesAheadMode() != 0; }
+// how long a confidences file's head is - the atoms' chain ids and pLDDT, as writeConfidencesFile writes them - if every
+// pLDDT prints as five characters
+inline size_t confidencesHeadGuess(const std::vector<size_t>& order, int n, int dense, bool contacts) {
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+  std::vector<size_t> idLen(n);
+  for (int i = 0; i < n; ++i) idLen[i] = i > 0 && asym[i] == asym[i - 1] ? idLen[i - 1] : confidencesChainId(asym[i]).size() + 2;
+  size_t len = strlen("{\"atom_chain_ids\": [") + strlen("],\n \"atom_plddts\": [") + strlen("],\n");
+  for (size_t k = 0; k < order.size(); ++k) len += (k ? 4 : 0) + idLen[order[k] / dense] + 5;
+  if (contacts) len += strlen(" \"contact_probs\": ");
+  return len;
+}
+// while the sample's head runs (contactText: the contact matrix's text, or null where the file's is rendered late)
+inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, const std::vector<size_t>& order, int n,
+                             int dense, bool contacts, const std::string* contactText) {
+  try {
+    a.path = confidencesStem(pdbPath) + "_confidences.json";
+    struct stat st;
+    if (::lstat(a.path.c_str(), &st) == 0 || errno != ENOENT) return;       // (a name that exists: the plain way)
+    size_t head = confidencesHeadGuess(order, n, dense, contacts);
+    if (confidencesAheadMode() == 2) head += 3;
+    if (confidencesAheadMode() == 4 && head > 3) head -= 3;
+    const size_t rest = (size_t)n * n * 7 + (size_t)n * 16 + 256;         // (the PAE's text and the tail, expected)
+    // (the pages made ahead reach past the file's end by a little: under a file-size limit that the file itself would
+    // meet, the zeros would not - and a write over the limit is a signal, not an error to fall back from. The plain way)
+    struct rlimit lim;
+    if (::getrlimit(RLIMIT_FSIZE, &lim) != 0) return;
+    if (lim.rlim_cur != RLIM_INFINITY && (rlim_t)(head + (contactText ? contactText->size() : 0) + rest) > lim.rlim_cur) return;
+    static std::atomic<unsigned> serial{0};
+    a.temp = a.path + ".part" + std::to_string((long)getpid()) + "-" + std::to_string(serial.fetch_add(1));
+    a.fd = ::open(a.temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (a.fd < 0) { a.temp.clear(); return; }
+    static const std::vector<char> zeros((size_t)1 << 20, 0);
+    auto fill = [&](size_t at, size_t len) {
+      for (; len; ) {
+        const size_t w = std::min(len, zeros.size());
+        if (!ConfidencesAhead::put(a.fd, zeros.data(), w, at)) return false;
+        at += w; len -= w;
+      }
+      return true;
+    };
+    bool ok = fill(0, head);
+    if (ok && contactText) { ok = ConfidencesAhead::put(a.fd, contactText->data(), contactText->size(), head); a.ctAt = head; a.ctSize = contactText->size(); }
+    ok = ok && fill(head + a.ctSize, rest);
+    if (!ok) a.drop();
+  } catch (...) { a.drop(); }
+}
 // <stem>_confidences.json. paeText(): the PAE's text in pieces (matrixjson::renderParts, or append's in one), asked for
 // once the head and the contact matrix are written - af3.cu's sample thread starts this file as soon as the sample's
 // pLDDT is on the host, while its PAE is still being rendered.
@@ -1604,7 +1698,7 @@ inline std::string confidencesChainId(int a) {
 template <class PaeText>
 inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
                                  const std::vector<float>& plddt, const std::vector<float>& contact,
-                                 const std::string* contactText, PaeText&& paeText) {
+                                 const std::string* contactText, PaeText&& paeText, ConfidencesAhead* ahead = nullptr) {
   const std::string stem = confidencesStem(pdbPath);
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
@@ -1649,14 +1743,35 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
   tail += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) tail += ", "; tail += std::to_string(res[i]); }
   tail += "]}\n";
+  // (the PAE's text is asked for once the head and the contact matrix are out, as it was)
+  std::vector<std::string> parts;
+  bool haveParts = false;
+  auto pae = [&]() -> const std::vector<std::string>& {
+    if (!haveParts) { parts = paeText(); haveParts = true; }
+    return parts;
+  };
+  if (ahead && ahead->fd >= 0) {               // (fable #711) onto pages that exist
+    size_t at = 0;
+    bool ok = true;
+    auto put = [&](const std::string& t) { ok = ok && ConfidencesAhead::put(ahead->fd, t.data(), t.size(), at); at += t.size(); };
+    put(j);
+    if (ct) { if (ahead->ctSize && ahead->ctAt == at && ahead->ctSize == ct->size()) at += ct->size(); else put(*ct); }
+    put(mid);
+    for (const auto& part : pae()) put(part);
+    put(tail);
+    ok = ok && ::ftruncate(ahead->fd, (off_t)at) == 0 && confidencesAheadMode() != 3;
+    const int fd = ahead->fd;
+    ahead->fd = -1;
+    ok = ::close(fd) == 0 && ok;
+    if (ok) { ok = ::rename(ahead->temp.c_str(), ahead->path.c_str()) == 0; if (ok) ahead->temp.clear(); }
+    if (ok) return;
+    ahead->drop();                             // (and the file the plain way)
+  }
   struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ openOut(stem + "_confidences.json", "w") };
   fwrite(j.data(), 1, j.size(), o.f);
   if (ct) fwrite(ct->data(), 1, ct->size(), o.f);
   fwrite(mid.data(), 1, mid.size(), o.f);
-  {
-    const std::vector<std::string> parts = paeText();
-    for (const auto& part : parts) fwrite(part.data(), 1, part.size(), o.f);
-  }
+  for (const auto& part : pae()) fwrite(part.data(), 1, part.size(), o.f);
   fwrite(tail.data(), 1, tail.size(), o.f);
 }
 // The summary's two n x n reductions, apart from its writing, so that af3.cu's sample thread can run them ahead, from

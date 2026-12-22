@@ -570,9 +570,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
         hA[c] = pack_h2(acc[4 * c] + b0, acc[4 * c + 1] + b1);
         hB[c] = pack_h2(acc[4 * c + 2] + b0, acc[4 * c + 3] + b1);
       }
-      if (elect) {
-        if (wg0 + 64 >= p.wRows) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-        else asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+      if (elect) {      // the two slots alternate only while both halves store: a tail with 64 rows or fewer commits rh 0 alone, so its own slot may still be read
+        if (wg0 + 64 < p.wRows) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+        else asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       }
       named_bar_sync(bar, 128);
 #pragma unroll
