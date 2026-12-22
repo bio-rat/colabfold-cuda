@@ -33,7 +33,15 @@ __device__ __forceinline__ float2 ldCluster(const float2* local, unsigned rank) 
 }
 #endif
 
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(NTHR, 1) ctLn90K(const __grid_constant__ P p) {
+// (sm_89 has no clusters and nvcc rejects the attribute there, so mixed-architecture builds failed on it; the body is Hopper-only
+// already. Reported by Quentin Rouger, mixed-build control by Stanislav S Moroz, checked by ChatGPT: 90 / 90a keep 4,1,1)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define AF3_CTLN_CLUSTER __cluster_dims__(4, 1, 1)
+#else
+#define AF3_CTLN_CLUSTER
+#endif
+__global__ void AF3_CTLN_CLUSTER __launch_bounds__(NTHR, 1) ctLn90K(const __grid_constant__ P p) {
+#undef AF3_CTLN_CLUSTER
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace dgemm90;
   extern __shared__ __align__(1024) uint8_t sm[];
