@@ -237,11 +237,10 @@ inline bool qPackedOn(int n) {
 inline int qHintMode() { static const int v = getenv("AF3_Q_HINT") ? atoi(getenv("AF3_Q_HINT")) : 1; return v < 0 ? 0 : (v > 2 ? 2 : v); }
 inline int qOrderMode() { static const int v = getenv("AF3_Q_ORDER") ? atoi(getenv("AF3_Q_ORDER")) : 1; return v != 0 ? 1 : 0; }
 // (fable #673: L2 evict_last on the bias requests of the pair attention stream kernels - AF3_B_HINT bit 0 = the 16-bit
-// kernels streamRows16_4x4K / 4x3K; bit 2 = the 8-bit streamRows8_4x4K up to 1,088 keys (bias plane up to 9 MiB: it and a wave
-// fit one SM group's ~24 MiB of L2); bit 1 = the 8-bit kernel at every length (opt-in: at 1,200 it loses with interleaved and
-// with packed Q, R10 SXM +3.7 ms, GH200 #1 +5.0). Default 5, 0 off. 8-bit up to 1,088: GH200 #1 R10 800 -3.8 ms (6/8);
-// GH200 #2 trunk of 3 passes 1,000 -2.3, 800 -0.7, 600 / 400 level)
-inline int biasHintMode() { static const int v = getenv("AF3_B_HINT") ? atoi(getenv("AF3_B_HINT")) : 5; return v & 7; }
+// kernels streamRows16_4x4K / 4x3K; bit 2 = the 8-bit streamRows8_4x4K up to 1,088 keys (opt-in: SXM R10 800 +2.76 ms 2/8,
+// GH200 #2 y642 -0.54 +- 0.57 level); bit 1 = the 8-bit kernel at every length (opt-in: 1,200 SXM +3.7 ms, GH200 #1 +5.0).
+// Default 1, 0 off.)
+inline int biasHintMode() { static const int v = getenv("AF3_B_HINT") ? atoi(getenv("AF3_B_HINT")) : 1; return v & 7; }
 // (ChatGPT #676 head pairs in the row-major 16-bit pair attention, built by fable: one SM group keeps ~24 MiB at L2 speed (toys
 // fable-l2part.cu / fable-l2bw.cu); the four-head row-major wave needs ~23.8 MiB a group at 1,200 keys, the pair wave 18.4
 // (ChatGPT's count); at 1,000 keys 20 MiB fit and pairs only cost Q locality. Byte-identical. AF3_H_PAIR = 0 / 1 forces; default
