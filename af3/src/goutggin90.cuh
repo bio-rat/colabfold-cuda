@@ -40,7 +40,7 @@ struct LayGG_ {
   static constexpr int K136_XY_O = K136_P_O + RW * HTILE;
   static constexpr int K136_BAR_O = K136_XY_O + RW * HTILE;
   static constexpr int K136_SC_O = K136_BAR_O + 128;
-  static constexpr int K136_SMEM = QKV_E8_ ? (K136_SC_O + 1152) : (K136_BAR_O + (RW == 3 ? 128 : 64));
+  static constexpr int K136_SMEM = QKV_E8_ ? (K136_SC_O + 2176) : (K136_BAR_O + (RW == 3 ? 128 : 64));
   static_assert((RW == 3 || SMEM <= 232448) && K136_SMEM <= 232448, "goutgGin90K shared memory");
 };
 using LayGG = LayGG_<2>;
@@ -90,7 +90,7 @@ struct ParamsGG {
   int x8 = 0;           // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
   CUtensorMap mv8t;
   const uint8_t* wb8 = nullptr;
-  const half *invQkv = nullptr, *invB8 = nullptr;
+  const half *invQkv = nullptr, *invB8 = nullptr, *biasQkv = nullptr, *biasB = nullptr;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -333,6 +333,11 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
   uint32_t* sScV8  = sScK + 64;
   uint32_t* sScV16 = sScV8 + 64;
   uint32_t* sScB   = sScV16 + 64;
+  uint32_t* sBiQ   = sScB + 4;
+  uint32_t* sBiK   = sBiQ + 64;
+  uint32_t* sBiV8  = sBiK + 64;
+  uint32_t* sBiV16 = sBiV8 + 64;
+  half*     sBiB   = reinterpret_cast<half*>(sBiV16 + 64);
 
   const int tid = threadIdx.x, cw = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const bool issuer = (wiw == 0 && lane == 0);
@@ -384,6 +389,11 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
       sScV8[tid]  = packH(0.0625f * __half2float(p.invQkv[256 + 2 * tid]), 0.0625f * __half2float(p.invQkv[256 + 2 * tid + 1]));
       sScV16[tid] = packH(p.vs  * __half2float(p.invQkv[256 + 2 * tid]),   p.vs  * __half2float(p.invQkv[256 + 2 * tid + 1]));
       if (tid < 4) sScB[tid] = packH(LOG2E * __half2float(p.invB8[2 * tid]), LOG2E * __half2float(p.invB8[2 * tid + 1]));
+      sBiQ[tid]   = packH(p.q8s * __half2float(p.biasQkv[2 * tid]),         p.q8s * __half2float(p.biasQkv[2 * tid + 1]));
+      sBiK[tid]   = packH(4.f   * __half2float(p.biasQkv[128 + 2 * tid]),   4.f   * __half2float(p.biasQkv[128 + 2 * tid + 1]));
+      sBiV8[tid]  = packH(0.0625f * __half2float(p.biasQkv[256 + 2 * tid]), 0.0625f * __half2float(p.biasQkv[256 + 2 * tid + 1]));
+      sBiV16[tid] = packH(p.vs  * __half2float(p.biasQkv[256 + 2 * tid]),   p.vs  * __half2float(p.biasQkv[256 + 2 * tid + 1]));
+      if (tid < 4) sBiB[tid] = __float2half_rn(LOG2E * __half2float(p.biasB[tid]));
     } else if constexpr (K136) {
       // ChatGPT #304: write each bias head h twice at rows r=2h, 2h+1 under 128B swizzle into B[kc] behind K[kc]
       const uint4 val = __ldg(reinterpret_cast<const uint4*>(p.wbKm) + tid);
@@ -861,7 +871,7 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
       const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
       const float i0 = rsqrtf(fmaxf(fmaf(-m0, m0, v0 * (1.f / 128.f)), 0.f) + 1e-5f);
       const float i1 = rsqrtf(fmaxf(fmaf(-m1, m1, v1 * (1.f / 128.f)), 0.f) + 1e-5f);
-      const float mi0 = FOLD ? fmaf(-m0, i0, 0.25f) : (-m0 * i0), mi1 = FOLD ? fmaf(-m1, i1, 0.25f) : (-m1 * i1);
+      const float mi0 = (FOLD && !QKV_E8) ? fmaf(-m0, i0, 0.25f) : (-m0 * i0), mi1 = (FOLD && !QKV_E8) ? fmaf(-m1, i1, 0.25f) : (-m1 * i1);
       if constexpr (QKV_E8) {
         const float i0s = GIN_QKV_ASC * i0, i1s = GIN_QKV_ASC * i1;
         const float mi0s = GIN_QKV_ASC * mi0, mi1s = GIN_QKV_ASC * mi1;
@@ -1288,10 +1298,16 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
               for (int nb = 0; nb < 16; ++nb) {
                 const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
                                      : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
-                const uint32_t scHi = QKV_E8 ? (blk ? sScK[4 * nb + q] : sScQ[4 * nb + q]) : scH;
                 uint32_t h0, h1; uint16_t e0, e1;
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi));
+                if constexpr (QKV_E8) {
+                  const uint32_t scHi = blk ? sScK[4 * nb + q] : sScQ[4 * nb + q];
+                  const uint32_t biHi = blk ? sBiK[4 * nb + q] : sBiQ[4 * nb + q];
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi), "r"(biHi));
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi), "r"(biHi));
+                } else {
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
+                }
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
                 *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
@@ -1339,10 +1355,16 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
                 const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
-                const uint32_t scHi = QKV_E8 ? (blk ? sScK[4 * nb + q] : sScQ[4 * nb + q]) : scH;
                 uint32_t h0, h1; uint16_t e0, e1;
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi));
+                if constexpr (QKV_E8) {
+                  const uint32_t scHi = blk ? sScK[4 * nb + q] : sScQ[4 * nb + q];
+                  const uint32_t biHi = blk ? sBiK[4 * nb + q] : sBiQ[4 * nb + q];
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi), "r"(biHi));
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi), "r"(biHi));
+                } else {
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
+                }
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
                 *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
@@ -1374,10 +1396,15 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
 #pragma unroll
               for (int ii = 0; ii < 4; ++ii) {
                 const int nb = 4 * grp + ii;
-                const uint32_t vsc = QKV_E8 ? sScV8[4 * nb + q] : 0x2c002c00u;
                 uint32_t hA, hB; uint16_t eA, eB;
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hA) : "r"(accH[2 * nb]),     "r"(vsc));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hB) : "r"(accH[2 * nb + 1]), "r"(vsc));
+                if constexpr (QKV_E8) {
+                  const uint32_t vsc = sScV8[4 * nb + q], vbi = sBiV8[4 * nb + q];
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(hA) : "r"(accH[2 * nb]),     "r"(vsc), "r"(vbi));
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(hB) : "r"(accH[2 * nb + 1]), "r"(vsc), "r"(vbi));
+                } else {
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hA) : "r"(accH[2 * nb]),     "r"(0x2c002c00u));
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hB) : "r"(accH[2 * nb + 1]), "r"(0x2c002c00u));
+                }
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eA) : "r"(hA));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eB) : "r"(hB));
                 rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u);
@@ -1417,7 +1444,7 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
             else return w;
           } else {
             if constexpr (QKV_E8) {
-              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(sScV16[4 * nb + q]));
+              asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(w) : "r"(w), "r"(sScV16[4 * nb + q]), "r"(sBiV16[4 * nb + q]));
               return w;
             }
             if (vsOn) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
@@ -1515,8 +1542,9 @@ __global__ void __launch_bounds__(LayGG_<RW, QKV_E8>::NTHR, 1) goutgGin90K(const
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pB) : "r"(abH[1]), "r"(scB));
           const __half2 hA = *reinterpret_cast<const __half2*>(&pA);
           const __half2 hB = *reinterpret_cast<const __half2*>(&pB);
-          bh0 = __hadd(__low2half(hA), __high2half(hA));
-          bh2 = __hadd(__low2half(hB), __high2half(hB));
+          const half biB = sBiB[q];
+          bh0 = __hadd(__hadd(__low2half(hA), __high2half(hA)), biB);
+          bh2 = __hadd(__hadd(__low2half(hB), __high2half(hB)), biB);
         } else {
           const float ab0 = __half2float(__low2half(*reinterpret_cast<const __half2*>(&abH[0])));
           const float ab2 = __half2float(__low2half(*reinterpret_cast<const __half2*>(&abH[1])));
@@ -1711,12 +1739,16 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   return made[key] = d;
 }
 
-// ---- Compensated E4M3 W_qkv + 2-slice W_b packer for 8-bit --approx=2 goutgGin90K & toutGin90K (AF3_GIN_QKV_E8=0 off) ----
+// ---- Unfolded zero-mean E4M3 W_qkv + 2-slice W_b packer for 8-bit --approx=2 goutgGin90K & toutGin90K (AF3_GIN_QKV_E8=0 off) ----
+// Keeps beta*W + kshift/vshift out of E4M3 weights (added in epilogue fma.rn.f16x2 at 0 extra insts), centers pure gamma*W around 0
+// (exact since sum_c z[c] = 0), searches continuous per-row E4M3 scale sc <= 512, and matches L2 row norm so Q/K softmax temp stays exact.
 struct GinQkvE8 {
   const uint8_t* w8 = nullptr;
   const uint8_t* wb8 = nullptr;
   const half* invQkv = nullptr;
   const half* invB8 = nullptr;
+  const half* biasQkv = nullptr;
+  const half* biasB = nullptr;
 };
 inline bool ginQkvE8On(int n) {
   static const bool on = !(getenv("AF3_GIN_QKV_E8") && !atoi(getenv("AF3_GIN_QKV_E8")));
@@ -1732,68 +1764,82 @@ __device__ __forceinline__ double ginE8Val(int i) {
 __device__ __forceinline__ uint8_t ginE8Code(int i) { return (uint8_t)(i < 0 ? (0x80 | -i) : i); }
 
 __global__ void __launch_bounds__(256) ginQkvPackE8CompWK(
-    const half* w, int nRows, uint8_t* out, half* invScOut) {
+    const half* src, int ldN, const float* g, const float* b, float kShiftOut, float vShiftOut,
+    int nRows, uint8_t* out, half* invScOut, half* biasOut, unsigned* dBad) {
   const int lane = threadIdx.x & 31, n = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
   if (n >= nRows) return;
-  constexpr float maxTarget = 112.f, invAct = 1.f / GIN_QKV_ASC;
-  const double kD = 128.0 / 127.0, kS = 1.0 / 16.0 - 1.0 / 127.0;
+  constexpr float invAct = 1.f / GIN_QKV_ASC;
+  float a[4], sA = 0.f, sB = 0.f;
+  unsigned bad = 0u;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = lane + 32 * j;
+    const float w = __half2float(src[(size_t)c * ldN + n]);
+    const float gv = g[c], bv = b[c];
+    if (!isfinite(w) || !isfinite(gv) || !isfinite(bv)) bad = 1u;
+    a[j] = gv * w;
+    sA += a[j];
+    sB += bv * w;
+  }
+  if (bad) atomicOr(dBad, 1u);
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) {
+    sA += __shfl_xor_sync(0xffffffffu, sA, o);
+    sB += __shfl_xor_sync(0xffffffffu, sB, o);
+  }
+  const float meanA = sA * (1.f / 128.f);
   float raw[4], mx = 0.f;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    raw[j] = __half2float(w[(size_t)n * 128 + lane + 32 * j]);
+    raw[j] = a[j] - meanA;
     mx = fmaxf(mx, fabsf(raw[j]));
   }
 #pragma unroll
   for (int o = 16; o >= 1; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  float sc = 1.f, invSc = invAct;
-  if (mx > 0.f) {
-    int e = (int)floorf(log2f(maxTarget / mx));
-    if (e > 9) e = 9;
-    if (e < -9) e = -9;
-    sc = ldexpf(1.f, e);
-    invSc = ldexpf(invAct, -e);
-  }
-  if (lane == 0) invScOut[n] = __float2half_rn(invSc);
 
-  int ti[4]; double wv[4], dl[4];
+  // Search 16 continuous per-row scales in [0.5, 1.0] * min(448 / mx, 512) to align the 3-bit E4M3 mantissa grid
+  float sc = 1.f;
+  if (mx > 0.f) {
+    const float scMax = fminf(448.f / mx, 512.f);
+    const float scMin = fmaxf(scMax * 0.5f, 1.f / 512.f);
+    double bestErr = 1e300;
+    float bestSc = scMax;
+    for (int m = 0; m < 16; ++m) {
+      const float cand = scMin + (scMax - scMin) * (m * (1.f / 15.f));
+      const double invC = 1.0 / (double)cand;
+      double err = 0.0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const double qv = ginE8Val(ginE8Idx(__nv_fp8_e4m3(raw[j] * cand))) * invC;
+        const double d = qv - (double)raw[j];
+        err += d * d;
+      }
+#pragma unroll
+      for (int o = 16; o >= 1; o >>= 1) err += __shfl_xor_sync(0xffffffffu, err, o);
+      if (err < bestErr) { bestErr = err; bestSc = cand; }
+    }
+    sc = bestSc;
+  }
+
+  int ti[4];
+  double w2 = 0.0, q2 = 0.0;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    wv[j] = (double)raw[j] * (double)sc;
-    ti[j] = ginE8Idx(__nv_fp8_e4m3((float)wv[j]));
-    dl[j] = ginE8Val(ti[j]) - wv[j];
+    ti[j] = ginE8Idx(__nv_fp8_e4m3(raw[j] * sc));
+    const double qv = ginE8Val(ti[j]);
+    w2 += (double)raw[j] * (double)raw[j];
+    q2 += qv * qv;
   }
-  double S = 0;
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
-    for (int l = 0; l < 32; ++l) S += __shfl_sync(0xffffffffu, dl[j], l);
-  for (int it = 0; it < 4 * 128; ++it) {
-    const int dir = S > 0 ? -1 : 1;
-    double best = 0; int bk = 1 << 30;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int t2 = ti[j] + dir;
-      if (t2 < -126 || t2 > 126) continue;
-      const double d2 = ginE8Val(t2) - wv[j];
-      const double dJ = kD * (d2 * d2 - dl[j] * dl[j]) + kS * ((S - dl[j] + d2) * (S - dl[j] + d2) - S * S);
-      if (dJ < best) { best = dJ; bk = lane + 32 * j; }
-    }
-#pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) {
-      const double ob = __shfl_xor_sync(0xffffffffu, best, o);
-      const int ok = __shfl_xor_sync(0xffffffffu, bk, o);
-      if (ob < best || (ob == best && ok < bk)) { best = ob; bk = ok; }
-    }
-    if (bk == (1 << 30)) break;
-    double nS = 0;
-    if ((bk & 31) == lane) {
-      const int j = bk >> 5;
-#pragma unroll
-      for (int jj = 0; jj < 4; ++jj) if (jj == j) {
-        const int bt = ti[jj] + dir; const double d2 = ginE8Val(bt) - wv[jj];
-        nS = S + (d2 - dl[jj]); dl[jj] = d2; ti[jj] = bt;
-      }
-    }
-    S = __shfl_sync(0xffffffffu, nS, bk & 31);
+  for (int o = 16; o >= 1; o >>= 1) {
+    w2 += __shfl_xor_sync(0xffffffffu, w2, o);
+    q2 += __shfl_xor_sync(0xffffffffu, q2, o);
+  }
+  const float invSc = (q2 > 0.0) ? (float)((double)invAct * sqrt(w2 / q2)) : (invAct / sc);
+  if (lane == 0) {
+    const float sh = (n >= 128 && n < 256) ? kShiftOut : (n >= 256 ? vShiftOut : 0.f);
+    invScOut[n] = __float2half_rn(invSc);
+    biasOut[n]  = __float2half_rn(sB + sh);
   }
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -1806,28 +1852,41 @@ __global__ void __launch_bounds__(256) ginQkvPackE8CompWK(
 }
 
 __global__ void __launch_bounds__(128) ginWbPack2SliceE8CompWK(
-    const half* wb4, uint8_t* out8, half* invB8) {
+    const half* wbSrc, int ldNb, const float* g, const float* b,
+    uint8_t* out8, half* invB8, half* biasB, unsigned* dBad) {
   const int lane = threadIdx.x & 31, h = threadIdx.x >> 5;
   if (h >= 4) return;
-  constexpr float maxTarget = 112.f;
   constexpr double invAct = 1.0 / (double)GIN_QKV_ASC;
-  const double kD = 128.0 / 127.0, kS = 1.0 / 16.0 - 1.0 / 127.0;
-  const float f0 = __half2float(wb4[(size_t)h * 128 + lane]);
-  const float f1 = __half2float(wb4[(size_t)h * 128 + lane + 32]);
-  const float f2 = __half2float(wb4[(size_t)h * 128 + lane + 64]);
-  const float f3 = __half2float(wb4[(size_t)h * 128 + lane + 96]);
-  const double raw0 = (double)f0, raw1 = (double)f1, raw2 = (double)f2, raw3 = (double)f3;
-  float mx = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+  float a[4], sA = 0.f, sB = 0.f;
+  unsigned bad = 0u;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = lane + 32 * j;
+    const float w = __half2float(wbSrc[(size_t)c * ldNb + h]);
+    const float gv = g[c], bv = b[c];
+    if (!isfinite(w) || !isfinite(gv) || !isfinite(bv)) bad = 1u;
+    a[j] = gv * w;
+    sA += a[j];
+    sB += bv * w;
+  }
+  if (bad) atomicOr(dBad, 1u);
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) {
+    sA += __shfl_xor_sync(0xffffffffu, sA, o);
+    sB += __shfl_xor_sync(0xffffffffu, sB, o);
+  }
+  const float meanA = sA * (1.f / 128.f);
+  const double raw0 = (double)(a[0] - meanA), raw1 = (double)(a[1] - meanA);
+  const double raw2 = (double)(a[2] - meanA), raw3 = (double)(a[3] - meanA);
+  float mx = fmaxf(fmaxf(fabsf((float)raw0), fabsf((float)raw1)), fmaxf(fabsf((float)raw2), fabsf((float)raw3)));
 #pragma unroll
   for (int o = 16; o >= 1; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
 
   double scHi = 1.0, invHi = 1.0;
   if (mx > 0.f) {
-    int e = (int)floorf(log2f(maxTarget / mx));
-    if (e > 9) e = 9;
-    if (e < -9) e = -9;
-    scHi = ldexp(1.0, e);
-    invHi = ldexp(1.0, -e);
+    scHi = fmin(448.0 / (double)mx, 512.0);
+    scHi = fmax(scHi, 1.0 / 512.0);
+    invHi = 1.0 / scHi;
   }
   const int tiHi0 = ginE8Idx(__nv_fp8_e4m3((float)(raw0 * scHi)));
   const int tiHi1 = ginE8Idx(__nv_fp8_e4m3((float)(raw1 * scHi)));
@@ -1844,56 +1903,18 @@ __global__ void __launch_bounds__(128) ginWbPack2SliceE8CompWK(
   double invLo = 0.0;
   int tiLo0 = 0, tiLo1 = 0, tiLo2 = 0, tiLo3 = 0;
   if (mxLo > 0.f) {
-    int eLo = (int)floorf(log2f(maxTarget / mxLo));
-    if (eLo > 13) eLo = 13;
-    if (eLo < -9) eLo = -9;
-    const double scLo = ldexp(1.0, eLo);
-    invLo = ldexp(1.0, -eLo);
-    const double wv0 = res0 * scLo, wv1 = res1 * scLo, wv2 = res2 * scLo, wv3 = res3 * scLo;
-    tiLo0 = ginE8Idx(__nv_fp8_e4m3((float)wv0));
-    tiLo1 = ginE8Idx(__nv_fp8_e4m3((float)wv1));
-    tiLo2 = ginE8Idx(__nv_fp8_e4m3((float)wv2));
-    tiLo3 = ginE8Idx(__nv_fp8_e4m3((float)wv3));
-    double dl0 = ginE8Val(tiLo0) - wv0, dl1 = ginE8Val(tiLo1) - wv1;
-    double dl2 = ginE8Val(tiLo2) - wv2, dl3 = ginE8Val(tiLo3) - wv3;
-    double S = 0, sLoc = (dl0 + dl1) + (dl2 + dl3);
-    for (int l = 0; l < 32; ++l) S += __shfl_sync(0xffffffffu, sLoc, l);
-    for (int it = 0; it < 4 * 128; ++it) {
-      const int dir = S > 0 ? -1 : 1;
-      double best = 0; int bk = 1 << 30;
-      auto cand = [&](int ti, double wv, double dl, int idx) {
-        const int t2 = ti + dir;
-        if (t2 >= -126 && t2 <= 126) {
-          const double d2 = ginE8Val(t2) - wv;
-          const double dJ = kD * (d2 * d2 - dl * dl) + kS * ((S - dl + d2) * (S - dl + d2) - S * S);
-          if (dJ < best) { best = dJ; bk = idx; }
-        }
-      };
-      cand(tiLo0, wv0, dl0, lane);
-      cand(tiLo1, wv1, dl1, lane + 32);
-      cand(tiLo2, wv2, dl2, lane + 64);
-      cand(tiLo3, wv3, dl3, lane + 96);
-#pragma unroll
-      for (int o = 16; o >= 1; o >>= 1) {
-        const double ob = __shfl_xor_sync(0xffffffffu, best, o);
-        const int ok = __shfl_xor_sync(0xffffffffu, bk, o);
-        if (ob < best || (ob == best && ok < bk)) { best = ob; bk = ok; }
-      }
-      if (bk == (1 << 30)) break;
-      double nS = 0;
-      if ((bk & 31) == lane) {
-        const int j = bk >> 5;
-        if (j == 0)      { tiLo0 += dir; const double d2 = ginE8Val(tiLo0) - wv0; nS = S + (d2 - dl0); dl0 = d2; }
-        else if (j == 1) { tiLo1 += dir; const double d2 = ginE8Val(tiLo1) - wv1; nS = S + (d2 - dl1); dl1 = d2; }
-        else if (j == 2) { tiLo2 += dir; const double d2 = ginE8Val(tiLo2) - wv2; nS = S + (d2 - dl2); dl2 = d2; }
-        else             { tiLo3 += dir; const double d2 = ginE8Val(tiLo3) - wv3; nS = S + (d2 - dl3); dl3 = d2; }
-      }
-      S = __shfl_sync(0xffffffffu, nS, bk & 31);
-    }
+    double scLo = fmin(448.0 / (double)mxLo, 4096.0);
+    scLo = fmax(scLo, 1.0 / 512.0);
+    invLo = 1.0 / scLo;
+    tiLo0 = ginE8Idx(__nv_fp8_e4m3((float)(res0 * scLo)));
+    tiLo1 = ginE8Idx(__nv_fp8_e4m3((float)(res1 * scLo)));
+    tiLo2 = ginE8Idx(__nv_fp8_e4m3((float)(res2 * scLo)));
+    tiLo3 = ginE8Idx(__nv_fp8_e4m3((float)(res3 * scLo)));
   }
   if (lane == 0) {
     invB8[2 * h]     = __float2half_rn((float)(invAct * invHi));
     invB8[2 * h + 1] = __float2half_rn((float)(invAct * invLo));
+    biasB[h]         = __float2half_rn(sB);
   }
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -1909,8 +1930,12 @@ __global__ void __launch_bounds__(128) ginWbPack2SliceE8CompWK(
   }
 }
 
-inline GinQkvE8 packGinQkvE8(const half* wqF, const half* wb4) {
-  using Key = std::pair<const half*, const half*>;
+inline GinQkvE8 packGinQkvE8(const half* wqSrc, int ldNq, const half* wbSrc, int ldNb,
+                             const float* g, const float* b, float kShiftOut, float vShiftOut) {
+  struct Key {
+    const half *wq, *wb; int ldNq, ldNb; const float *g, *b; float ks, vs;
+    bool operator<(const Key& o) const { return std::tie(wq, wb, ldNq, ldNb, g, b, ks, vs) < std::tie(o.wq, o.wb, o.ldNq, o.ldNb, o.g, o.b, o.ks, o.vs); }
+  };
   static LF_TLS std::map<Key, GinQkvE8> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -1920,32 +1945,34 @@ inline GinQkvE8 packGinQkvE8(const half* wqF, const half* wb4) {
     });
     hooked = true;
   }
-  const Key key{ wqF, wb4 };
+  const Key key{ wqSrc, wbSrc, ldNq, ldNb, g, b, kShiftOut, vShiftOut };
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap != cudaStreamCaptureStatusNone) return GinQkvE8{};
-  static LF_TLS unsigned* dMx = nullptr;
-  if (!dMx) CK(cudaMalloc(&dMx, 4));
-  CK(cudaMemsetAsync(dMx, 0, 4, STREAM));
-  goutAbsMaxFinK<<<1, 256, 0, STREAM>>>(wqF, 384 * 128, dMx);
-  goutAbsMaxFinK<<<1, 256, 0, STREAM>>>(wb4, 4 * 128, dMx);
-  unsigned bits = 0u;
-  CK(cudaMemcpyAsync(&bits, dMx, 4, cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaStreamSynchronize(STREAM));
-  float mx = 0.f; memcpy(&mx, &bits, 4);
-  if (!std::isfinite(mx)) return cache[key] = GinQkvE8{};
-  // Single contiguous allocation: w8 [49,152 B] | wb8 [1,024 B] | invQkv [768 B] | invB8 [16 B] = 50,960 B
+  static LF_TLS unsigned* dBad = nullptr;
+  if (!dBad) CK(cudaMalloc(&dBad, 4));
+  CK(cudaMemsetAsync(dBad, 0, 4, STREAM));
+  // Single contiguous allocation: w8 [49,152] | wb8 [1,024] | invQkv [768] | invB8 [16] | biasQkv [768] | biasB [8] = 51,744 B
   uint8_t* buf = nullptr;
-  CK(cudaMalloc(&buf, 50960));
+  CK(cudaMalloc(&buf, 51744));
   uint8_t* w8 = buf;
   uint8_t* wb8 = buf + 49152;
-  half* invQkv = reinterpret_cast<half*>(buf + 50176);
-  half* invB8  = reinterpret_cast<half*>(buf + 50944);
-  ginQkvPackE8CompWK<<<384 / 8, 256, 0, STREAM>>>(wqF, 384, w8, invQkv);
-  ginWbPack2SliceE8CompWK<<<1, 128, 0, STREAM>>>(wb4, wb8, invB8);
-  return cache[key] = GinQkvE8{ w8, wb8, invQkv, invB8 };
+  half* invQkv  = reinterpret_cast<half*>(buf + 50176);
+  half* invB8   = reinterpret_cast<half*>(buf + 50944);
+  half* biasQkv = reinterpret_cast<half*>(buf + 50960);
+  half* biasB   = reinterpret_cast<half*>(buf + 51728);
+  ginQkvPackE8CompWK<<<384 / 8, 256, 0, STREAM>>>(wqSrc, ldNq, g, b, kShiftOut, vShiftOut, 384, w8, invQkv, biasQkv, dBad);
+  ginWbPack2SliceE8CompWK<<<1, 128, 0, STREAM>>>(wbSrc, ldNb, g, b, wb8, invB8, biasB, dBad);
+  unsigned bad = 0u;
+  CK(cudaMemcpyAsync(&bad, dBad, 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  if (bad) {
+    CK(cudaFreeAsync(buf, STREAM));
+    return cache[key] = GinQkvE8{};
+  }
+  return cache[key] = GinQkvE8{ w8, wb8, invQkv, invB8, biasQkv, biasB };
 }
 
 inline bool willGath8Gin(const half* Wout) {
@@ -1994,6 +2021,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 
   bool goE8 = false;
   const half* wqFolded = nullptr;
+  float kShiftOutC = 0.f, vShiftOutC = 0.f;
   auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
                       { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2011,7 +2039,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       const bool v8tPlan = !useEdge && ttEnvV != 0 && pv8V >= 4 && fl90::v8tWindow(n, pv8V) && k8 && q8;
       const float vScalePlan = fl90::pvHaccVScale(n, 4, 32, k8, q8);
       vShiftC = qkvVShift(vScalePlan, n, v8tPlan);   // (the folded 384-row path only)
-      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, qkvKShift(n, vScalePlan != 1.f), vShiftC * (1.f / 32.f));
+      const float kShiftF = qkvKShift(n, vScalePlan != 1.f);
+      kShiftOutC = kShiftF * 32.f;
+      vShiftOutC = vShiftC;
+      const half* wqF = foldZeroSumRows(FUSE_GIN.WqCol, gin90::NQ, 0, 384, FUSE_GIN.gmQ, FUSE_GIN.btQ, kShiftF, vShiftC * (1.f / 32.f));
       wqFolded = wqF;
       if (k8 && q8 && goutE8On()) {
         auto wo8 = packGoE8(woutKm);
@@ -2126,11 +2157,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       }
       bool qkvE8 = false;
       if (goE8 && ggK136 && ggHacc && ginQkvE8On(n) && wqFolded && p.wbKm) {
-        const GinQkvE8 q8w = packGinQkvE8(wqFolded, p.wbKm);
+        const GinQkvE8 q8w = packGinQkvE8(FUSE_GIN.WqCol, gin90::NQ, FUSE_GIN.WbCol, 16, FUSE_GIN.gmQ, FUSE_GIN.btQ, kShiftOutC, vShiftOutC);
         if (q8w.w8) {
           p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, q8w.w8,
                                { (uint64_t)C, 384, 1 }, { (uint64_t)C, (uint64_t)384 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
           p.wb8 = q8w.wb8; p.invQkv = q8w.invQkv; p.invB8 = q8w.invB8;
+          p.biasQkv = q8w.biasQkv; p.biasB = q8w.biasB;
           fl90::PV_HACC_USED = true;
           qkvE8 = true;
         }
@@ -2391,11 +2423,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       }
       bool qkvE8 = false;
       if (goE8 && ggK136 && ggHacc && ginQkvE8On(n) && wqFolded && p.wbKm) {
-        const GinQkvE8 q8w = packGinQkvE8(wqFolded, p.wbKm);
+        const GinQkvE8 q8w = packGinQkvE8(FUSE_GIN.WqCol, gin90::NQ, FUSE_GIN.WbCol, 16, FUSE_GIN.gmQ, FUSE_GIN.btQ, kShiftOutC, vShiftOutC);
         if (q8w.w8) {
           p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, q8w.w8,
                                { (uint64_t)C, 384, 1 }, { (uint64_t)C, (uint64_t)384 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
           p.wb8 = q8w.wb8; p.invQkv = q8w.invQkv; p.invB8 = q8w.invB8;
+          p.biasQkv = q8w.biasQkv; p.biasB = q8w.biasB;
           fl90::PV_HACC_USED = true;
           qkvE8 = true;
         }

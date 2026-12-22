@@ -887,7 +887,7 @@ template <int RW = 2, bool E8_COMPACT = false, bool QKV_E8 = false> struct LayTG
   static constexpr int BAR_O  = WQKV_O + (QKV_E8 ? 50176 : 100352);   // HACC embeds B inside [WQKV_O .. BAR_O)
   static constexpr int FB_O   = BAR_O + (E8_COMPACT ? 96 : 64);
   static constexpr int SC_O   = FB_O + (E8_COMPACT ? 512 : 768);
-  static constexpr int SMEM   = QKV_E8 ? (SC_O + 1088) : SC_O;
+  static constexpr int SMEM   = QKV_E8 ? (SC_O + 2176) : SC_O;
   static constexpr int NTHR   = R * 128;
 };
 static_assert(LayTG::SMEM <= 232448, "toutGin90 shared memory");
@@ -922,7 +922,7 @@ struct ParamsTG {
   CUtensorMap mk8t;          // (K8T: e4m3 K; Blk32K when !K8: f16 [rg4*4+h][8*T][64][32] SW64)
   int k8tT = 0; bool k8tOn = false, kv8p = false, qPk = false;
   bool blk32kOn = false, blk32kOnly = false;
-  const half *invQkv = nullptr, *invB8 = nullptr;
+  const half *invQkv = nullptr, *invB8 = nullptr, *biasQkv = nullptr, *biasB = nullptr;
 };
 
 #if LF_GIN90
@@ -1135,6 +1135,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
     uint32_t* sScV8  = sScK + 64;
     uint32_t* sScV16 = sScV8 + 64;
     uint32_t* sScB   = sScV16 + 64;
+    uint32_t* sBiQ   = sScB + 4;
+    uint32_t* sBiK   = sBiQ + 64;
+    uint32_t* sBiV8  = sBiK + 64;
+    uint32_t* sBiV16 = sBiV8 + 64;
+    half*     sBiB   = reinterpret_cast<half*>(sBiV16 + 64);
     const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
     if (tid < 64) {
       sObH[tid] = packH(p.bc[2 * tid], p.bc[2 * tid + 1]);
@@ -1145,6 +1150,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         sScV8[tid]  = packH(0.0625f * __half2float(p.invQkv[256 + 2 * tid]), 0.0625f * __half2float(p.invQkv[256 + 2 * tid + 1]));
         sScV16[tid] = packH(p.vs  * __half2float(p.invQkv[256 + 2 * tid]),   p.vs  * __half2float(p.invQkv[256 + 2 * tid + 1]));
         if (tid < 4) sScB[tid] = packH(LOG2E * __half2float(p.invB8[2 * tid]), LOG2E * __half2float(p.invB8[2 * tid + 1]));
+        sBiQ[tid]   = packH(p.q8s * __half2float(p.biasQkv[2 * tid]),         p.q8s * __half2float(p.biasQkv[2 * tid + 1]));
+        sBiK[tid]   = packH(4.f   * __half2float(p.biasQkv[128 + 2 * tid]),   4.f   * __half2float(p.biasQkv[128 + 2 * tid + 1]));
+        sBiV8[tid]  = packH(0.0625f * __half2float(p.biasQkv[256 + 2 * tid]), 0.0625f * __half2float(p.biasQkv[256 + 2 * tid + 1]));
+        sBiV16[tid] = packH(p.vs  * __half2float(p.biasQkv[256 + 2 * tid]),   p.vs  * __half2float(p.biasQkv[256 + 2 * tid + 1]));
+        if (tid < 4) sBiB[tid] = __float2half_rn(LOG2E * __half2float(p.biasB[tid]));
       }
     }
     const int stride = (int)gridDim.x * RW, first = (int)blockIdx.x + wg * (int)gridDim.x;
@@ -1496,7 +1506,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       const float rB = rsqrtf(fmaxf(fmaf(-mB, mB, vb * (1.f / tout90::C)), 0.f) + 1e-5f);
       if constexpr (QKV_E8) {
         const float rAs = gout90::GIN_QKV_ASC * rA, rBs = gout90::GIN_QKV_ASC * rB;
-        const float mArAs = gout90::GIN_QKV_ASC * fmaf(-mA, rA, 0.25f), mBrBs = gout90::GIN_QKV_ASC * fmaf(-mB, rB, 0.25f);
+        const float mArAs = gout90::GIN_QKV_ASC * (-mA * rA), mBrBs = gout90::GIN_QKV_ASC * (-mB * rB);
         auto q2 = [](uint32_t u, float r, float mr) -> uint32_t {
           return e8x2t(fmaf(bflo(u), r, mr), fmaf(bfhi(u), r, mr));
         };
@@ -1544,10 +1554,16 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               for (int nb = 0; nb < 16; ++nb) {
                 const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
                                      : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
-                const uint32_t scHi = QKV_E8 ? (blk ? sScK[4 * nb + q] : sScQ[4 * nb + q]) : scH;
                 uint32_t h0, h1; uint16_t e0, e1;
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi));
+                if constexpr (QKV_E8) {
+                  const uint32_t scHi = blk ? sScK[4 * nb + q] : sScQ[4 * nb + q];
+                  const uint32_t biHi = blk ? sBiK[4 * nb + q] : sBiQ[4 * nb + q];
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi), "r"(biHi));
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi), "r"(biHi));
+                } else {
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
+                }
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
                 *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
@@ -1579,10 +1595,16 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
                 const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
-                const uint32_t scHi = QKV_E8 ? (blk ? sScK[4 * nb + q] : sScQ[4 * nb + q]) : scH;
                 uint32_t h0, h1; uint16_t e0, e1;
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi));
+                if constexpr (QKV_E8) {
+                  const uint32_t scHi = blk ? sScK[4 * nb + q] : sScQ[4 * nb + q];
+                  const uint32_t biHi = blk ? sBiK[4 * nb + q] : sBiQ[4 * nb + q];
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scHi), "r"(biHi));
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scHi), "r"(biHi));
+                } else {
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
+                }
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
                 *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
@@ -1613,10 +1635,15 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
               for (int ii = 0; ii < 4; ++ii) {
                 const int nb = 4 * grp + ii;
-                const uint32_t vsc = QKV_E8 ? sScV8[4 * nb + q] : 0x2c002c00u;
                 uint32_t hA, hB; uint16_t eA, eB;
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hA) : "r"(accH[2 * nb]),     "r"(vsc));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hB) : "r"(accH[2 * nb + 1]), "r"(vsc));
+                if constexpr (QKV_E8) {
+                  const uint32_t vsc = sScV8[4 * nb + q], vbi = sBiV8[4 * nb + q];
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(hA) : "r"(accH[2 * nb]),     "r"(vsc), "r"(vbi));
+                  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(hB) : "r"(accH[2 * nb + 1]), "r"(vsc), "r"(vbi));
+                } else {
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hA) : "r"(accH[2 * nb]),     "r"(0x2c002c00u));
+                  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hB) : "r"(accH[2 * nb + 1]), "r"(0x2c002c00u));
+                }
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eA) : "r"(hA));
                 asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(eB) : "r"(hB));
                 rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u);
@@ -1649,7 +1676,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         const uint32_t qhH = qh ? packH(sQhs, sQhs) : 0x3c003c00u;
         auto xformW = [&](uint32_t w, int nb) -> uint32_t {
           if constexpr (QKV_E8 && blk == 2) {
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(sScV16[4 * nb + q]));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(w) : "r"(w), "r"(sScV16[4 * nb + q]), "r"(sBiV16[4 * nb + q]));
             return w;
           }
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
@@ -1753,8 +1780,9 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(pB) : "r"(abH[1]), "r"(scB));
         const __half2 hA = *reinterpret_cast<const __half2*>(&pA);
         const __half2 hB = *reinterpret_cast<const __half2*>(&pB);
-        const half sA = __hadd(__low2half(hA), __high2half(hA));
-        const half sB = __hadd(__low2half(hB), __high2half(hB));
+        const half biB = sBiB[q];
+        const half sA = __hadd(__hadd(__low2half(hA), __high2half(hA)), biB);
+        const half sB = __hadd(__hadd(__low2half(hB), __high2half(hB)), biB);
         const int row_i = isEdge ? (i + wiw) : i;
         const int jA = j0 + (isEdge ? g : (16 * wiw + g)), jB = jA + 8;
         if (row_i < p.L) {
@@ -2958,14 +2986,15 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const int tgH = (lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !((FUSE_GIN.k8 && FUSE_GIN.q8) && p.v8t && !p.v8only)) ? tgHaccEnv() : 0;
   bool qkvE8 = false;
   if (FUSE_GIN.k8 && FUSE_GIN.q8 && e8 && lm == 3 && tgH > 0 && gout90::ginQkvE8On(L) && wqFolded) {
-    const half* wb4 = gout90::foldZeroSumRows(FUSE_GIN.Wb, 16, 0, 4, FUSE_GIN.g_gin, FUSE_GIN.b_gin);
-    const gout90::GinQkvE8 q8w = gout90::packGinQkvE8(wqFolded, wb4);
+    const float kShiftOutT = gout90::qkvKShift(L, FUSE_GIN.vScale != 1.f) * 32.f;
+    const gout90::GinQkvE8 q8w = gout90::packGinQkvE8(FUSE_GIN.Wq, gin90::NQ, FUSE_GIN.Wb, 16, FUSE_GIN.g_gin, FUSE_GIN.b_gin, kShiftOutT, FUSE_GIN.vShift);
     if (q8w.w8) {
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, q8w.w8,
                            { (uint64_t)C, 384, 1 }, { (uint64_t)C, (uint64_t)384 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, q8w.wb8,
                          { (uint64_t)C, 8, 1 }, { (uint64_t)C, (uint64_t)8 * C }, { 128, 8, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       p.invQkv = q8w.invQkv; p.invB8 = q8w.invB8;
+      p.biasQkv = q8w.biasQkv; p.biasB = q8w.biasB;
       fl90::PV_HACC_USED = true;
       qkvE8 = true;
     }
