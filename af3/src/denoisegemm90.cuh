@@ -4967,7 +4967,9 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   static LF_TLS std::map<std::array<int, 8>, Tab> tabs;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& t : tabs) if (t.second.dev) CK(cudaFreeAsync(t.second.dev, STREAM)); tabs.clear(); }); hooked = true; }
-  Tab& tb = tabs[{ M, n16, n8 + (skipLo << 20) + (skipHi << 25) + (qk8 ? 1 << 30 : 0), tvt, ntok, sms, (int)(c8 * 1000), samples }];
+  static const int permuteEnv = getenv("AF3_QKVG8_PERMUTE") ? atoi(getenv("AF3_QKVG8_PERMUTE")) : 0;
+  const bool permute = permuteEnv != 0;
+  Tab& tb = tabs[{ M, n16, n8 + (skipLo << 20) + (skipHi << 25) + (qk8 ? 1 << 30 : 0), tvt, ntok, sms, (int)(c8 * 1000), samples | (permute ? (1 << 16) : 0) }];
   if (!tb.dev) {
     if (capturingNow()) return false;                  // (made on the eager first step; never inside a capture)
     std::vector<std::vector<int32_t>> lst(grid);
@@ -5055,6 +5057,25 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
           int k = (int)l.size() - 2;
           while (k >= 1 && (l[k] & 3) == 2) --k;
           if (k >= 1) { int32_t tmp = l[k]; l.erase(l.begin() + k); l.push_back(tmp); }
+        }
+      }
+    }
+    if (permute && 4 * hLong >= grid && grid == 132 &&
+        F == 0 && qk8 && tvt > 0 && blkN == 768 &&
+        samples == 5 && heads == 16) {
+      std::vector<int32_t*> slots[4];
+      for (auto& row : lst) for (auto& code : row) {
+        int kind = code & 3;
+        if (kind == 3 && (code >> 12) < 4) kind = 0;  // Separate Q from K
+        slots[kind].push_back(&code);
+      }
+      for (auto& pool : slots) {
+        uint32_t x = 0x137b20a5u;
+        for (size_t i = pool.size(); i > 1; --i) {
+          x ^= x << 13;
+          x ^= x >> 17;
+          x ^= x << 5;
+          std::swap(*pool[i - 1], *pool[x % i]);
         }
       }
     }
