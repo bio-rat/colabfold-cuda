@@ -5114,7 +5114,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             uint32_t u = 0; int kvPre = 0;
             int q0, row0, h; bool isPair;
             for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-              const uint32_t bBytes = isPair ? (uint32_t)(P8 ? (2 * BIAS_B + 4 * KV_ROW) : (3 * BIAS_B)) : (uint32_t)(4 * BIAS_B);
+              const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
 #pragma unroll 1
               for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
                 const int s = (int)(u % NST);
@@ -5123,19 +5123,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 barExpect(full + s, bBytes);
                 issueB(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h);
                 issueB(st + BIAS_B, &p.mb, full + s, BT ? (q0 + BQ) : (t * BK), BT ? (t * BK) : (q0 + BQ), h);
-                if constexpr (P8) {
-                  if (isPair) loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0 + 4);
-                  else        issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
-                } else {
-                  issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
-                }
+                if (!P8 || !isPair) issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
                 if (!isPair) issueB(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0 + 3 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 3 * BQ), h);
               }
               if constexpr (LAST != 64) {
                 kvPre = 0;
                 int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
                 if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
-                  const uint32_t bBytesN = pairN ? (uint32_t)(P8 ? (2 * BIAS_B + 4 * KV_ROW) : (3 * BIAS_B)) : (uint32_t)(4 * BIAS_B);
+                  const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
                   const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
 #pragma unroll 1
                   for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
@@ -5145,12 +5140,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     barExpect(full + s, bBytesN);
                     issueB(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn);
                     issueB(st + BIAS_B, &p.mb, full + s, BT ? (q0n + BQ) : (pre * BK), BT ? (pre * BK) : (q0n + BQ), hn);
-                    if constexpr (P8) {
-                      if (pairN) loadKv4(st + 2 * BIAS_B, p, full + s, hn, pre, row0n + 4);
-                      else       issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
-                    } else {
-                      issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
-                    }
+                    if (!P8 || !pairN) issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
                     if (!pairN) issueB(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0n + 3 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 3 * BQ), hn);
                   }
                 }
@@ -5165,26 +5155,30 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           int q0, row0, h; bool isPair;
           constexpr uint32_t kvBytes4 = (uint32_t)(4 * KV_ROW);
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
+            const uint32_t kvBytes = (P8 && isPair) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
 #pragma unroll 1
             for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
               const int s = (int)(u % NST);
               if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
               const uint32_t st = su(smem) + (uint32_t)s * STG;
-              barExpect(full + s, kvBytes4);
+              barExpect(full + s, kvBytes);
               loadKv4(st + (P8 ? 6 : 4) * BIAS_B, p, full + s, h, t, row0);
+              if constexpr (P8) if (isPair) loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0 + 4);
             }
             if constexpr (LAST != 64) {
               kvPre = 0;
               int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
               if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+                const uint32_t kvBytesN = (P8 && pairN) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
                 const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
 #pragma unroll 1
                 for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                   const int s = (int)(u % NST);
                   if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
                   const uint32_t st = su(smem) + (uint32_t)s * STG;
-                  barExpect(full + s, kvBytes4);
+                  barExpect(full + s, kvBytesN);
                   loadKv4(st + (P8 ? 6 : 4) * BIAS_B, p, full + s, hn, pre, row0n);
+                  if constexpr (P8) if (pairN) loadKv4(st + 2 * BIAS_B, p, full + s, hn, pre, row0n + 4);
                 }
               }
             }
