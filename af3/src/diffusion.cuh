@@ -5091,11 +5091,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             CK(cudaMemcpyAsync(pw.dInvSc, &invSc, sizeof(float), cudaMemcpyHostToDevice, STREAM));
             condW8TransK<<<blocks(ne), 256, 0, STREAM>>>(wr, pw.w, sc, Cc, ldr);
           }
-          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 4);
-          float* dInvScX = reinterpret_cast<float*>(dMaxBits + 1);
+          uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 8);
+          float* dInvScX = reinterpret_cast<float*>(dMaxBits + 4); // 16B-aligned for cuBLASLt 13.0 FP8 B_SCALE_POINTER
           uint32_t* dNormBits = dMaxBits + 2;
           uint8_t* cond8 = scratch<uint8_t>("pre.cond8", rows * Cc);
-          CK(cudaMemsetAsync(dMaxBits, 0, 4 * sizeof(uint32_t), STREAM));
+          CK(cudaMemsetAsync(dMaxBits, 0, 8 * sizeof(uint32_t), STREAM));
           preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
           const size_t elems4 = (rows * Cc) >> 2;
           preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
