@@ -226,16 +226,20 @@ inline LF_TLS bool Q_PACKED = false;
 // (the gate: from LO tokens up - AF3_Q_PACKED=0 off, =n another first length, 1 = every length the layout can serve.
 // Whole 8-row groups only: a head's rows follow the previous head's at once, so the reader's second 4-row box must
 // never run past row n. No edge tiles (tail 0 or > 32), the 4x4 reader's lengths (key tiles % 4 != 1, 961..1,408))
+// (first length 1,345 -> 1089 once the head-major item order #670 rides on the packed layout: GH200 8a2 trunk of 3
+// passes, same bytes, 1,144 -1.6, 1,200 -4.6, 1,256 -5.2, 1,280 -5.0 ms; 1,000 / 1,024 level or slower, they stay interleaved)
 inline bool qPackedOn(int n) {
-  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 1152;
+  static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 1089;
   return lo > 0 && n >= lo && n >= 961 && n <= 1408 && (n & 7) == 0 && ((n + 63) / 64) % 4 != 1 && ((n % 64) == 0 || (n % 64) > 32);
 }
 // (fable #664c: L2 eviction hints on the packed Q reader - AF3_Q_HINT 0 off, 1 (default) Q requests evict_first,
 // 2 = 1 + bias requests evict_last; #670: AF3_Q_ORDER 0 off, 1 (default) head-major item order; see streamRows8_4x4K in flash90.cuh)
 inline int qHintMode() { static const int v = getenv("AF3_Q_HINT") ? atoi(getenv("AF3_Q_HINT")) : 1; return v < 0 ? 0 : (v > 2 ? 2 : v); }
 inline int qOrderMode() { static const int v = getenv("AF3_Q_ORDER") ? atoi(getenv("AF3_Q_ORDER")) : 1; return v != 0 ? 1 : 0; }
-// (fable #673: L2 evict_last on the bias requests of the 16-bit pair attention streamRows16_4x4K - AF3_B_HINT 0 off, 1 (default))
-inline int biasHintMode() { static const int v = getenv("AF3_B_HINT") ? atoi(getenv("AF3_B_HINT")) : 1; return v != 0 ? 1 : 0; }
+// (fable #673: L2 evict_last on the bias requests of the pair attention stream kernels - AF3_B_HINT bit 0 = the 16-bit
+// kernels streamRows16_4x4K / 4x3K (default on), bit 1 = the 8-bit streamRows8_4x4K (opt-in, AF3_B_HINT=3: GH200 trunk of
+// 3 passes 1,000 -2.3 ms, 800 / 600 / 400 level; SXM R10 1,200 +3.7 ms, 800 level - Gemini 12-22). Default 1, 0 off)
+inline int biasHintMode() { static const int v = getenv("AF3_B_HINT") ? atoi(getenv("AF3_B_HINT")) : 1; return v & 3; }
 inline int compactQEnv() { static const int v = getenv("AF3_COMPACT_Q") ? atoi(getenv("AF3_COMPACT_Q")) : 3; return v; }
 inline int blk32kEnv() { static const int v = getenv("AF3_BLK32K") ? atoi(getenv("AF3_BLK32K")) : 1; return v; }
 inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") && !atoi(getenv("AF3_BLK32K_ONLY"))); return v; }

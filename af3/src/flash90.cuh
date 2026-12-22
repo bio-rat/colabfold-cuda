@@ -341,7 +341,7 @@ struct Params {
   bool pv8t = false;
   uint8_t qHint = 0;         // (fable #664c: packed dense Q only - 1 = Q requests carry L2 evict_first, 2 = + bias requests evict_last)
   uint8_t qOrd = 0;          // (fable #670: packed dense Q only - 1 = head-major item order in streamRows8_4x4K)
-  uint8_t bHint = 0;         // (fable #673: 16-bit streamRows16_4x4K - 1 = bias requests carry L2 evict_last)
+  uint8_t bHint = 0;         // (fable #673: streamRows16_4x4K / 4x3K / streamRows8_4x4K - 1 = bias requests carry L2 evict_last)
   int qHp = 0;               // (fable #664b: packed dense Q - a head's rows start qHp rows after the previous head's; 0: interleaved)
   void* out; const float* qBias;
   size_t outRowStride, outPosStride;
@@ -3622,6 +3622,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    // (fable #673, as in streamRows16_4x4K: keep the bias plane in L2 while the K / V stream passes)
+    auto tma3B = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+      if (p.bHint) {
+        asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+                     " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
+                     :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+      } else {
+        tma3(dst, m, bar, c0, c1, c2);
+      }
+    };
     if ((tid & 127) == 0) {
       uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
@@ -3639,9 +3649,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
-          tma3(st,          &p.mb, full + s, t * BK, q0,      h);
-          tma3(st + BIAS_B, &p.mb, full + s, t * BK, q0 + BQ, h);
-          if (!isPair) tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
+          tma3B(st,          &p.mb, full + s, t * BK, q0,      h);
+          tma3B(st + BIAS_B, &p.mb, full + s, t * BK, q0 + BQ, h);
+          if (!isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
           loadKv4(st + 3 * BIAS_B, p, full + s, h, t, row0);
         }
         kvPre = 0;
@@ -3656,9 +3666,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
               if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
-              tma3(st,          &p.mb, full + s, pre * BK, q0n,      hn);
-              tma3(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
-              if (!pairN) tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              tma3B(st,          &p.mb, full + s, pre * BK, q0n,      hn);
+              tma3B(st + BIAS_B, &p.mb, full + s, pre * BK, q0n + BQ, hn);
+              if (!pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
               loadKv4(st + 3 * BIAS_B, p, full + s, hn, pre, row0n);
             }
           }
@@ -4217,6 +4227,7 @@ template <int LAST>
 inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
+  ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (3 - (qt1 % 3)) % 3, nTrip = (qt1 - 2 * nPair) / 3;
   fillTailBal(ps, sms, 2, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 223296;
@@ -5428,7 +5439,7 @@ template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
-  ps.bHint = (uint8_t)biasHintMode();   // (fable #673)
+  ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto goSplit = [&](auto efTag) {
@@ -6493,6 +6504,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int rotMode = ((!P8 && nPair == 0) || gcdInt(G, rotDen) == 1) ? 0
                     : (gcdInt(G + 1, rotDen) == 1) ? 1
                     : (gcdInt(G + 3, rotDen) == 1) ? 3 : 5;
+  // (fable #664b / #664c / #670 / #673: the packed dense Q exists only where the last key tile is wider than 32, so the
+  //  <16> / <32> bodies carry none of its paths)
+  const int qHpK = (LAST > 32) ? p.qHp : 0;
+  const bool qOrdK = (LAST > 32) && p.qOrd, qHintK = (LAST > 32) && p.qHint >= 1;
+  const bool bHintK = p.bHint || ((LAST > 32) && p.qHint >= 2);
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
     if constexpr (P8) {   // (item order as Gemini's 16-bit P8: per (8-row group, head) q quads on rows 0..3, q on rows 4..7, the pair item)
@@ -6510,7 +6526,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       if constexpr (ROW_HEADS) {
         g8 = item / (heads * p8PerG8); const int rem = item - g8 * (heads * p8PerG8);
         h = rem / p8PerG8; qi = rem - h * p8PerG8;
-        if (heads == 4 && p.qOrd) {   // (fable #670, P8 form)
+        if (heads == 4 && qOrdK) {   // (fable #670, P8 form)
           const int g = 4 * g8 + h;
           h = g / p8Rg8; g8 = g - h * p8Rg8;
         }
@@ -6526,7 +6542,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
     if constexpr (SPLIT) {
       if (!split16Item(p, k, c, G, heads, q0, row0, h, isPair)) return false;
-      if (heads == 4 && p.qOrd) {   // (fable #670, SPLIT form: row0 = 4 * row group, so 4 * rg + h = row0 + h)
+      if (heads == 4 && qOrdK) {   // (fable #670, SPLIT form: row0 = 4 * row group, so 4 * rg + h = row0 + h)
         const int g = row0 + h;
         h = g / rg4; row0 = 4 * (g - h * rg4);
       }
@@ -6545,7 +6561,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
       h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
-      if (heads == 4 && p.qOrd) {   // (fable #670: head-major - the same (row group, head) pairs, one head of the bias plane live at a time)
+      if (heads == 4 && qOrdK) {   // (fable #670: head-major - the same (row group, head) pairs, one head of the bias plane live at a time)
         const int g = 4 * rg + h;
         h = g / rg4; row0 = 4 * (g - h * rg4);
       }
@@ -6560,11 +6576,20 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    // (fable #673, 8-bit: the bias plane is re-read by every row group of a head - last out of L2 while Q / K / V stream past.
+    //  The policy is made inside the request's asm block: held in a C++ variable it cost a 64-bit register for the whole body)
+    auto tma3B = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+      if (bHintK) {
+        asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+                     " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
+                     :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+      } else {
+        tma3(dst, m, bar, c0, c1, c2);
+      }
+    };
     if constexpr (MULTI_PROD) {
       const int pt = tid & 127;
       if (pt == 0) {
-        const bool hintB = p.qHint >= 2;   // (fable #664c, opt-in: the bias plane is re-read by every row group)
-        uint64_t polB = 0; if (hintB) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polB));
         uint32_t u = 0; int kvPre = 0;
         int q0, row0, h; bool isPair;
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
@@ -6576,15 +6601,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             const uint32_t st = su(smem) + (uint32_t)s * STG;
             barExpect(full + s, bBytes);
             if constexpr (BT) {
-              tma3H(hintB, polB, st,              &p.mb, full + s, q0,          t * BK, h);
-              tma3H(hintB, polB, st + BIAS_B,     &p.mb, full + s, q0 + BQ,     t * BK, h);
-              if (!P8 || !isPair) tma3H(hintB, polB, st + 2 * BIAS_B, &p.mb, full + s, q0 + 2 * BQ, t * BK, h);
-              if (!isPair) tma3H(hintB, polB, st + 3 * BIAS_B, &p.mb, full + s, q0 + 3 * BQ, t * BK, h);
+              tma3B(st,              &p.mb, full + s, q0,          t * BK, h);
+              tma3B(st + BIAS_B,     &p.mb, full + s, q0 + BQ,     t * BK, h);
+              if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, q0 + 2 * BQ, t * BK, h);
+              if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0 + 3 * BQ, t * BK, h);
             } else {
-              tma3H(hintB, polB, st,              &p.mb, full + s, t * BK, q0,          h);
-              tma3H(hintB, polB, st + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h);
-              if (!P8 || !isPair) tma3H(hintB, polB, st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
-              if (!isPair) tma3H(hintB, polB, st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
+              tma3B(st,              &p.mb, full + s, t * BK, q0,          h);
+              tma3B(st + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h);
+              if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
+              if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
             }
             if constexpr (P8_KVB_BIAS) if (isPair) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2) + 1) * tiles + t), h);
           }
@@ -6601,15 +6626,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                 const uint32_t st = su(smem) + (uint32_t)s * STG;
                 barExpect(full + s, bBytesN);
                 if constexpr (BT) {
-                  tma3H(hintB, polB, st,              &p.mb, full + s, q0n,          pre * BK, hn);
-                  tma3H(hintB, polB, st + BIAS_B,     &p.mb, full + s, q0n + BQ,     pre * BK, hn);
-                  if (!P8 || !pairN) tma3H(hintB, polB, st + 2 * BIAS_B, &p.mb, full + s, q0n + 2 * BQ, pre * BK, hn);
-                  if (!pairN) tma3H(hintB, polB, st + 3 * BIAS_B, &p.mb, full + s, q0n + 3 * BQ, pre * BK, hn);
+                  tma3B(st,              &p.mb, full + s, q0n,          pre * BK, hn);
+                  tma3B(st + BIAS_B,     &p.mb, full + s, q0n + BQ,     pre * BK, hn);
+                  if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, q0n + 2 * BQ, pre * BK, hn);
+                  if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0n + 3 * BQ, pre * BK, hn);
                 } else {
-                  tma3H(hintB, polB, st,              &p.mb, full + s, pre * BK, q0n,          hn);
-                  tma3H(hintB, polB, st + BIAS_B,     &p.mb, full + s, pre * BK, q0n + BQ,     hn);
-                  if (!P8 || !pairN) tma3H(hintB, polB, st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
-                  if (!pairN) tma3H(hintB, polB, st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
+                  tma3B(st,              &p.mb, full + s, pre * BK, q0n,          hn);
+                  tma3B(st + BIAS_B,     &p.mb, full + s, pre * BK, q0n + BQ,     hn);
+                  if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+                  if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
                 }
                 if constexpr (P8_KVB_BIAS) if (pairN) tma3(st + 2 * BIAS_B, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2) + 1) * tiles + pre), hn);
               }
@@ -6669,19 +6694,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         int q0, row0, h; bool isPair;
         const uint32_t qDst = su(smem) + O_Q;
         // (fable #664c: packed Q is read once, by this CTA only - first out of L2, so the re-read planes stay)
-        const bool hintQ = p.qHint >= 1;
+        const bool hintQ = qHintK;
         uint64_t polQ = 0; if (hintQ) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ));
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
           if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
           barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-          tma3H(hintQ, polQ, qDst,              &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,          row0 + h * p.qHp);
-          tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ,     row0 + h * p.qHp);
+          tma3H(hintQ, polQ, qDst,              &p.mq8, qFull, (qHpK ? 0 : h * D), q0,          row0 + h * qHpK);
+          tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ,     row0 + h * qHpK);
           if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
-            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,      row0 + 4 + h * p.qHp);
-            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ, row0 + 4 + h * p.qHp);
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0,      row0 + 4 + h * qHpK);
+            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
           } else {
-            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 2 * BQ, row0 + h * p.qHp);
-            if (!isPair) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 3 * BQ, row0 + h * p.qHp);
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
+            if (!isPair) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
           }
         }
       }
@@ -6691,19 +6716,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
-      const bool hintQ1 = p.qHint >= 1;   // (fable #664c, as in the multi-producer path)
+      const bool hintQ1 = qHintK;   // (fable #664c, as in the multi-producer path)
       uint64_t polQ1 = 0; if (hintQ1) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polQ1));
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3H(hintQ1, polQ1, qDst,          &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,      row0 + h * p.qHp);
-        tma3H(hintQ1, polQ1, qDst + Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ, row0 + h * p.qHp);
+        tma3H(hintQ1, polQ1, qDst,          &p.mq8, qFull, (qHpK ? 0 : h * D), q0,      row0 + h * qHpK);
+        tma3H(hintQ1, polQ1, qDst + Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ, row0 + h * qHpK);
         if (P8 && isPair) {   // (slots [q0 | q0 + 1] of rows 0..3, then of rows 4..7)
-          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0,      row0 + 4 + h * p.qHp);
-          tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + BQ, row0 + 4 + h * p.qHp);
+          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0,      row0 + 4 + h * qHpK);
+          tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + BQ, row0 + 4 + h * qHpK);
         } else {
-          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 2 * BQ, row0 + h * p.qHp);
-          if (!isPair) tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull, (p.qHp ? 0 : h * D), q0 + 3 * BQ, row0 + h * p.qHp);
+          tma3H(hintQ1, polQ1, qDst + 2 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 2 * BQ, row0 + h * qHpK);
+          if (!isPair) tma3H(hintQ1, polQ1, qDst + 3 * Q_TILE, &p.mq8, qFull, (qHpK ? 0 : h * D), q0 + 3 * BQ, row0 + h * qHpK);
         }
         const uint32_t stgBytes = P8 ? (uint32_t)(4 * BIAS_B + K_BLK) + V_TX   // (P8: 4 bias + one box, or 2 bias + two boxes - the same bytes)
                                     : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG) - (uint32_t)V_BLK + V_TX;
@@ -6714,15 +6739,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes);
           if constexpr (BT) {   // (#333: the column producer's bias, stored [h][key][query] - tiles fetched transposed)
-            tma3(st,              &p.mb, full + s, q0,          t * BK, h);
-            tma3(st + BIAS_B,     &p.mb, full + s, q0 + BQ,     t * BK, h);
-            if (!P8 || !isPair) tma3(st + 2 * BIAS_B, &p.mb, full + s, q0 + 2 * BQ, t * BK, h);
-            if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, q0 + 3 * BQ, t * BK, h);
+            tma3B(st,              &p.mb, full + s, q0,          t * BK, h);
+            tma3B(st + BIAS_B,     &p.mb, full + s, q0 + BQ,     t * BK, h);
+            if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, q0 + 2 * BQ, t * BK, h);
+            if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0 + 3 * BQ, t * BK, h);
           } else {
-          tma3(st,                    &p.mb,  full + s, t * BK,       q0,          h);
-          tma3(st + BIAS_B,           &p.mb,  full + s, t * BK,       q0 + BQ,     h);
-          if (!P8 || !isPair) tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
-          if (!isPair) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
+          tma3B(st,                    &p.mb,  full + s, t * BK,       q0,          h);
+          tma3B(st + BIAS_B,           &p.mb,  full + s, t * BK,       q0 + BQ,     h);
+          if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
+          if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
           }
           if (V8T && p.kv8p) {
             tma3(st + KV0, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0 >> 2)) * tiles + t), h);
@@ -6750,15 +6775,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
               const uint32_t st = su(smem) + (uint32_t)s * STG;
               barExpect(full + s, stgBytesN);
               if constexpr (BT) {
-                tma3(st,              &p.mb, full + s, q0n,          pre * BK, hn);
-                tma3(st + BIAS_B,     &p.mb, full + s, q0n + BQ,     pre * BK, hn);
-                if (!P8 || !pairN) tma3(st + 2 * BIAS_B, &p.mb, full + s, q0n + 2 * BQ, pre * BK, hn);
-                if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, q0n + 3 * BQ, pre * BK, hn);
+                tma3B(st,              &p.mb, full + s, q0n,          pre * BK, hn);
+                tma3B(st + BIAS_B,     &p.mb, full + s, q0n + BQ,     pre * BK, hn);
+                if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, q0n + 2 * BQ, pre * BK, hn);
+                if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, q0n + 3 * BQ, pre * BK, hn);
               } else {
-              tma3(st,                    &p.mb,  full + s, pre * BK,       q0n,          hn);
-              tma3(st + BIAS_B,           &p.mb,  full + s, pre * BK,       q0n + BQ,     hn);
-              if (!P8 || !pairN) tma3(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
-              if (!pairN) tma3(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
+              tma3B(st,                    &p.mb,  full + s, pre * BK,       q0n,          hn);
+              tma3B(st + BIAS_B,           &p.mb,  full + s, pre * BK,       q0n + BQ,     hn);
+              if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 2 * BQ, hn);
+              if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, pre * BK, q0n + 3 * BQ, hn);
               }
               if (V8T && p.kv8p) {
                 tma3(st + KV0, &p.mk8t, full + s, 0, 128 * ((p.kv8pAtRg + (row0n >> 2)) * tiles + pre), hn);
@@ -7454,6 +7479,8 @@ template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
+  ps.bHint = (uint8_t)((biasHintMode() >> 1) & 1);   // (fable #673, 8-bit)
+  if (LAST <= 32 && ps.qHp) { fprintf(stderr, "flash90: packed Q (AF3_Q_PACKED) reached a last key tile of %d\n", LAST); lfExit(1); }
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 206848 + 8 * 8;
   constexpr size_t SMEM8T = 3 * 51200 + 2048 + 32768 + 8 * 8;   // (V8T: 188480)
