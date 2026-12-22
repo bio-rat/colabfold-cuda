@@ -597,25 +597,21 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_const
     barExpect(bV, 16384);
     tma3(su(sV), &p.mKv, bV, 128 + hBase * 32, ks, sample);
   }
-  const half* qrow = p.qg + (size_t)i0 * 256 + h * 32 + tig * 2;
   const float qs = p.scale * 1.4426950408889634f;
   uint32_t qa[2][4];
+  {
+    const half* qrow = p.qg + (size_t)i0 * 256 + h * 32 + tig * 2;
 #pragma unroll
-  for (int k2 = 0; k2 < 2; ++k2) {
+    for (int k2 = 0; k2 < 2; ++k2) {
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const float2 qb = qbb[k2 * 2 + j];
-      const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(qrow + k2 * 16 + j * 8)));
-      const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + k2 * 16 + j * 8)));
-      qa[k2][j * 2]     = pack2((fa.x + qb.x) * qs, (fa.y + qb.y) * qs);
-      qa[k2][j * 2 + 1] = pack2((fb.x + qb.x) * qs, (fb.y + qb.y) * qs);
+      for (int j = 0; j < 2; ++j) {
+        const float2 qb = qbb[k2 * 2 + j];
+        const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(qrow + k2 * 16 + j * 8)));
+        const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + k2 * 16 + j * 8)));
+        qa[k2][j * 2]     = pack2((fa.x + qb.x) * qs, (fa.y + qb.y) * qs);
+        qa[k2][j * 2 + 1] = pack2((fb.x + qb.x) * qs, (fb.y + qb.y) * qs);
+      }
     }
-  }
-  half2 ga[4], gb[4];
-#pragma unroll
-  for (int et = 0; et < 4; ++et) {
-    ga[et] = __ldg(reinterpret_cast<const half2*>(qrow + 128 + et * 8));
-    gb[et] = __ldg(reinterpret_cast<const half2*>(qrow + 8 * 256 + 128 + et * 8));
   }
   // Warps 0, 1 hold head h0's 32 query rows, warps 2, 3 head h1's: the other head's two k steps are zeros.
   const bool topH = (wiw < 2);
@@ -700,6 +696,15 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90K(const __grid_const
 #pragma unroll
   for (int t = 0; t < 8; ++t) mmaPV64(o, pa[t], desc128(uV + t * 2048));
   wgCommit();
+  half2 ga[4], gb[4];
+  {
+    const half* grow = p.qg + (size_t)i0 * 256 + 128 + h * 32 + tig * 2;
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      ga[et] = __ldg(reinterpret_cast<const half2*>(grow + et * 8));
+      gb[et] = __ldg(reinterpret_cast<const half2*>(grow + 8 * 256 + et * 8));
+    }
+  }
   wgWait0();
 #pragma unroll
   for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));

@@ -85,6 +85,35 @@ __global__ void confidencePairInitK(float* pair, const float* left, const float*
   if (!caBins && Wdist) v += sqrtf(sqOf[ij] + 1e-10f) * Wdist[c];
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + v);
 }
+// Direct BF16 C=128 pair init: 1 warp per (i,j) pair (4 adjacent channels/lane), reading trunkPair once and
+// writing conf.pair once (eliminates the per-sample D2D trunkPair copy; binOf/sqOf computed by confidenceBinK).
+__global__ void confidencePairInitDirect128K(float* dstPair, const float* srcPair,
+                                             const float* left, const float* right,
+                                             const int* binOf, const float* sqOf,
+                                             const float* pairMask, const float* Wd,
+                                             const float* Wdist, int n, bool caBins, bool unmasked) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t ij = ((size_t)blockIdx.x << 3) + (size_t)warp;
+  if (ij >= (size_t)n * n) return;
+  const int i = (int)(ij / n), j = (int)(ij % n);
+  const int c = lane << 2;
+  const float4 l = __ldg(reinterpret_cast<const float4*>(left + (size_t)j * 128 + c));
+  const float4 r = __ldg(reinterpret_cast<const float4*>(right + (size_t)i * 128 + c));
+  float4 v = make_float4(l.x + r.x, l.y + r.y, l.z + r.z, l.w + r.w);
+  const int bin = __ldg(binOf + ij);
+  if (bin >= 0) {
+    const float m = unmasked ? 1.f : __ldg(pairMask + ij);
+    const float4 wd = __ldg(reinterpret_cast<const float4*>(Wd + (size_t)bin * 128 + c));
+    v.x += wd.x * m; v.y += wd.y * m; v.z += wd.z * m; v.w += wd.w * m;
+  }
+  if (!caBins && Wdist) {
+    const float dist = sqrtf(__ldg(sqOf + ij) + 1e-10f);
+    const float4 wdi = __ldg(reinterpret_cast<const float4*>(Wdist + c));
+    v.x += dist * wdi.x; v.y += dist * wdi.y; v.z += dist * wdi.z; v.w += dist * wdi.w;
+  }
+  const float4 p = pairLd4<__nv_bfloat16>(srcPair, (ij << 7) + c);
+  pairSt4<__nv_bfloat16>(dstPair, (ij << 7) + c, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
+}
 // AlphaFold 3's interface TM term (confidence_head.py's tmscore_adjusted_pae, its second): the same expectation of
 // 1 / (1 + (e / d0)^2) over the PAE distribution as the global term, with d0 from the pair's own chains - the chain's
 // tokens on the diagonal, the two chains' summed off it - in place of every token's. chain_pair_iptm (and chain_ptm,
@@ -758,8 +787,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     boltz2Reembed(pair, single, trunkPair, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, p16);
     if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
-  if (!inPlace) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
-  if (!inPlace && trunkPairRead) trunkPairRead();
+  static const bool confOptOn = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
+  const bool useDirect128 = confOptOn && !inPlace && !trunkPairRead && p16 && C == 128 && !M.flag("trunk.dialect.confidenceGlobalNorm");
+  if (!inPlace && !useDirect128) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && !useDirect128 && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
   if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
@@ -773,7 +804,6 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     targetFeat = tf;
   }
   float* lr = scratch<float>("conf.lr", 2 * (size_t)n * C); float *left = lr, *right = lr + (size_t)n * C;
-  static const bool confOptOn = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
   bool lrCached = false;
   if (confOptOn && !M.flag("trunk.dialect.confidenceGlobalNorm") && SHARED_SLOT.find("conf.lr") == SHARED_SLOT.end()) {
     struct LrCache {
@@ -807,13 +837,18 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   int bins = (int)(lenW(P + ".distogramFeatProject") / C);
   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
   const bool chai = M.flag("trunk.dialect.chaiConfidence");     // chai-1's 16-bin distance embedding, unmasked
-  confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
-  size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
-  if (p16) confidencePairInitK<__nv_bfloat16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
-    W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
-  else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
-    W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
   if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
+  confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
+  if (useDirect128) {
+    confidencePairInitDirect128K<<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
+      pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, caDgram, chai);
+  } else {
+    size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
+    if (p16) confidencePairInitK<__nv_bfloat16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
+    else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
+  }
   if (hasW(P + ".inputSingleNormScale")) {
     // the trunk single clamped to +-512 and LayerNormed before any use (protenix2)
     clampK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, 512.f, (size_t)n * Cs);
