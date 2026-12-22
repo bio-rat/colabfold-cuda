@@ -357,7 +357,6 @@ __global__ void __launch_bounds__(256, 2) paeFused90K(const __grid_constant__ Pa
 inline void launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
                              const float* centres, const float* perBin, const int* chainOf, const float* tables,
                              float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms) {
-#if LF_GIN90
   PaeFused90P p{ reinterpret_cast<const __nv_bfloat16*>(pair), wKm, gm, bt, mask, centres, perBin, chainOf, tables,
                  paeOut, tmOut, tmChainOut, pairs, n, nc };
   constexpr size_t SMEM = 50688;
@@ -365,7 +364,6 @@ inline void launchPaeFused90(const void* pair, const half* wKm, const float* gm,
   if (!ready) { CK(cudaFuncSetAttribute(paeFused90K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
   const unsigned grid = (unsigned)std::min<size_t>((pairs + 127u) >> 7, (size_t)sms * 4u);
   if (grid) paeFused90K<<<grid, 256, SMEM, STREAM>>>(p);
-#endif
 }
 // expectation over bins of softmax(logits) . centres, optionally symmetrised (logits[ij] + logits[ji])
 __global__ void expectationK(const float* logits, float* out, const float* mask, size_t rows, int bins,
@@ -1154,7 +1152,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     return (maj == 9) ? sms : 0;
   }();
-  const bool usePaeFused = LF_GIN90 && confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 &&
+  const bool usePaeFused = confOptOn && p16 && CONF_HALF && paeFusedEnv > 0 &&
                            hopperKernels() && paeSm90Sms > 0 && lfmath::allowApprox2() &&
                            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                            C == 128 && NB == 64 && !tmOthers &&
