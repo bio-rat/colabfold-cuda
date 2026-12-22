@@ -1073,6 +1073,12 @@ static int foldMain(int argc, char** argv) {
       }
     }
     };
+    {   // (fable #712: the first batch's random frames, drawn on a worker while the preparation is launched)
+      std::vector<uint64_t> first;
+      const size_t most = std::max<size_t>(samples, 10);
+      for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples && first.size() < most; ++k) first.push_back(sampleSeed(s, k));
+      if (!M.flag("trunk.dialect.chaiSampler")) sampleFramesAhead(steps, first);
+    }
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
     // Pre-parse foldAtoms() + pdbTemplate() on a background thread behind the 300+ ms diffusion so

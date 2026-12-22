@@ -362,6 +362,7 @@ struct Params {
   unsigned* pvOvf = nullptr; // (#356: canonical device address of LF_FL_PVOVF; fits in trailing 28B padding)
   float pv8Th = 4.5f;        // (claude: the PV8 steps' refresh offset, c + pv8Th + 1; 2.5 in the confidence head's last block, CONF_LAST_BLOCK)
   bool out8 = false;         // (#438B: write gathered directly as e4m3 [rows][n][128], 16B private LDSM order)
+  uint8_t prod16 = 0;        // (CARBON Wave 6: AF3_FL16_PROD - 3-warp producer + hoisted bias L2::evict_last in 4x2K & 4x4K)
 };
 static_assert(sizeof(CUtensorMap) == 128 &&
               ((alignof(CUtensorMap) == 64 && sizeof(Params) == 1088) ||
@@ -3637,11 +3638,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int n = p.n, heads = p.heads, tiles = (n + BK - 1) / BK;
   const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, rg4 = (p.rows + 3) / 4;
+  constexpr bool MULTI_PROD = (EXP_FMA == 24 && PV_HACC);
+  const bool multiProd = MULTI_PROD && (p.prod16 != 0);
   if (tid == 0) {
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 16); }
+    for (int s = 0; s < NST; ++s) { barInit(full + s, multiProd ? 2 : 1); barInit(empty + s, 16); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -3677,6 +3680,77 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    auto tma3BH = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+      asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+                   " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
+                   :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+    };
+    if constexpr (MULTI_PROD) {
+      if (multiProd) {
+        const int pt = tid & 127;
+        if (pt == 0) {
+          auto runBias = [&](auto hintTag) {
+            constexpr bool HINT = decltype(hintTag)::value;
+            uint32_t u = 0;
+            int q0, row0, h;
+            for (int k = 0; itemAt(k, q0, row0, h); ++k) {
+              const bool solo = ODD_SOLO && (q0 + BQ >= n);
+              const int q1 = (q0 + BQ < n) ? (q0 + BQ) : q0;
+              const uint32_t bBytes = solo ? (uint32_t)BIAS_B : (uint32_t)(2 * BIAS_B);
+#pragma unroll 1
+              for (int t = 0; t < tiles; ++t, ++u) {
+                const int s = (int)(u % NST);
+                if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+                const uint32_t st = su(smem) + (uint32_t)s * STG;
+                barExpect(full + s, bBytes);
+                if constexpr (HINT) {
+                  tma3BH(st, &p.mb, full + s, t * BK, q0, h);
+                  if (!solo) tma3BH(st + BIAS_B, &p.mb, full + s, t * BK, q1, h);
+                } else {
+                  tma3(st, &p.mb, full + s, t * BK, q0, h);
+                  if (!solo) tma3(st + BIAS_B, &p.mb, full + s, t * BK, q1, h);
+                }
+              }
+            }
+          };
+          if (p.bHint) runBias(std::true_type{});
+          else         runBias(std::false_type{});
+        } else if (pt == 32) {
+          uint32_t u = 0;
+          int q0, row0, h;
+          constexpr uint32_t kvBytes = (uint32_t)(4 * KV_ROW);
+          for (int k = 0; itemAt(k, q0, row0, h); ++k) {
+#pragma unroll 1
+            for (int t = 0; t < tiles; ++t, ++u) {
+              const int s = (int)(u % NST);
+              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+              const uint32_t st = su(smem) + (uint32_t)s * STG;
+              barExpect(full + s, kvBytes);
+              loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0);
+            }
+          }
+        } else if (pt == 64) {
+          int q0, row0, h;
+          for (int kk = 0; itemAt(kk, q0, row0, h); ++kk) {
+            const int qs = kk & 1;
+            if (kk >= QSLOTS) barWait(qEmpty + qs, ((uint32_t)(kk >> 1) - 1u) & 1u);
+            const uint32_t dst = su(smem) + O_Q + (uint32_t)qs * Q_PAIR;
+            if constexpr (ODD_SOLO) {
+              const bool soloQ = (q0 + BQ >= n);
+              barExpect(qFull + qs, soloQ ? Q_TILE : Q_PAIR);
+              tma3(dst, &p.mq8, qFull + qs, h * D, q0, row0);
+              if (!soloQ) tma3(dst + Q_TILE, &p.mq8, qFull + qs, h * D, q0 + BQ, row0);
+            } else {
+              const int q1 = (q0 + BQ < n) ? (q0 + BQ) : q0;
+              barExpect(qFull + qs, Q_PAIR);
+              tma3(dst,          &p.mq8, qFull + qs, h * D, q0, row0);
+              tma3(dst + Q_TILE, &p.mq8, qFull + qs, h * D, q1, row0);
+            }
+          }
+        }
+        return;
+      }
+    }
     if ((tid & 127) == 0) {
       auto issueQ = [&](int kk) {
         int q0, row0, h;
@@ -4148,6 +4222,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   }
 #endif
 }
+inline int fl16ProdMode() {
+  static const int m = getenv("AF3_FL16_PROD") ? atoi(getenv("AF3_FL16_PROD")) : 1;
+  return m;
+}
 template <int LAST>
 inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false, int useHacc = -1, int efOverride = -1) {
   static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
@@ -4160,6 +4238,10 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
   }
   if (useHacc >= 1) { PV_HACC_USED = true; checkPvHaccScale(p.outSc, p.n, p.use195); }
   else if (p.outSc != 1.f) { fprintf(stderr, "flash90: scaled V reached FP32 4x2 kernel (n=%d)\n", p.n); lfExit(1); }
+  Params ps = p;
+  const int p16 = fl16ProdMode();
+  ps.prod16 = (uint8_t)(p16 > 0);
+  if (p16 > 0) ps.bHint = (uint8_t)(biasHintMode() & 1);
   constexpr size_t SMEM = 215120;
   auto go = [&](auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr bool RH = decltype(rhTag)::value;
@@ -4169,7 +4251,7 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     auto kernel = streamRows16_4x2K<LAST, RH, EF, SOLO, HACC>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goEf = [&](auto rhTag, auto soloTag) {
     if (useHacc == 3 && lfmath::allowApprox()) go(rhTag, std::integral_constant<int, 24>{}, soloTag, std::true_type{});
@@ -4909,7 +4991,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   uint64_t* empty  = full + NST;
   uint64_t* qFull  = empty + NST;
   uint64_t* qEmpty = qFull + QSLOTS;
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
   const int n = p.n, heads = p.heads, tiles = (n + BK - 1) / BK;
   const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   // (claude, #154) quads, then triples: qt1 = 4 nQuad + 3 nTrip (below: nTrip = the QUAD count, nPair = the TRIPLE
@@ -4918,9 +5000,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const int nTrip = (qt1 - 3 * nPair) / 4;
   const int qtp = nTrip + nPair;
   // (Fable dual-warp TMA law + ChatGPT single-mbarrier count=2): separate cold bias / hot KV / Q onto 3 producer warps
-  // for EXP_FMA==24 at n>=1152 (16a 1200/1400); EXP_FMA!=24 (plain 16b) stays single-warp byte-identical.
-  constexpr bool MULTI_PROD = (EF == 24 && (LAST == 48 || LAST == 64));
-  const bool multiProd = MULTI_PROD && (LAST == 64 || n >= 1152);
+  // for EXP_FMA==24/26 at LAST==32/48/64 when p.prod16!=0; EXP_FMA!=24/26 (plain 16b) stays single-warp byte-identical.
+  constexpr bool MULTI_PROD = (EF == 24 && (LAST == 48 || LAST == 64 || (P8 && LAST == 32)));
+  const bool multiProd = MULTI_PROD && (p.prod16 ? true : (LAST == 64 || n >= 1152));
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, multiProd ? 2 : 1); barInit(empty + s, 16); }
     barInit(qFull, 1); barInit(qEmpty, 16);
@@ -5014,74 +5096,95 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         tma3(dst, m, bar, c0, c1, c2);
       }
     };
+    auto tma3BH = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+      asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+                   " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
+                   :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+    };
     if constexpr (MULTI_PROD) {
       if (multiProd) {
         const int pt = tid & 127;
         if (pt == 0) {
-          uint32_t u = 0; int kvPre = 0;
-          int q0, row0, h; bool isPair;
-          for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-            const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
+          auto runBiasProd = [&](auto hintTag) {
+            constexpr bool HINT = decltype(hintTag)::value;
+            auto issueB = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+              if constexpr (HINT) tma3BH(dst, m, bar, c0, c1, c2);
+              else                tma3(dst, m, bar, c0, c1, c2);
+            };
+            uint32_t u = 0; int kvPre = 0;
+            int q0, row0, h; bool isPair;
+            for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
+              const uint32_t bBytes = isPair ? (uint32_t)(P8 ? (2 * BIAS_B + 4 * KV_ROW) : (3 * BIAS_B)) : (uint32_t)(4 * BIAS_B);
 #pragma unroll 1
-            for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
-              const int s = (int)(u % NST);
-              if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
-              const uint32_t st = su(smem) + (uint32_t)s * STG;
-              barExpect(full + s, bBytes);
-              tma3B(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h);
-              tma3B(st + BIAS_B, &p.mb, full + s, BT ? (q0 + BQ) : (t * BK), BT ? (t * BK) : (q0 + BQ), h);
-              if (!P8 || !isPair) tma3B(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
-              if (!isPair) tma3B(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0 + 3 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 3 * BQ), h);
-            }
-            if constexpr (LAST != 64) {
-              kvPre = 0;
-              int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
-              if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
-                const uint32_t bBytesN = pairN ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
-                const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
+              for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
+                const int s = (int)(u % NST);
+                if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+                const uint32_t st = su(smem) + (uint32_t)s * STG;
+                barExpect(full + s, bBytes);
+                issueB(st, &p.mb, full + s, BT ? (q0) : (t * BK), BT ? (t * BK) : (q0), h);
+                issueB(st + BIAS_B, &p.mb, full + s, BT ? (q0 + BQ) : (t * BK), BT ? (t * BK) : (q0 + BQ), h);
+                if constexpr (P8) {
+                  if (isPair) loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0 + 4);
+                  else        issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
+                } else {
+                  issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0 + 2 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 2 * BQ), h);
+                }
+                if (!isPair) issueB(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0 + 3 * BQ) : (t * BK), BT ? (t * BK) : (q0 + 3 * BQ), h);
+              }
+              if constexpr (LAST != 64) {
+                kvPre = 0;
+                int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
+                if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
+                  const uint32_t bBytesN = pairN ? (uint32_t)(P8 ? (2 * BIAS_B + 4 * KV_ROW) : (3 * BIAS_B)) : (uint32_t)(4 * BIAS_B);
+                  const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
 #pragma unroll 1
-                for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
-                  const int s = (int)(u % NST);
-                  if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
-                  const uint32_t st = su(smem) + (uint32_t)s * STG;
-                  barExpect(full + s, bBytesN);
-                  tma3B(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn);
-                  tma3B(st + BIAS_B, &p.mb, full + s, BT ? (q0n + BQ) : (pre * BK), BT ? (pre * BK) : (q0n + BQ), hn);
-                  if (!P8 || !pairN) tma3B(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
-                  if (!pairN) tma3B(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0n + 3 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 3 * BQ), hn);
+                  for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
+                    const int s = (int)(u % NST);
+                    if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
+                    const uint32_t st = su(smem) + (uint32_t)s * STG;
+                    barExpect(full + s, bBytesN);
+                    issueB(st, &p.mb, full + s, BT ? (q0n) : (pre * BK), BT ? (pre * BK) : (q0n), hn);
+                    issueB(st + BIAS_B, &p.mb, full + s, BT ? (q0n + BQ) : (pre * BK), BT ? (pre * BK) : (q0n + BQ), hn);
+                    if constexpr (P8) {
+                      if (pairN) loadKv4(st + 2 * BIAS_B, p, full + s, hn, pre, row0n + 4);
+                      else       issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
+                    } else {
+                      issueB(st + 2 * BIAS_B, &p.mb, full + s, BT ? (q0n + 2 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 2 * BQ), hn);
+                    }
+                    if (!pairN) issueB(st + 3 * BIAS_B, &p.mb, full + s, BT ? (q0n + 3 * BQ) : (pre * BK), BT ? (pre * BK) : (q0n + 3 * BQ), hn);
+                  }
                 }
               }
             }
-          }
+          };
+          if constexpr (HPAIR) runBiasProd(std::true_type{});
+          else if (p.bHint)    runBiasProd(std::true_type{});
+          else                 runBiasProd(std::false_type{});
         } else if (pt == 32) {
           uint32_t u = 0; int kvPre = 0;
           int q0, row0, h; bool isPair;
           constexpr uint32_t kvBytes4 = (uint32_t)(4 * KV_ROW);
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-            const uint32_t kvBytes = (P8 && isPair) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
 #pragma unroll 1
             for (int t = (LAST != 64 ? kvPre : 0); t < tiles; ++t, ++u) {
               const int s = (int)(u % NST);
               if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
               const uint32_t st = su(smem) + (uint32_t)s * STG;
-              barExpect(full + s, kvBytes);
+              barExpect(full + s, kvBytes4);
               loadKv4(st + (P8 ? 6 : 4) * BIAS_B, p, full + s, h, t, row0);
-              if constexpr (P8) if (isPair) loadKv4(st + 2 * BIAS_B, p, full + s, h, t, row0 + 4);
             }
             if constexpr (LAST != 64) {
               kvPre = 0;
               int q0n = 0, row0n = 0, hn = 0; bool pairN = false;
               if (p.kvf > 0 && itemAt(k + 1, q0n, row0n, hn, pairN)) {
-                const uint32_t kvBytesN = (P8 && pairN) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
                 const int lim = p.kvf < NST - 1 ? p.kvf : NST - 1;
 #pragma unroll 1
                 for (int pre = 0; pre < lim && pre < tiles; ++pre, ++u, ++kvPre) {
                   const int s = (int)(u % NST);
                   if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
                   const uint32_t st = su(smem) + (uint32_t)s * STG;
-                  barExpect(full + s, kvBytesN);
+                  barExpect(full + s, kvBytes4);
                   loadKv4(st + (P8 ? 6 : 4) * BIAS_B, p, full + s, hn, pre, row0n);
-                  if constexpr (P8) if (pairN) loadKv4(st + 2 * BIAS_B, p, full + s, hn, pre, row0n + 4);
                 }
               }
             }
@@ -6093,6 +6196,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
+  ps.prod16 = (uint8_t)(fl16ProdMode() > 0);
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto goSplit = [&](auto efTag) {

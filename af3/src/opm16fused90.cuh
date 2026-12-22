@@ -22,6 +22,7 @@ struct Params {
   int n, Sp, tilesI, tilesJ, tiles;
   float down, up;
   bool after;
+  uint8_t twoProd = 0, wHint = 0, pdl = 0;
 };
 
 struct Lay {
@@ -80,6 +81,11 @@ TR90_DEVI void barWait(uint64_t* b, uint32_t ph) {
 TR90_DEVI void tma3(void* dst, const CUtensorMap* m, uint64_t* b, int x, int y, int z) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];\n"
                :: "r"(su(dst)), "l"(m), "r"(x), "r"(y), "r"(z), "r"(su(b)) : "memory");
+}
+TR90_DEVI void tma3EvictLast(void* dst, const CUtensorMap* m, uint64_t* b, int x, int y, int z) {
+  asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+               " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
+               :: "r"(su(dst)), "l"(m), "r"(su(b)), "r"(x), "r"(y), "r"(z) : "memory");
 }
 TR90_DEVI uint64_t desc128(uint32_t addr) {
   return ((uint64_t)((addr >> 4) & 0x3fffu)) | (1ull << 16) | (64ull << 32) | (1ull << 62);
@@ -501,6 +507,10 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
   const int wg = __shfl_sync(~0u, tid >> 7, 0);
   if (tid < C) sBias[tid] = p.bias[tid];
   if (tid == 0) {
+    if (p.pdl) {
+      asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n"
+                   :: "l"(&p.mL), "l"(&p.mR), "l"(&p.mW));
+    }
 #pragma unroll
     for (int s = 0; s < NST; ++s) { barInit(lrFull + s, 1); barInit(lrEmpty + s, Lay3::NC * 4); }
 #pragma unroll
@@ -508,12 +518,61 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  if (p.pdl) {
+    PDL_WAIT();
+    if (p.pdl >= 2) { PDL_TRIGGER(); }
+  }
 
   const int nStepsS = p.Sp >> 6;
   const int stride = (int)gridDim.x;
 
   if (wg == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (p.twoProd) {
+      if (warp == 0 && lane == 0) {
+        int lrStep = 0;
+        for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
+          int ti, tj;
+          decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
+          const int i0 = ti * 24, j0 = tj * 8;
+          for (int cg = 0; cg < 4; ++cg) {
+            for (int ks = 0; ks < nStepsS; ++ks) {
+              const int sl = lrStep % NST;
+              const uint32_t ph = ((lrStep / NST) & 1) ^ 1;
+              if (lrStep >= NST) barWait(lrEmpty + sl, ph);
+              uint8_t* dst = sLR + sl * Lay3::LRB;
+              barExpect(lrFull + sl, Lay3::LRB);
+              tma3(dst,          &p.mL, lrFull + sl, ks * 64, i0 * 8,        cg);
+              tma3(dst + 8192,   &p.mL, lrFull + sl, ks * 64, (i0 + 8) * 8,  cg);
+              tma3(dst + 16384,  &p.mL, lrFull + sl, ks * 64, (i0 + 16) * 8, cg);
+              tma3(dst + 24576,  &p.mR, lrFull + sl, ks * 64, j0 * 32,       0);
+              tma3(dst + 40960,  &p.mR, lrFull + sl, ks * 64, (j0 + 4) * 32, 0);
+              ++lrStep;
+            }
+          }
+        }
+      } else if (warp == 1 && lane == 0) {
+        auto runW = [&](auto hintTag) {
+          constexpr bool WHINT = decltype(hintTag)::value;
+          int wStep = 0;
+          for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
+            for (int kw = 0; kw < 16; ++kw) {
+              const int sl = wStep & 1;
+              const uint32_t ph = ((wStep >> 1) & 1) ^ 1;
+              if (wStep >= NST_W) barWait(wEmpty + sl, ph);
+              uint8_t* dst = sW + sl * Lay3::WB;
+              barExpect(wFull + sl, Lay3::WB);
+              if constexpr (WHINT) tma3EvictLast(dst, &p.mW, wFull + sl, kw * 64, 0, 0);
+              else                 tma3(dst, &p.mW, wFull + sl, kw * 64, 0, 0);
+              ++wStep;
+            }
+          }
+        };
+        if (p.wHint) runW(std::true_type{});
+        else         runW(std::false_type{});
+      }
+      return;
+    }
     if (warp == 0 && lane == 0) {
       int lrStep = 0, wStep = 0;
       for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
@@ -540,7 +599,8 @@ __global__ void __launch_bounds__(512) opm16Fused3WgK(const __grid_constant__ Pa
             if (wStep >= NST_W) barWait(wEmpty + sl, ph);
             uint8_t* dst = sW + sl * Lay3::WB;
             barExpect(wFull + sl, Lay3::WB);
-            tma3(dst, &p.mW, wFull + sl, cg * 256 + kw * 64, 0, 0);
+            if (p.wHint) tma3EvictLast(dst, &p.mW, wFull + sl, cg * 256 + kw * 64, 0, 0);
+            else         tma3(dst, &p.mW, wFull + sl, cg * 256 + kw * 64, 0, 0);
             ++wStep;
           }
         }
@@ -737,6 +797,12 @@ inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const floa
   p.down = 1.f;
   p.up = up;
   p.after = after;
+  static const int twoProdEnv = getenv("AF3_OPM16_2PROD") ? atoi(getenv("AF3_OPM16_2PROD")) : 0;
+  static const int wHintEnv   = getenv("AF3_OPM16_WHINT") ? atoi(getenv("AF3_OPM16_WHINT")) : 0;
+  static const int pdlEnv     = getenv("AF3_OPM16_PDL")   ? atoi(getenv("AF3_OPM16_PDL"))   : 0;
+  p.twoProd = (uint8_t)(twoProdEnv != 0);
+  p.wHint   = (uint8_t)(wHintEnv != 0);
+  p.pdl     = (uint8_t)(pdlEnv > 0 ? pdlEnv : 0);
 
   static LF_TLS bool attr3 = false;
   if (!attr3) {
@@ -746,7 +812,8 @@ inline void run3Wg(const half* Lcg, const half* Rt, const half* Wout, const floa
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int grid = std::min(sms, p.tiles);
   fl90::PV_HACC_USED = true;
-  opm16Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
+  if (p.pdl) pdlLaunch(opm16Fused3WgK, dim3((unsigned)grid), dim3(512), (size_t)Lay3::SMEM, p);
+  else       opm16Fused3WgK<<<dim3((unsigned)grid), dim3(512), Lay3::SMEM, STREAM>>>(p);
   CK(cudaGetLastError());
 }
 

@@ -918,6 +918,44 @@ inline const float* inpaintMotif(const float* d, const DiffusionOptions& opt, si
   return g;
 }
 // Returns every sample's positions, sample-major [ns][atoms][3].
+// (fable #712) The samples' random frames - a rotation and a shift for every step of every sample - are drawn on the
+// host from the seeds alone: 9,000 Gaussian deviates for five samples of 200 steps, 0.2 ms at any length, and they were
+// drawn at the sampler's start, where the card - synchronised at the end of the preparation - has nothing to do.
+// sampleFramesAhead draws them on a worker while the preparation's launches are made; sample() takes them if they are
+// of its seeds and its step count, and draws them itself otherwise (a later batch, dealt samples, a schedule that adds a
+// step). The same numbers either way: one function. AF3_FRAMES_AHEAD=0: always in sample().
+inline std::vector<float> sampleFrames(int steps, const std::vector<uint64_t>& seeds) {
+  const int ns = (int)seeds.size();
+  std::vector<float> rot((size_t)steps * ns * 12);
+  for (int k = 0; k < ns; ++k) {
+    Normal normal(seeds[k]);
+    for (int s = 0; s < steps; ++s) {
+      double v0[3] = {normal(), normal(), normal()}, v1[3] = {normal(), normal(), normal()};
+      auto norm = [](const double* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+      double e0[3], e1[3], e2[3], s0 = 1 / std::max(1e-10, norm(v0));
+      for (int d = 0; d < 3; ++d) e0[d] = v0[d] * s0;
+      double dot = v1[0] * e0[0] + v1[1] * e0[1] + v1[2] * e0[2], w[3];
+      for (int d = 0; d < 3; ++d) w[d] = v1[d] - e0[d] * dot;
+      double s1 = 1 / std::max(1e-10, norm(w));
+      for (int d = 0; d < 3; ++d) e1[d] = w[d] * s1;
+      e2[0] = e0[1] * e1[2] - e0[2] * e1[1]; e2[1] = e0[2] * e1[0] - e0[0] * e1[2]; e2[2] = e0[0] * e1[1] - e0[1] * e1[0];
+      float* r = &rot[((size_t)s * ns + k) * 12];
+      for (int d = 0; d < 3; ++d) { r[d] = (float)e0[d]; r[3 + d] = (float)e1[d]; r[6 + d] = (float)e2[d]; }
+      for (int d = 0; d < 3; ++d) r[9 + d] = (float)normal();
+    }
+  }
+  return rot;
+}
+struct FramesAhead { std::vector<uint64_t> seeds; int steps = -1; std::future<std::vector<float>> made; };
+inline LF_TLS FramesAhead FRAMES_AHEAD;
+inline void sampleFramesAhead(int steps, const std::vector<uint64_t>& seeds) {
+  static const bool on = !(getenv("AF3_FRAMES_AHEAD") && atoi(getenv("AF3_FRAMES_AHEAD")) == 0);
+  if (!on || steps <= 0 || seeds.empty()) return;
+  FramesAhead& ahead = FRAMES_AHEAD;
+  if (ahead.made.valid()) ahead.made.wait();          // (one never taken: a fold that ended before its sampler)
+  ahead.seeds = seeds; ahead.steps = steps;
+  ahead.made = matrixjson::spawn([steps, seeds] { return sampleFrames(steps, seeds); });
+}
 inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                  const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
@@ -980,23 +1018,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     steps = (int)levels.size() - 1;
   }
   if (!opt.churn) gamma0 = 0;
-  std::vector<float> rot((size_t)steps * ns * 12), tHats(steps);
-  for (int k = 0; k < ns; ++k) {
-    Normal normal(seeds[k]);
-    for (int s = 0; s < steps; ++s) {
-      double v0[3] = {normal(), normal(), normal()}, v1[3] = {normal(), normal(), normal()};
-      auto norm = [](const double* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
-      double e0[3], e1[3], e2[3], s0 = 1 / std::max(1e-10, norm(v0));
-      for (int d = 0; d < 3; ++d) e0[d] = v0[d] * s0;
-      double dot = v1[0] * e0[0] + v1[1] * e0[1] + v1[2] * e0[2], w[3];
-      for (int d = 0; d < 3; ++d) w[d] = v1[d] - e0[d] * dot;
-      double s1 = 1 / std::max(1e-10, norm(w));
-      for (int d = 0; d < 3; ++d) e1[d] = w[d] * s1;
-      e2[0] = e0[1] * e1[2] - e0[2] * e1[1]; e2[1] = e0[2] * e1[0] - e0[0] * e1[2]; e2[2] = e0[0] * e1[1] - e0[1] * e1[0];
-      float* r = &rot[((size_t)s * ns + k) * 12];
-      for (int d = 0; d < 3; ++d) { r[d] = (float)e0[d]; r[3 + d] = (float)e1[d]; r[6 + d] = (float)e2[d]; }
-      for (int d = 0; d < 3; ++d) r[9 + d] = (float)normal();
-    }
+  std::vector<float> rot, tHats(steps);
+  {                                   // (fable #712: the frames drawn ahead, if they are this call's)
+    FramesAhead& ahead = FRAMES_AHEAD;
+    const bool mine = ahead.made.valid() && ahead.steps == steps && ahead.seeds == seeds;
+    if (ahead.made.valid()) { std::vector<float> got = ahead.made.get(); if (mine) rot = std::move(got); }
+    ahead.steps = -1; ahead.seeds.clear();
+    if (!mine) rot = sampleFrames(steps, seeds);
   }
   float* dX = scratch<float>("sample.x", all3);
   uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);

@@ -579,8 +579,9 @@ inline bool contract(int np, size_t cs, int C, float alpha, const void* a, const
         attrN = true;
       }
       static const int env400_1 = getenv("AF3_TC8_400_1CTA") ? atoi(getenv("AF3_TC8_400_1CTA")) : 1;
-      if (at400 && env400_1 && (np <= 400 || (L > 320 && L <= 400))) {
-        return contract400_1ctaLaunch(np, cs, C, alpha, a, b, p, L, false, nullptr, false);
+      if (at400 && env400_1 && (np <= 400 || (L > 320 && L <= 400)) &&
+          contract400_1ctaLaunch(np, cs, C, alpha, a, b, p, L, false, nullptr, false)) {
+        return true;
       }
       if (at400) {
         if (env == 2 || env544 == 2) contract544NK<3><<<gridN, 512, (size_t)SMEM544N, STREAM>>>(pr);
@@ -844,6 +845,8 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
 inline bool contract400_1ctaLaunch(int np, size_t cs, int C, float alpha, const void* a, const void* b,
                                    void* p, int L, bool outE4M3, const float* dScale, bool warmOnly) {
   static const int sms = [] { int dev = 0, s = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static const int force1cta = getenv("AF3_TC8_400_FORCE") ? atoi(getenv("AF3_TC8_400_FORCE")) : 0;
+  if (!force1cta && sms < C) return false;
   static LF_TLS bool attr400 = false;
   if (!attr400) {
     smemAttrNamed(contract400_1ctaK<false>, (size_t)SMEM400_1, "tc8::contract400_1ctaK<bf16>");
