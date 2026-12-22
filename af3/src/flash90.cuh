@@ -8934,7 +8934,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
       runStep3(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
       if (!p.noGate) barWait(gFull, (uint32_t)k & 1u);
       writeOut(0, a0, ovfPack, 0); writeOut(1, a1, ovfPack, 1); writeOut(2, a2, ovfPack, 2);
-      if (!p.noGate) { __syncwarp(); if (lane == 0) barArrive(gEmpty); }
+      if (!p.noGate) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(gEmpty); }
     } else {
       PVAcc16H a0{}, a1{}, a2{}, a3{};
       __half2 thresh0 = __float2half2_rn(-65504.f), thresh1 = __float2half2_rn(-65504.f);
@@ -8975,7 +8975,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
       runStep4(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
       if (!p.noGate) barWait(gFull, (uint32_t)k & 1u);
       writeOut(0, a0, ovfPack, 0); writeOut(1, a1, ovfPack, 1); writeOut(2, a2, ovfPack, 2); writeOut(3, a3, ovfPack, 3);
-      if (!p.noGate) { __syncwarp(); if (lane == 0) barArrive(gEmpty); }
+      if (!p.noGate) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(gEmpty); }
     }
   }
 #endif
