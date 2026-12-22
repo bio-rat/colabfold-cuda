@@ -2430,9 +2430,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
           const int shL = shift / 2, shR = shift - shL;
           scL = std::ldexp(1.f, -shL); scR = std::ldexp(1.f, -shR);
         }
+        static const bool opm16Mid5Env = !(getenv("AF3_OPM16_MID5") && !atoi(getenv("AF3_OPM16_MID5")));
+        const bool opmMid5 = opm3Wg && opm16Mid5Env && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         gopm::runPlain16Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                               lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
-                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8, scL, scR);
+                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8, scL, scR, opmMid5);
       } else if (opm16FuseOn) {
         gopm::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                            lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,

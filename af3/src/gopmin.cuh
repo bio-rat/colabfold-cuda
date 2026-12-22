@@ -243,7 +243,7 @@ constexpr size_t SMEM16_TRANS =
   + (size_t)64 * TSTR16 * 2          // sT[64][72] half: 9216 B
   + (size_t)64 * 4 * sizeof(float);  // sMask[64][4]: 1024 B (total = 28672 B)
 
-template <bool DUAL>
+template <bool DUAL, bool MID5 = false>
 __global__ void __launch_bounds__(128, 4)
 inK16TiledTrans(const float* __restrict__ msa,
                 const float* __restrict__ lnS0, const float* __restrict__ lnO0,
@@ -383,14 +383,28 @@ inK16TiledTrans(const float* __restrict__ msa,
     }
     __syncthreads();
     if (t + 1 == ntok) PDL_TRIGGER();
+    auto trimU4 = [](uint4 v) -> uint4 {
+      if constexpr (!MID5) return v;
+      auto opmMid5 = [](uint32_t w) -> uint32_t {
+        // SWAR (ChatGPT-verified over all 65,536 half patterns): matches 5-bit midpoint on all finite
+        // normals, clears five low bits of subnormals, preserving signed zero, keeps all Inf/NaN payloads verbatim.
+        const uint32_t z = w & 0x7fff7fffu;
+        const uint32_t A = z + 0x04000400u;                 // bit 15 = 1 iff nonfinite (Inf/NaN)
+        const uint32_t B = z + 0x7c007c00u;                 // bit 15 = 1 iff exp != 0
+        const uint32_t nonfin = (A >> 15) & 0x00010001u;
+        const uint32_t normal = ((A ^ B) >> 15) & 0x00010001u;
+        return (w & (0xffe0ffe0u | (nonfin * 0x1fu))) | (normal << 4);
+      };
+      return make_uint4(opmMid5(v.x), opmMid5(v.y), opmMid5(v.z), opmMid5(v.w));
+    };
 #pragma unroll
     for (int col = colBase; col < O; col += 16) {
       const int cg = col >> 3, cl = col & 7;
       const int rowL = (tok >> 3) * 64 + cl * 8 + (tok & 7);
       *reinterpret_cast<uint4*>(Lcg + ((size_t)cg * nPad8 * 8 + rowL) * Sp + s0 + seg) =
-          *reinterpret_cast<const uint4*>(sT + col * TSTR16 + seg);
+          trimU4(*reinterpret_cast<const uint4*>(sT + col * TSTR16 + seg));
       *reinterpret_cast<uint4*>(Rt + (size_t)(tok * O + col) * Sp + s0 + seg) =
-          *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR16 + seg);
+          trimU4(*reinterpret_cast<const uint4*>(sT + (O + col) * TSTR16 + seg));
     }
     if (t + 1 < ntok) __syncthreads();
   }
@@ -400,10 +414,15 @@ inline void runPlain16Trans(const float* msa, const float* lnS0, const float* ln
                             half* lnAtt, const float* lnS1, const float* lnO1,
                             const half* wl, const half* wr, const float* mask,
                             half* Lcg, half* Rt, int S, int Sp, int n, int nPad8,
-                            float scaleL = 1.f, float scaleR = 1.f) {
+                            float scaleL = 1.f, float scaleR = 1.f, bool mid5 = false) {
   const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 64));
-  if (lnAtt) pdlLaunch(inK16TiledTrans<true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
-  else       pdlLaunch(inK16TiledTrans<false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+  if (mid5) {
+    if (lnAtt) pdlLaunch(inK16TiledTrans<true, true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+    else       pdlLaunch(inK16TiledTrans<false, true>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+  } else {
+    if (lnAtt) pdlLaunch(inK16TiledTrans<true, false>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+    else       pdlLaunch(inK16TiledTrans<false, false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+  }
   CK(cudaGetLastError());
 }
 

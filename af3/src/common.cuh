@@ -286,6 +286,22 @@ inline bool blk32kOn(int n) {
   const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
   return v > 0 && ok && (n & 3) == 0 && n >= minN && n <= flFastMax(false);
 }
+// 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
+// SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
+// Preflight checks streamRows16_4x4K consumer eligibility (like biasT16Takes) so runtime overrides cannot
+// cause a producer/consumer mismatch. Default >=1281 (under --approx=2, blk32kOn gates >=1300).
+inline bool q16PackedOn(int n) {
+  static const int lo = getenv("AF3_Q16_PACKED") ? atoi(getenv("AF3_Q16_PACKED")) : 1281;
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_S16_EF",
+                           "AF3_FL_192S", "AF3_FL_195", "AF3_FL_246", "AF3_FL_EX2", "AF3_FL_S16_RH", "AF3_BLK32K_RH" })
+      if (getenv(e)) return false;
+    return true;
+  }();
+  const int qt1 = (n + 63) / 64;
+  return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD && lo > 0 && n >= lo && n >= 1089 && n <= 1408 && n <= flFastMax(false) &&
+         (n & 7) == 0 && (qt1 % 4) != 1 && qt1 != 16;
+}
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {
   static const bool ok = [] {
