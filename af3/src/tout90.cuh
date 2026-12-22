@@ -2690,6 +2690,27 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkvE8 = f
           return;
         }
         if (tgH > 0) {
+          static const bool h3p8 = !(getenv("AF3_TG_H3P8") && !atoi(getenv("AF3_TG_H3P8")));
+          if (h3p8 && PROD_P8.mode >= 1) {
+            using L3 = LayTG_<3, true>;
+            const unsigned g3 = (unsigned)std::min((p.tiles + 2) / 3, sms);
+            if (PROD_P8.mode == 2) {
+              static LF_TLS bool attrS3P2 = false;
+              if (!attrS3P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_P8"); attrS3P2 = true; }
+              trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
+              PROD_P8.ran = true;
+              return;
+            }
+            static LF_TLS bool attrS3P1 = false;
+            if (!attrS3P1) {
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 1>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_AMAX");
+              smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 2>), (size_t)L3::SMEM, "tout90::toutGin90KSP_H3_P8");
+              attrS3P1 = true;
+            }
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 3, 1>), dim3(g3), dim3(L3::NTHR), (size_t)L3::SMEM, p);
+            PROD_P8.ran = true;
+            return;
+          }
           if (PROD_P8.mode == 2) {
             static LF_TLS bool attrS2P2 = false;
             if (!attrS2P2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 1, false, true, 2, 2>), (size_t)LayTG::SMEM, "tout90::toutGin90KSP_H2_P8"); attrS2P2 = true; }
