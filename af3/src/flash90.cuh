@@ -4249,9 +4249,12 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
 // (claude, ChatGPT #154) 4 rows x 4 query tiles: streamRows16_4x3K with a fourth tile, NST=2 (64 KiB stages)
 // (fable, #333 for 16-bit: BT = the column producer's bias is stored [h][key][query] - tiles fetched with the two coordinates
 // exchanged and read by ldmatrix.trans, as streamRows8_4x4K's BT form does)
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool BT = false>
+// (fable, ChatGPT #676: HPAIR = the row-major items with heads 0 + 1 in one sweep over the row groups and 2 + 3 in the next - same
+// (row group, head, query tile) items, other order; a wave then holds two heads' bias and K / V instead of four. Host: headPairOn)
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
+  static_assert(!HPAIR || (ROW_HEADS && !SPLIT && !BT && EXP_FMA == 24), "HPAIR: the plain row-major EF24 body only");
   constexpr bool P8 = (EXP_FMA == 26);
   constexpr int EF = P8 ? 24 : EXP_FMA;
   constexpr int D = 32, NST = 2, QSLOTS = 1;
@@ -4340,6 +4343,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
       h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
+      if constexpr (HPAIR) {
+        // (the RUNTIME heads test is load-bearing: without it ptxas 12.8 takes this function's uniform-register math per thread
+        // (UIMAD 202 -> 18, R2UR 231 -> 72..125) and the body runs ~4-6 ms a 3-pass trunk slower at 1,200 keys than the stock one -
+        // builds c663 / c668 / c671q against c675q / c676q, 12-22. Check the opcode classes after any edit here)
+        if (heads == 4) {
+          const int x = 2 * rg + (h >> 1), u = (x >= rg4) ? 1 : 0;
+          row0 = 4 * (x - u * rg4); h = 2 * u + (h & 1);
+        }
+      }
     } else {
       const int hq = rg4 * qtp;
       h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
@@ -4353,7 +4365,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     // (fable #673: the bias plane is what every row group reads again - keep it in L2 while the K / V stream passes)
     auto tma3B = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
-      if (p.bHint) {
+      if constexpr (HPAIR) {   // (the pair instance always hints: the host picks it only while AF3_B_HINT bit 0 is on. One TMA form)
+        asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+                     " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
+                     :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
+      } else if (p.bHint) {
         asm volatile("{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
                      " cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], pol;\n}\n"
                      :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
@@ -5436,7 +5452,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 template <int LAST>
-inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
+inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, bool hPair = false) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
@@ -5483,6 +5499,15 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode) {
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
         ++BIAST16_LAUNCHES;
+        trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+        return;
+      }
+    }
+    if constexpr (decltype(rhTag)::value && decltype(efTag)::value == 24) {
+      if (hPair) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
+        auto kernel = streamRows16_4x4K<LAST, true, 24, false, false, true>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
         trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         return;
       }
@@ -7479,7 +7504,7 @@ template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
-  ps.bHint = (uint8_t)((biasHintMode() >> 1) & 1);   // (fable #673, 8-bit)
+  ps.bHint = (uint8_t)((((biasHintMode() >> 1) & 1) || (((biasHintMode() >> 2) & 1) && ps.n <= 1088)) ? 1 : 0);   // (fable #673, 8-bit: bit 2 only up to 1,088 keys)
   if (LAST <= 32 && ps.qHp) { fprintf(stderr, "flash90: packed Q (AF3_Q_PACKED) reached a last key tile of %d\n", LAST); lfExit(1); }
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 206848 + 8 * 8;
@@ -8328,10 +8353,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const int nTri = (4 - (qt1 % 4)) % 4;
               p.items = ((qt1 - 3 * nTri) / 4 + nTri) * rg4 * heads;
               p.biasT = bt16G.armed;   // (fable, #333 for 16-bit)
-              if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16);
-              else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16);
-              else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh, pvHaccMode16);
-              else streamRows16_4x4<BK>(p, sms, useRh, pvHaccMode16);
+              // (ChatGPT #676, built by fable: head pairs in the plain row-major EF24 body - not P8 (qt1 % 4 == 2), not SPLIT (qt1 == 16),
+              // not Blk32K, not a transposed bias. Q goes to 128 B promotion: two of the four heads of a 256 B line are live)
+              const bool hPair = useRh && !useBlk32k && !p.biasT && heads == 4 && (r & 3u) == 0 && (qt1 % 4) != 2 && qt1 != 16 &&
+                                 pvHaccMode16 == 3 && lfmath::allowApprox() && approxExpAllowed() && (biasHintMode() & 1) && headPairOn(n);
+              if (hPair && flQL2pEnv < 0)
+                p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, {32, 64, 4u},
+                                CU_TENSOR_MAP_SWIZZLE_64B, l2pEnum(2));
+              if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16, hPair);
+              else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16, hPair);
+              else if (last <= 48) streamRows16_4x4<48>(p, sms, useRh, pvHaccMode16, hPair);
+              else streamRows16_4x4<BK>(p, sms, useRh, pvHaccMode16, hPair);
               continue;
             }
             if (use4x3_16 && !avoid4x3L64) {   // (three FP32 accumulators do not fit: else the 4x2 forms)
