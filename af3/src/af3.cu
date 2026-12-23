@@ -1173,7 +1173,7 @@ static int foldMain(int argc, char** argv) {
     // ...and the encoder's per-token-pair projection and its pair MLP's temporaries, which only its preparation
     // reads (folded into the atom pairs' conditioning): held through every step they were 8.8 GB of the
     // sampler's peak at 10761 tokens (branch tier2-host-pair)
-    static const bool streamAll = !(getenv("AF3_PREP_STREAM_ALL") && !atoi(getenv("AF3_PREP_STREAM_ALL")));
+    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
     if (streamAll && mg::WORLD == 1 && sh::DLO < 0)
       releaseScratchStream({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
     else
