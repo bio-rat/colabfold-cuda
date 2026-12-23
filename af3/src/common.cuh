@@ -280,6 +280,10 @@ inline bool fl16W8Env() {
   static const bool on = !(getenv("AF3_FL16_W8") && !atoi(getenv("AF3_FL16_W8")));
   return on;
 }
+inline bool fl16Blk32k1200Env() {
+  static const int v = getenv("AF3_BLK32K_1200") ? atoi(getenv("AF3_BLK32K_1200")) : 0;
+  return v > 0 && fl16W8Env();
+}
 inline bool blk32kOn(int n) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB" })
@@ -289,7 +293,7 @@ inline bool blk32kOn(int n) {
   }();
   const int v = blk32kEnv();
   int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
-  if (v == 1 && fl16W8Env() && lfmath::allowApprox2() && n >= 1153) {
+  if (v == 1 && fl16Blk32k1200Env() && lfmath::allowApprox2() && n >= 1153) {
     const int qt1 = (n + 63) / 64;
     if ((qt1 % 4) != 1 && qt1 != 16 && ((n & 63) == 0 || (n & 63) > 32)) minN = 1153;
   }
@@ -313,7 +317,7 @@ inline bool q16PackedOn(int n) {
   // short16To4x3. Excluded here by length alone, whatever the threshold override says)
   if ((qt1 % 4) == 2 && (n - 1) % 64 < 16) return false;
   if (!blk32kOn(n) || (n < 1300 && (n & 63) >= 1 && (n & 63) <= 16)) return false;
-  const int lo = (!hasEnv && fl16W8Env() && ((n & 63) == 0 || (n & 63) > 32)) ? 1153 : loEnv;
+  const int lo = (!hasEnv && fl16Blk32k1200Env() && ((n & 63) == 0 || (n & 63) > 32)) ? 1153 : loEnv;
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD && lo > 0 && n >= lo && n >= 1089 && n <= 1408 && n <= flFastMax(false) &&
          (n & 7) == 0 && (qt1 % 4) != 1 && qt1 != 16;
 }
