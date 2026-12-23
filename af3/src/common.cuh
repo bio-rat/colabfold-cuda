@@ -278,6 +278,15 @@ inline int fl195Max8() {   // (only the override is cached: the default follows 
   static const int env = raw ? atoi(raw) : 0;
   return raw ? env : flFastMax(true);
 }
+// (Wave 8 Strike T1: AF3_FL16_W8=0 restores pre-Wave-8 16-bit 4x4 Blk32K / BT / QPK16 / QPRE dispatch)
+inline bool fl16W8Env() {
+  static const bool on = !(getenv("AF3_FL16_W8") && !atoi(getenv("AF3_FL16_W8")));
+  return on;
+}
+inline bool fl16Blk32k1200Env() {
+  static const int v = getenv("AF3_BLK32K_1200") ? atoi(getenv("AF3_BLK32K_1200")) : 1;
+  return v > 0 && fl16W8Env();
+}
 inline bool blk32kOn(int n) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB" })
@@ -286,15 +295,20 @@ inline bool blk32kOn(int n) {
     return s >= 114;
   }();
   const int v = blk32kEnv();
-  const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
+  int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
+  if (v == 1 && fl16Blk32k1200Env() && lfmath::allowApprox2() && n >= 1153) {
+    const int qt1 = (n + 63) / 64;
+    if ((qt1 % 4) != 1 && qt1 != 16 && ((n & 63) == 0 || (n & 63) > 32)) minN = 1153;
+  }
   return v > 0 && ok && (n & 3) == 0 && n >= minN && n <= flFastMax(false);
 }
 // 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
 // SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
 // Preflight checks streamRows16_4x4K consumer eligibility (like biasT16Takes) so runtime overrides cannot
-// cause a producer/consumer mismatch. Default >=1281 (under --approx=2, blk32kOn gates >=1300).
+// cause a producer/consumer mismatch. Default >=1281 (Wave 8 AF3_FL16_W8=1 unlocks non-edge LAST>=48 >=1153, e.g. 1200).
 inline bool q16PackedOn(int n) {
-  static const int lo = getenv("AF3_Q16_PACKED") ? atoi(getenv("AF3_Q16_PACKED")) : 1281;
+  static const bool hasEnv = getenv("AF3_Q16_PACKED") != nullptr;
+  static const int loEnv = hasEnv ? atoi(getenv("AF3_Q16_PACKED")) : 1281;
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_S16_EF",
                            "AF3_FL_192S", "AF3_FL_195", "AF3_FL_246", "AF3_FL_EX2", "AF3_FL_S16_RH", "AF3_BLK32K_RH" })
@@ -305,6 +319,8 @@ inline bool q16PackedOn(int n) {
   // (claude #718: 4k + 2 query tiles with a last key tile of 1..16 run streamRows16_4x3K, which has no packed-Q reader: flash90.cuh
   // short16To4x3. Excluded here by length alone, whatever the threshold override says)
   if ((qt1 % 4) == 2 && (n - 1) % 64 < 16) return false;
+  if (!blk32kOn(n) || (n < 1300 && (n & 63) >= 1 && (n & 63) <= 16)) return false;
+  const int lo = (!hasEnv && fl16Blk32k1200Env() && ((n & 63) == 0 || (n & 63) > 32)) ? 1153 : loEnv;
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD && lo > 0 && n >= lo && n >= 1089 && n <= 1408 && n <= flFastMax(false) &&
          (n & 7) == 0 && (qt1 % 4) != 1 && qt1 != 16;
 }
