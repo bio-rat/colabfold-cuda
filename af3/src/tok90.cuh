@@ -2895,7 +2895,7 @@ template <bool W = false, bool QK8 = false> struct LayR4_128T {
   static constexpr int BYTES     = BARS + 6 * 8;                 // 151,088 B (W && QK8) / 157,232 B (!W) / 170,544 B (W && !QK8)
   static constexpr int THREADS   = 384;
 };
-using LayR4_128 = LayR4_128T<false, false>;
+using LayR4_128 = LayR4_128T<false>;
 static_assert(LayR4_128::BYTES <= 232448 && LayR4_128T<true>::BYTES <= 232448 && LayR4_128T<true, true>::BYTES <= 171008, "tok90R4_128ctaK smem");
 static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 1024 == 0 && (3 * LayR4_128T<true>::BIAS_T) % 1024 == 0 &&
               LayR4_128T<true, true>::STAGE % 1024 == 0 && LayR4_128T<true, true>::OFF_T3 % 1024 == 0 &&
