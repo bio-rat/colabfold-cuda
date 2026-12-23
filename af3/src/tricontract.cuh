@@ -563,7 +563,11 @@ inline int triP8Slot(const std::string& pre, bool outgoing) {
   return -1;
 }
 inline bool triContractTN8Scaled(int np, size_t cs, int C, float alpha, const void* a, const void* b,
-                                 uint8_t* p, int m, int slot, bool withAmax, bool warmOnly = false) {
+                                 uint8_t* p, int m, int slot, bool withAmax, bool warmOnly = false, int L = 0) {
+  if (m <= 0 && !withAmax) {
+    triP8Ensure();
+    if (tc8::contract400P8(np, cs, C, alpha, a, b, p, L, triP8().dScale + slot, withAmax, warmOnly)) return true;
+  }
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; bool valid; };
   struct AlgoEntry { cublasLtMatmulAlgo_t algo; bool valid; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
