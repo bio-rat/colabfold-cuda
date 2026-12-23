@@ -4205,7 +4205,15 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
     constexpr uint32_t ph = (uint32_t)(U >> 2);
     __syncwarp();
     if (p.asyncWin & 1) {
-      if (lane == 0 && atomicInc(sWinCnt + sl, (uint32_t)(4 * R - 1)) == (uint32_t)(4 * R - 1)) {
+      uint32_t prev = 0u;
+      if (lane == 0) {
+        // CTA-scoped acquire-release increment: each warp releases after wgWait1()/wgWait0()
+        // + __syncwarp(), and the winning 12th warp acquires all prior warps' async-proxy
+        // WGMMA reads of sWinR[sl] before issuing the next TMA overwrite (both in async proxy).
+        asm volatile("atom.acq_rel.cta.shared::cta.inc.u32 %0, [%1], %2;\n"
+                     : "=r"(prev) : "r"(su(sWinCnt + sl)), "r"((uint32_t)(4 * R - 1)) : "memory");
+      }
+      if (lane == 0 && prev == (uint32_t)(4 * R - 1)) {
         if (U < WR || k + 1 < maxIter) {
           barExpect(winFull + sl, 16384);
           ldN64(su(sWinR) + (uint32_t)sl * 16384u, &p.mwin, winFull + sl, (U ^ WR) * 64);
