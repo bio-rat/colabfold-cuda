@@ -6229,6 +6229,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #endif
 }
 
+template <auto K>
+inline void ensureFl16DynSmem(size_t smem) {
+  static LF_TLS size_t cap = 0;
+  if (cap < smem) {
+    CK(cudaFuncSetAttribute(K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    cap = smem;
+  }
+}
+
 template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, bool hPair = false) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
@@ -6239,29 +6248,30 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   constexpr size_t SMEM = 198656 + 6 * 8;
   constexpr size_t SMEM_QPRE = 198656 + 32768 + 10 * 8;
   const bool wantQPre = (LAST == 48 || LAST == 64) && ps.prod16 && fl16QPreEnv();
-  auto launchOptQPre = [&](auto kNoPre, auto kPre) {
+  auto launchOptQPre = [&](auto kNoPreTag, auto kPreTag) {
     if constexpr (LAST == 48 || LAST == 64) {
       if (wantQPre) {
-        static LF_TLS bool readyPre = false;
-        if (!readyPre) { CK(cudaFuncSetAttribute(kPre, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_QPRE)); readyPre = true; }
+        constexpr auto kPre = decltype(kPreTag)::value;
+        ensureFl16DynSmem<kPre>(SMEM_QPRE);
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kPre, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_QPRE, ps);
         return;
       }
     }
-    static LF_TLS bool ready = false;
-    if (!ready) { CK(cudaFuncSetAttribute(kNoPre, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+    constexpr auto kNoPre = decltype(kNoPreTag)::value;
+    ensureFl16DynSmem<kNoPre>(SMEM);
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kNoPre, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   if constexpr (LAST == 48) {
     if (!ps.qHp && useRh && (!approxExpAllowed() || (mode == 3 && lfmath::allowApprox())) && fillSplit16(ps, sms, qt1)) {
       if (!approxExpAllowed()) {
         auto kernel = streamRows16_4x4K<LAST, true, 0, true>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+        ensureFl16DynSmem<streamRows16_4x4K<LAST, true, 0, true>>(SMEM);
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
       } else {
-        launchOptQPre(streamRows16_4x4K<LAST, true, 24, true, false, false, false, false>,
-                      streamRows16_4x4K<LAST, true, 24, true, false, false, false, true>);
+        launchOptQPre(std::integral_constant<decltype(&streamRows16_4x4K<LAST, true, 24, true, false, false, false, false>),
+                                             &streamRows16_4x4K<LAST, true, 24, true, false, false, false, false>>{},
+                      std::integral_constant<decltype(&streamRows16_4x4K<LAST, true, 24, true, false, false, false, true>),
+                                             &streamRows16_4x4K<LAST, true, 24, true, false, false, false, true>>{});
       }
       return;
     }
@@ -6301,12 +6311,13 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           constexpr bool QPKV = decltype(qpkTag)::value;
           ++BIAST16_LAUNCHES;
           if constexpr (CAN_QPRE) {
-            launchOptQPre(streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV, false>,
-                          streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV, true>);
+            launchOptQPre(std::integral_constant<decltype(&streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV, false>),
+                                                 &streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV, false>>{},
+                          std::integral_constant<decltype(&streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV, true>),
+                                                 &streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV, true>>{});
           } else {
             auto kernel = streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV>;
-            static LF_TLS bool ready = false;
-            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+            ensureFl16DynSmem<streamRows16_4x4K<LAST, false, EFV, false, true, false, QPKV>>(SMEM);
             trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
           }
         };
@@ -6318,12 +6329,13 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     if constexpr (RH && EFV == 24) {
       if (hPair) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
         if constexpr (CAN_QPRE) {
-          launchOptQPre(streamRows16_4x4K<LAST, true, 24, false, false, true, false, false>,
-                        streamRows16_4x4K<LAST, true, 24, false, false, true, false, true>);
+          launchOptQPre(std::integral_constant<decltype(&streamRows16_4x4K<LAST, true, 24, false, false, true, false, false>),
+                                               &streamRows16_4x4K<LAST, true, 24, false, false, true, false, false>>{},
+                        std::integral_constant<decltype(&streamRows16_4x4K<LAST, true, 24, false, false, true, false, true>),
+                                               &streamRows16_4x4K<LAST, true, 24, false, false, true, false, true>>{});
         } else {
           auto kernel = streamRows16_4x4K<LAST, true, 24, false, false, true>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+          ensureFl16DynSmem<streamRows16_4x4K<LAST, true, 24, false, false, true>>(SMEM);
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         }
         return;
@@ -6332,12 +6344,13 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     if constexpr (EFV == 0 || EFV == 24) {
       if (ps.qHp) {
         if constexpr (CAN_QPRE) {
-          launchOptQPre(streamRows16_4x4K<LAST, RH, EFV, false, false, false, true, false>,
-                        streamRows16_4x4K<LAST, RH, EFV, false, false, false, true, true>);
+          launchOptQPre(std::integral_constant<decltype(&streamRows16_4x4K<LAST, RH, EFV, false, false, false, true, false>),
+                                               &streamRows16_4x4K<LAST, RH, EFV, false, false, false, true, false>>{},
+                        std::integral_constant<decltype(&streamRows16_4x4K<LAST, RH, EFV, false, false, false, true, true>),
+                                               &streamRows16_4x4K<LAST, RH, EFV, false, false, false, true, true>>{});
         } else {
           auto kernel = streamRows16_4x4K<LAST, RH, EFV, false, false, false, true>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+          ensureFl16DynSmem<streamRows16_4x4K<LAST, RH, EFV, false, false, false, true>>(SMEM);
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         }
         return;
@@ -6345,12 +6358,13 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     }
     if (ps.qHp) { fprintf(stderr, "flash90: QPK16 unsupported ef=%d rh=%d\n", EFV, (int)RH); lfExit(1); }
     if constexpr (CAN_QPRE) {
-      launchOptQPre(streamRows16_4x4K<LAST, RH, EFV, false, false, false, false, false>,
-                    streamRows16_4x4K<LAST, RH, EFV, false, false, false, false, true>);
+      launchOptQPre(std::integral_constant<decltype(&streamRows16_4x4K<LAST, RH, EFV, false, false, false, false, false>),
+                                           &streamRows16_4x4K<LAST, RH, EFV, false, false, false, false, false>>{},
+                    std::integral_constant<decltype(&streamRows16_4x4K<LAST, RH, EFV, false, false, false, false, true>),
+                                           &streamRows16_4x4K<LAST, RH, EFV, false, false, false, false, true>>{});
     } else {
       auto kernel = streamRows16_4x4K<LAST, RH, EFV>;
-      static LF_TLS bool ready = false;
-      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+      ensureFl16DynSmem<streamRows16_4x4K<LAST, RH, EFV>>(SMEM);
       trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
     }
   };
