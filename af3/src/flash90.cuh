@@ -280,7 +280,13 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool who
 // One predicate for both sides: the RH=true consumer has no transposed-bias form, so the producer then writes the stock layout)
 // (ChatGPT 16:34: only where the 4x4 form runs - qt % 4 != 1; the 4x3 LAST48 bodies at qt 21 / 25 / 29 are grouped - and only in the
 // EF24 softmax the measurement ran: mode 3 with approximate exps)
+#if !defined(AF3_BS16) || AF3_BS16
+constexpr bool FL16_BS16_ON = true;
+#else
+constexpr bool FL16_BS16_ON = false;
+#endif
 inline bool fl16QPreEnv() {
+  if constexpr (!FL16_BS16_ON) return false;
   static const bool on = !(getenv("AF3_FL16_QPRE") && !atoi(getenv("AF3_FL16_QPRE")));
   return on && fl16W8Env();
 }
@@ -5010,7 +5016,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   static_assert(!HPAIR || (ROW_HEADS && !SPLIT && !BT && EXP_FMA == 24), "HPAIR: the plain row-major EF24 body only");
   constexpr bool P8 = (EXP_FMA == 26);
   constexpr int EF = P8 ? 24 : EXP_FMA;
-  static_assert(!QPRE || (!P8 && EF == 24 && (LAST == 48 || LAST == 64)), "streamRows16_4x4K QPRE");
+  static_assert(!QPRE || (FL16_BS16_ON && !P8 && EF == 24 && (LAST == 48 || LAST == 64)), "streamRows16_4x4K QPRE requires AF3_BS16");
   constexpr int D = 32, NST = 2, QSLOTS = 1;
   constexpr int KV_ROW = BK * D * 4;               // 8192 B (4096 K + 4096 V)
   constexpr int STG = (P8 ? 6 : 4) * BIAS_B + 4 * KV_ROW; // 81920 B (P8: 2B+KVB/2B+KVA) or 65536 B
@@ -5442,13 +5448,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const uint32_t btRow = (uint32_t)(8 * (lane >> 4) + (lane & 7)), btCol = (uint32_t)(2 * ((tid >> 5) & 3) + ((lane >> 3) & 1));
   const uint32_t bBase0 = BT ? smBase + btRow * 128u + ((btCol ^ (uint32_t)(lane & 7)) << 4)
                              : smBase + ((uint32_t)brow * 128u + (((uint32_t)(0 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
-  constexpr bool USE_BS16 = (
-#if !defined(AF3_BS16) || AF3_BS16
-    true
-#else
-    false
-#endif
-    && EF == 24 && (LAST == 48 || LAST == 64 || (P8 && LAST == 32)));
+  constexpr bool USE_BS16 = (FL16_BS16_ON && EF == 24 && (LAST == 48 || LAST == 64 || (P8 && LAST == 32)));
   constexpr bool USE_BS16_3 = USE_BS16;
   const uint32_t q0Off = USE_BS16_3 ? 0u : (O_Q + (uint32_t)wg * 4096u);
   const uint32_t q0Addr = USE_BS16_3 ? 0u : __shfl_sync(~0u, smBase + q0Off, 0);
@@ -6121,7 +6121,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           for (int i = 0; i < COPY_W; ++i) { if constexpr (LAST != 64) asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasReg[i])); else carry[i] = biasReg[i]; }
           issueQK_BS(2, curS, carry, curW);
           wgWait0(); fenceR(carry);
-#if defined(AF3_FL16_RH_CTL23) && AF3_FL16_RH_CTL23
+#if defined(AF3_FL16_RH_CTL23)
+          constexpr bool USE_RH_CTL23 = (AF3_FL16_RH_CTL23 != 0);
+#else
+          constexpr bool USE_RH_CTL23 = !SPLIT;
+#endif
+          if constexpr (USE_RH_CTL23) {
           fenceR(biasReg);
           softmaxPV_RH(2, curS, carry, a2, thresh2, bFold2, ovfPack, firstTag, curW, std::false_type{});
           {
@@ -6158,7 +6163,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             wgWait0(); fenceR(biasReg); a3.fence();
             if (lane == 0) bArrC(smBase + B_EMPTY + (uint32_t)curS * 8u);
           }
-#else
+          } else {
           softmaxPV_RH(2, curS, carry, a2, thresh2, bFold2, ovfPack, firstTag, curW, std::true_type{});
           wgWait0(); fenceR(carry); a2.fence();
 #pragma unroll
@@ -6188,7 +6193,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             wgWait0(); fenceR(carry); a3.fence();
             if (lane == 0) bArrC(smBase + B_EMPTY + (uint32_t)curS * 8u);
           }
-#endif
+          }
         };
         runStep4RH(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -6428,9 +6433,9 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
   constexpr size_t SMEM = 198656 + 6 * 8;
   constexpr size_t SMEM_QPRE = 198656 + 32768 + 10 * 8;
-  const bool wantQPre = (LAST == 48 || LAST == 64) && ps.prod16 && fl16QPreEnv();
+  const bool wantQPre = FL16_BS16_ON && (LAST == 48 || LAST == 64) && ps.prod16 && fl16QPreEnv();
   auto launchOptQPre = [&](auto kNoPreTag, auto kPreTag, bool allowPre = true) {
-    if constexpr (LAST == 48 || LAST == 64) {
+    if constexpr (FL16_BS16_ON && (LAST == 48 || LAST == 64)) {
       if (wantQPre && allowPre) {
         constexpr auto kPre = decltype(kPreTag)::value;
         ensureFl16DynSmem<kPre>(SMEM_QPRE);
@@ -6448,12 +6453,16 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         auto kernel = streamRows16_4x4K<LAST, true, 0, true>;
         ensureFl16DynSmem<streamRows16_4x4K<LAST, true, 0, true>>(SMEM);
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
-      } else {
+      } else if constexpr (FL16_BS16_ON) {
         launchOptQPre(std::integral_constant<decltype(&streamRows16_4x4K<LAST, true, 24, true, false, false, false, false>),
                                              &streamRows16_4x4K<LAST, true, 24, true, false, false, false, false>>{},
                       std::integral_constant<decltype(&streamRows16_4x4K<LAST, true, 24, true, false, false, false, true>),
                                              &streamRows16_4x4K<LAST, true, 24, true, false, false, false, true>>{},
                       fl16QPreSplitEnv());
+      } else {
+        auto kernel = streamRows16_4x4K<LAST, true, 24, true>;
+        ensureFl16DynSmem<streamRows16_4x4K<LAST, true, 24, true>>(SMEM);
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
       }
       return;
     }
@@ -6486,7 +6495,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   auto go = [&](auto rhTag, auto efTag) {
     constexpr bool RH = decltype(rhTag)::value;
     constexpr int EFV = decltype(efTag)::value;
-    constexpr bool CAN_QPRE = (EFV == 24 && (LAST == 48 || LAST == 64));
+    constexpr bool CAN_QPRE = (FL16_BS16_ON && EFV == 24 && (LAST == 48 || LAST == 64));
     if constexpr (!RH && (EFV == 0 || EFV == 24)) {
       if (ps.biasT) {   // (fable, #333 for 16-bit: BT forms exist for the Blk32K call's row-major items + plain / mode-3 exps only - biasT16Takes)
         auto launchBT = [&](auto qpkTag) {
