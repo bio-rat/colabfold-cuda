@@ -7768,6 +7768,8 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     if (!w8_64 || LAST != 64) { streamRows16_4x4Base<LAST>(p, sms, useRh, mode, hPair); return; }
   }
   if (!fl16W8Env()) { streamRows16_4x4Base<LAST>(p, sms, useRh, mode, hPair); return; }
+  static const int useBaseK = getenv("AF3_FL16_USE_BASEK") ? atoi(getenv("AF3_FL16_USE_BASEK")) : 0;
+  if (useBaseK) { streamRows16_4x4Base<LAST>(p, sms, useRh, mode, hPair); return; }
   checkPvHaccScale(p.outSc, p.n, p.use195);
   Params ps = p;
   ps.bHint = (uint8_t)(biasHintMode() & 1);   // (fable #673)
