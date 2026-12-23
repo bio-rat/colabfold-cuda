@@ -351,7 +351,25 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   const int first = (p.evenDeal && p.tiles <= EVEN_ROUNDS * stride) ? (int)blockIdx.x + cw * (int)gridDim.x : (int)blockIdx.x * L::RW + cw;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
 
+  const uint32_t cDen = (!K8 && !Q8 && RW == 2) ? (uint32_t)(EDGE ? p.tilesRow : (p.tto ? p.n : p.tilesRow)) : 0u;
+  const uint32_t cDenInv = (!K8 && !Q8 && RW == 2 && cDen > 1u) ? (uint32_t)((0xffffffffull / cDen) + 1ull) : 0u;
+
   auto tileCoordsById = [&](int t, int& ar, int& b0, bool& isEdge) {
+    if constexpr (!K8 && !Q8 && RW == 2) {
+      if constexpr (EDGE) {
+        if (t < p.bodyTiles) { isEdge = true; ar = t * 4; b0 = p.tilesRow * 64; return; }
+        const uint32_t tu = (uint32_t)(t - p.bodyTiles);
+        const uint32_t qd = (cDen == 1u) ? tu : __umulhi(tu, cDenInv);
+        isEdge = false; ar = (int)qd; b0 = (int)(tu - qd * cDen) * 64; return;
+      }
+      const uint32_t tu = (uint32_t)t;
+      const uint32_t qd = (cDen == 1u) ? tu : __umulhi(tu, cDenInv);
+      const int qi = (int)qd, ri = (int)(tu - qd * cDen);
+      isEdge = false;
+      if (p.tto) { ar = ri; b0 = qi * 64; }
+      else       { ar = qi; b0 = ri * 64; }
+      return;
+    }
     if constexpr (EDGE) {
       if (t < p.bodyTiles) { isEdge = true; ar = t * 4; b0 = p.tilesRow * 64; return; }
       const int tb = t - p.bodyTiles;
@@ -593,6 +611,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th1[nb]) : "r"(gb));
       }
     }
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+    if constexpr (!GO_E8 && HACC16) {
+#pragma unroll
+      for (int g8 = 0; g8 < 4; ++g8) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+          uint32_t v;
+          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v) : "r"(accAH[8 * g8 + u]), "r"(0x38003800u));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accAH[8 * g8 + u]) : "r"(v));
+        }
+        asm volatile("" : "+r"(accAH[8 * g8 + 0]), "+r"(accAH[8 * g8 + 1]), "+r"(accAH[8 * g8 + 2]), "+r"(accAH[8 * g8 + 3]),
+                          "+r"(accAH[8 * g8 + 4]), "+r"(accAH[8 * g8 + 5]), "+r"(accAH[8 * g8 + 6]), "+r"(accAH[8 * g8 + 7]));
+      }
+    }
+#endif
     if (!pf || k == 0) {
       barWait(xFull + cw, ph);
       if constexpr (GO_E8 && RW == 3) {
@@ -675,12 +708,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           go8[st][2 * hh + 1] |= e8x2h(outB) << sh;
         }
       }
+    } else if constexpr (HACC16) {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        uint32_t outA, outB;
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outA) : "r"(xr0[nb]), "r"(accAH[2 * nb]));
+        asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(outB) : "r"(xr1[nb]), "r"(accAH[2 * nb + 1]));
+        af[nb >> 1][(nb & 1) * 2]     = outA;
+        af[nb >> 1][(nb & 1) * 2 + 1] = outB;
+      }
     } else {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         uint32_t ga, gb, ta, tb, outA, outB;
-        const uint32_t g0 = HACC16 ? accAH[2 * nb]     : packH(accA[4 * nb],     accA[4 * nb + 1]);
-        const uint32_t g1 = HACC16 ? accAH[2 * nb + 1] : packH(accA[4 * nb + 2], accA[4 * nb + 3]);
+        const uint32_t g0 = packH(accA[4 * nb],     accA[4 * nb + 1]);
+        const uint32_t g1 = packH(accA[4 * nb + 2], accA[4 * nb + 3]);
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(ga) : "r"(g0), "r"(0x38003800u));
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(gb) : "r"(g1), "r"(0x38003800u));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(ta) : "r"(ga));
@@ -1691,17 +1733,26 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             else return w;
           }
         };
+        auto stSw64H = [&](uint32_t base) __attribute__((always_inline)) {
+          int wiwS = wiw, lnS = lane;
+          asm volatile("" : "+r"(wiwS), "+r"(lnS));
+          const uint32_t row = (uint32_t)(16 * wiwS + (lnS & 15));
+          const uint32_t rsw64 = (row >> 1) & 3u, hi16 = (uint32_t)(lnS >> 4), rb = base + row * 64u;
+#pragma unroll
+          for (int m = 0; m < 8; ++m) {
+            const uint32_t ch = (uint32_t)(2 * (m & 1)) + hi16;
+            const uint32_t v0 = xformH(accH[4 * m + 0]), v1 = xformH(accH[4 * m + 1]);
+            const uint32_t v2 = xformH(accH[4 * m + 2]), v3 = xformH(accH[4 * m + 3]);
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(rb + (uint32_t)(m >> 1) * 4096u + ((ch ^ rsw64) << 4)),
+                            "r"(v0), "r"(v1), "r"(v2), "r"(v3) : "memory");
+          }
+        };
         const bool b32k = !K8 && (blk == 1 || blk == 2) && p.blk32kOn && !(EDGE && isEdge);
         const bool skipOld16 = (b32k && p.blk32kOnly);
         if (!skipOld16) {
           if constexpr (QPK16 && !K8 && blk == 0 && !EDGE) {
-            const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
-#pragma unroll
-            for (int nb = 0; nb < 16; ++nb) {
-              const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-              *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u)       = xformH(accH[2 * nb]);
-              *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = xformH(accH[2 * nb + 1]);
-            }
+            stSw64H(su(Ys));
           } else {
             uint32_t e0[16], e1[16];
 #pragma unroll
@@ -1752,19 +1803,13 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + cw);
           }
-          const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
-#pragma unroll
-          for (int nb = 0; nb < 16; ++nb) {
-            const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u)       = xformH(accH[2 * nb]);
-            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = xformH(accH[2 * nb + 1]);
-          }
+          stSw64H(su(Ys));
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + cw);
           if (issuer) {
             asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
                          :: "l"(&p.mk8t), "r"(su(Ys)), "r"(0), "r"(0),
-                            "r"(8 * ((b0) / 64) + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
+                            "r"(8 * (int)((uint32_t)b0 >> 6) + 2 * (ar & 3) + (blk == 2 ? 1 : 0)), "r"(ar & ~3) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
         }
