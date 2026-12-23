@@ -1776,15 +1776,19 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
         // AF3_ATOM_WG: 0 = off, 1 = default (f32 ORD1 at one-wave, f16 ORD0 at multi-wave),
         //   2 = f32 ORD1 everywhere, 3 = f16 ORD1 everywhere, 6 = f32 ORD0 everywhere, 7 = f16 ORD0 everywhere.
         static const int attWg = getenv("AF3_ATOM_WG") ? atoi(getenv("AF3_ATOM_WG")) : 1;
+        static const bool s5Short = !(getenv("AF3_ATOM_S5_SHORT") && !atoi(getenv("AF3_ATOM_S5_SHORT")));
         static const int wgSms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
         const bool oneWave = (long)NS * subs * 2 <= 4L * wgSms;
         const bool haccOk = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
-        const bool wgWantF16 = (attWg == 3 || attWg == 7 || (attWg == 1 && !oneWave));
-        const bool wgUseOrd0 = (attWg == 6 || attWg == 7 || (attWg == 1 && !oneWave));
+        const bool shortS5Ok = s5Short && (NS == 5) && haccOk;
+        const bool wgWantF16 = (attWg == 3 || attWg == 7 || (attWg == 1 && (!oneWave || shortS5Ok)));
+        const bool wgUseOrd0 = (attWg == 6 || attWg == 7 || (attWg == 1 && (!oneWave || shortS5Ok)));
         atomwg::Plan wgPlan{ false, 0, 0, 0, 0 };
         if (attWg > 0 && lfmath::allowApprox2() && pdl && fusedQkv && packedOn && heads == 4 && !part && qBias && NS > 1 &&
-            (!wgWantF16 || haccOk))
+            (!wgWantF16 || haccOk)) {
           wgPlan = atomwg::plan(sh.subsets, sh.keys, sh.queries, q1);
+          if (wgPlan.ok && wgWantF16) fl90::PV_HACC_USED = true;
+        }
         if (wgPlan.ok) {
           atomwg::Params wp{};
           wp.mKv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, kvAtomAll, {256, (uint64_t)wgPlan.rows, (uint64_t)NS},

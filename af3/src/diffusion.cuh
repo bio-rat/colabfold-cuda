@@ -5376,8 +5376,10 @@ preWn8XChanMaxK(const half* __restrict__ cn, size_t rows, uint32_t* __restrict__
 
 // Balanced power-of-two channel gauge: g_k = 2^round(0.5 * log2(max|W_k| / max|x_k|)), clamped to [-16, 16].
 __global__ void preWn8GaugeK(const uint32_t* __restrict__ dWMaxBits, const uint32_t* __restrict__ dXMaxBits,
-                             float* __restrict__ dG, float* __restrict__ dInvG) {
+                             float* __restrict__ dG, float* __restrict__ dInvG,
+                             unsigned* __restrict__ pvOvf = nullptr) {
   const int k = threadIdx.x;
+  if (k == 0 && pvOvf && dXMaxBits[384]) atomicExch(pvOvf, 1u);
   if (k >= 384) return;
   const float wm = __uint_as_float(dWMaxBits[k]);
   const float xm = __uint_as_float(dXMaxBits[k]);
@@ -5826,6 +5828,25 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
                     nullptr, nullptr, planOnly, !f.preRaw16Safe);
   }
 }
+// Device-side 16F preGLtGemm nonfinite/overflow gate (eliminates host cudaStreamSynchronize in precomputeNow).
+__global__ void preGCheckOvfK(const uint32_t* __restrict__ dNormBits, float wnL1, float wnBMax,
+                              const uint32_t* __restrict__ dRawBits,  float wrL1, float wrBMax,
+                              unsigned* __restrict__ pvOvf) {
+  bool bad = false;
+  if (dNormBits) {
+    const uint32_t hNB = *dNormBits;
+    const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
+    const float nMx = __uint_as_float(hNB);
+    if (nBad || !((double)nMx * (double)wnL1 + (double)wnBMax < 32768.0)) bad = true;
+  }
+  if (dRawBits) {
+    const uint32_t hRB = *dRawBits;
+    const bool rBad = (hRB & 0x7f800000u) == 0x7f800000u;
+    const float rMx = __uint_as_float(hRB);
+    if (rBad || !((double)rMx * (double)wrL1 + (double)wrBMax < 32768.0)) bad = true;
+  }
+  if (bad && pvOvf) atomicExch(pvOvf, 1u);
+}
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
   int S = (int)levels.size(), n = f.n;
@@ -5942,6 +5963,12 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         const size_t perN = std::max<size_t>(n, wantN);
         const size_t perR = std::max<size_t>(n, maxSafeR);
         static const int f16AnyEnv = getenv("AF3_PRE_G_F16_ANY") ? atoi(getenv("AF3_PRE_G_F16_ANY")) : 1;
+        static const bool preNoSyncEnv = !(getenv("AF3_PRECOMP_NOSYNC") && !atoi(getenv("AF3_PRECOMP_NOSYNC")));
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        const bool preNoSyncOk = preNoSyncEnv && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
+        const bool preNoSyncOk = false;
+#endif
         const bool wantF16Pre = (af3OwnPre || (f16AnyEnv > 0 && ob0ApproxOk)) && preGF16Active();
         PreGWBound wnB{}, wrB{};
         if (wantF16Pre && !wantWn8) wnB = preGWeightBound(wn, bn, ldn, Cc);
@@ -5983,11 +6010,15 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
               uint32_t* dXMaxBits = scratch<uint32_t>("pre.wn8XMax", 385);
               CK(cudaMemsetAsync(dXMaxBits, 0, 385 * sizeof(uint32_t), STREAM));
               prewn8::preWn8XChanMaxK<<<(unsigned)prewn8::smCount(), 384, 0, STREAM>>>(cn, rows, dXMaxBits, dXMaxBits + 384);
+              const bool wn8NoSync = preNoSyncOk && !getenv("AF3_PRE_G_WN8_DBG");
               uint32_t hXBad = 0;
-              CK(cudaMemcpyAsync(&hXBad, dXMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
-              CK(cudaStreamSynchronize(STREAM));
-              if (!hXBad) {
+              if (!wn8NoSync) {
+                CK(cudaMemcpyAsync(&hXBad, dXMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+                CK(cudaStreamSynchronize(STREAM));
+              }
+              if (wn8NoSync || !hXBad) {
                 useWn8 = true;
+                if (wn8NoSync) fl90::PV_HACC_USED = true;
                 prewn8::ensureAttr();
                 float* dGauge = scratch<float>("pre.wn8Gauge", 768);
                 float* dInvG = dGauge + 384;
@@ -5996,7 +6027,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                 cn8 = scratch<int8_t>("pre.cn8", rows * Cc);
                 cn8Sc = scratch<float>("pre.cn8Sc", rows);
                 constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
-                prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG);
+                prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG, wn8NoSync ? fl90::pvOvfPtr() : nullptr);
                 prewn8::preWn8PackWK<<<(unsigned)(ldn / 32), 256, SMEM_PACKW, STREAM>>>(wn, dInvG, wn8, wn8Sc, ldn);
                 prewn8::preWn8PackXK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, rows);
               }
@@ -6023,15 +6054,24 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #endif
           if (!useWn8 && wantF16Pre) {
             if (wantWn8) wnB = preGWeightBound(wn, bn, ldn, Cc);
-            if (!wnB.bad) {
-              uint32_t hNB = 0;
-              CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
-              CK(cudaStreamSynchronize(STREAM));
-              const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
-              float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
-              norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
-              if (getenv("AF3_PRE_G_F16_DBG"))
-                fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+            if (!wnB.bad && (double)wnB.bMax < 32768.0) {
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+              if (preNoSyncOk && !getenv("AF3_PRE_G_F16_DBG")) {
+                norm16Safe = true;
+                fl90::PV_HACC_USED = true;
+                preGCheckOvfK<<<1, 1, 0, STREAM>>>(dNormBits, wnB.l1, wnB.bMax, nullptr, 0.f, 0.f, fl90::pvOvfPtr());
+              } else
+#endif
+              {
+                uint32_t hNB = 0;
+                CK(cudaMemcpyAsync(&hNB, dNormBits, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+                CK(cudaStreamSynchronize(STREAM));
+                const bool nBad = (hNB & 0x7f800000u) == 0x7f800000u;
+                float nMx = 0.f; memcpy(&nMx, &hNB, sizeof(float));
+                norm16Safe = !nBad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
+                if (getenv("AF3_PRE_G_F16_DBG"))
+                  fprintf(stderr, "preG16F[8b]: nMx=%.3f wnL1=%.3f wnB=%.3f bound=%.1f safe=%d\n", nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe);
+              }
             }
           }
           if (win) {
@@ -6061,17 +6101,31 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             uint32_t* dBounds = scratch<uint32_t>("pre.rawMax", 4);
             CK(cudaMemsetAsync(dBounds, 0, 4 * sizeof(uint32_t), STREAM));
             preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, nullptr, rows, Cc, condT, dBounds + 2, dBounds + 3);
-            uint32_t hB[2] = { 0, 0 };
-            CK(cudaMemcpyAsync(hB, dBounds + 2, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
-            CK(cudaStreamSynchronize(STREAM));
-            const bool nBad = (hB[0] & 0x7f800000u) == 0x7f800000u, rBad = (hB[1] & 0x7f800000u) == 0x7f800000u;
-            float nMx = 0.f, rMx = 0.f; memcpy(&nMx, &hB[0], sizeof(float)); memcpy(&rMx, &hB[1], sizeof(float));
-            norm16Safe = !nBad && !wnB.bad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
-            raw16Safe  = !rBad && !wrB.bad && ((double)rMx * (double)wrB.l1 + (double)wrB.bMax < 32768.0);
-            if (getenv("AF3_PRE_G_F16_DBG"))
-              fprintf(stderr, "preG16F[16b]: nMx=%.3f wnL1=%.3f wnB=%.3f bN=%.1f safeN=%d | rMx=%.3f wrL1=%.3f wrB=%.3f bR=%.1f safeR=%d\n",
-                      nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe,
-                      rMx, wrB.l1, wrB.bMax, (double)rMx * wrB.l1 + wrB.bMax, (int)raw16Safe);
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+            if (preNoSyncOk && !getenv("AF3_PRE_G_F16_DBG")) {
+              norm16Safe = !wnB.bad && (double)wnB.bMax < 32768.0;
+              raw16Safe  = !wrB.bad && (double)wrB.bMax < 32768.0;
+              if (norm16Safe || raw16Safe) {
+                fl90::PV_HACC_USED = true;
+                preGCheckOvfK<<<1, 1, 0, STREAM>>>(norm16Safe ? (dBounds + 2) : nullptr, wnB.l1, wnB.bMax,
+                                                   raw16Safe  ? (dBounds + 3) : nullptr, wrB.l1, wrB.bMax,
+                                                   fl90::pvOvfPtr());
+              }
+            } else
+#endif
+            {
+              uint32_t hB[2] = { 0, 0 };
+              CK(cudaMemcpyAsync(hB, dBounds + 2, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+              CK(cudaStreamSynchronize(STREAM));
+              const bool nBad = (hB[0] & 0x7f800000u) == 0x7f800000u, rBad = (hB[1] & 0x7f800000u) == 0x7f800000u;
+              float nMx = 0.f, rMx = 0.f; memcpy(&nMx, &hB[0], sizeof(float)); memcpy(&rMx, &hB[1], sizeof(float));
+              norm16Safe = !nBad && !wnB.bad && ((double)nMx * (double)wnB.l1 + (double)wnB.bMax < 32768.0);
+              raw16Safe  = !rBad && !wrB.bad && ((double)rMx * (double)wrB.l1 + (double)wrB.bMax < 32768.0);
+              if (getenv("AF3_PRE_G_F16_DBG"))
+                fprintf(stderr, "preG16F[16b]: nMx=%.3f wnL1=%.3f wnB=%.3f bN=%.1f safeN=%d | rMx=%.3f wrL1=%.3f wrB=%.3f bR=%.1f safeR=%d\n",
+                        nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe,
+                        rMx, wrB.l1, wrB.bMax, (double)rMx * wrB.l1 + wrB.bMax, (int)raw16Safe);
+            }
           } else {
             layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
           }

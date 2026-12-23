@@ -4540,6 +4540,12 @@ inline void fuseArm(const half* wq, const uint4* qScSh16, const uint4* kScSh16, 
 // The kernel the next Qkv's own dispatch takes for a call with both conditioning tables and the bf16 state (runQkvLn's rules,
 // in its order; runQkvLn checks this function against its own choice at every launch of such a call):
 // 0: none of the three below, 1: atomQkv90LnK one wave, 2: atomQkv90Ln2K f16, 3: atomQkv90Ln2K e4m3.
+inline bool atomE8ShortOn(unsigned grid) {
+  static const int env = getenv("AF3_ATOM_E8_SHORT") ? atoi(getenv("AF3_ATOM_E8_SHORT")) : 1;
+  if (env <= 0) return false;
+  const unsigned minGrid = (env == 1) ? 64u : (env == 2 ? 1u : (unsigned)env);
+  return grid >= minGrid;
+}
 inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv) {
   static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
   static const int twoQ = getenv("AF3_ATOM_2XQ") ? atoi(getenv("AF3_ATOM_2XQ")) : 1;
@@ -4549,7 +4555,9 @@ inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv) {
   static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
   if (tOn && (tOn == 2 || atomsAsN((size_t)A))) return 0;
   if (!atom64Opt || !s5Env64 || q1 <= 0 || (q1 & 15) || A != 5 * q1 || ((uintptr_t)qg & 15) || ((uintptr_t)kv & 15)) return 0;
-  if (twoQ && (twoQ == 2 || (unsigned)((A + 63) / 64) > (unsigned)sms)) return (e8QEnv && lfmath::allowApprox2()) ? 3 : 2;
+  const unsigned grid64 = (unsigned)((A + 63) / 64);
+  const bool e8Q = e8QEnv && lfmath::allowApprox2();
+  if (twoQ && (twoQ == 2 || grid64 > (unsigned)sms || (e8Q && atomE8ShortOn(grid64)))) return e8Q ? 3 : 2;
   return 1;
 }
 [[noreturn]] inline void fuseMismatch() {
@@ -4719,10 +4727,12 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                                     : atomQkv90LnK<false, true, true, true, true, false>)
                         : (useAct16 ? atomQkv90LnK<false, true, true, true, false, true>
                                     : atomQkv90LnK<false, true, true, true, false, false>));
-    // (fable 12-19: atomQkv90Ln2K, two blocks an SM, when the tiles are more than one wave. AF3_ATOM_2XQ=0: never, 2: always)
+    // (fable 12-19: atomQkv90Ln2K, two blocks an SM, when the tiles are more than one wave, or E8 short 1-wave grids >= 64 under AF3_ATOM_E8_SHORT. AF3_ATOM_2XQ=0: never, 2: always)
     static const int twoQ = getenv("AF3_ATOM_2XQ") ? atoi(getenv("AF3_ATOM_2XQ")) : 1;
     static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
-    if (twoQ && (twoQ == 2 || grid64 > (unsigned)smsQ) && (preNormed || (useS5 && useG306b))) {
+    static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
+    const bool e8Q = e8QEnv && lfmath::allowApprox2();    // (the level is a job's, not the process's: asked at every dispatch)
+    if (twoQ && (twoQ == 2 || grid64 > (unsigned)smsQ || (e8Q && !preNormed && atomE8ShortOn(grid64))) && (preNormed || (useS5 && useG306b))) {
       static bool attr2 = false;
       if (!attr2) {
         auto setA = [](auto kf) {
@@ -4738,8 +4748,6 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
       //  of diffusion at 400-1400 on GH200 (the kernel is bound by its 1 KiB a row of stores more than by its products).
       //  Claude's paired gate on a ligand job, 96 seeds, on minus off: ligand pLDDT -0.07 +- 0.13, CA +0.01 +- 0.05, every
       //  shift under 0.03 of the seed-to-seed spread, no redo)
-      static const bool e8QEnv = fp8TriHopper() && !(getenv("AF3_ATOM_QKV_E8") && !atoi(getenv("AF3_ATOM_QKV_E8")));
-      const bool e8Q = e8QEnv && lfmath::allowApprox2();    // (the level is a job's, not the process's: asked at every dispatch)
       if (e8Q && !preNormed) {
         uint8_t*& w8 = packed8[wq];
         const bool fresh8 = fresh || !w8;                // (the packer runs before this launch: no early start beside it)
@@ -5057,10 +5065,13 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                                                 : atomFfn90LnK<false, true, true, true, true, false, false, false>)))
                : useS5  ? (hasTr2 ? atomFfn90LnK<false, true, true, true>  : atomFfn90LnK<false, false, true, true>)
                         : (hasTr2 ? atomFfn90LnK<false, true, true, false> : atomFfn90LnK<false, false, true, false>);
-      // (fable 12-19: atomFfn90Ln2K, two blocks an SM, when the tiles are more than one wave. AF3_ATOM_2X=0: never, 1: all 4 modes, 2: always, 3: bf16-input calls only, 4: --approx cond16 calls (default, keeps plain 8b/16b bit-exact))
+      // (fable 12-19: atomFfn90Ln2K, two blocks an SM, when the tiles are more than one wave, or E8 short 1-wave grids >= 64 under AF3_ATOM_E8_SHORT. AF3_ATOM_2X=0: never, 1: all 4 modes, 2: always, 3: bf16-input calls only, 4: --approx cond16 calls (default, keeps plain 8b/16b bit-exact))
       static const int twoX = getenv("AF3_ATOM_2X") ? atoi(getenv("AF3_ATOM_2X")) : 4;
       static const int sms2 = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
-      if (useG306b && nChunks == 4 && twoX && (twoX == 2 || grid > (unsigned)sms2) && (twoX != 3 || useAct16In) && (twoX != 4 || useCond16)) {
+      static const bool e8Env = fp8TriHopper() && !(getenv("AF3_ATOM_FFN_E8") && !atoi(getenv("AF3_ATOM_FFN_E8")));
+      const bool e8On = e8Env && lfmath::allowApprox2();  // (the level is a job's, not the process's: asked at every dispatch)
+      if (useG306b && nChunks == 4 && twoX && (twoX == 2 || grid > (unsigned)sms2 || (e8On && useCond16 && atomE8ShortOn(grid))) &&
+          (twoX != 3 || useAct16In) && (twoX != 4 || useCond16)) {
         static bool attr2 = false;
         if (!attr2) {
           auto setA = [](auto kf) {
@@ -5075,8 +5086,6 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         }
         // (fable 12-19, level 2 only and never under --no-fp8: the up and down products e4m3. AF3_ATOM_FFN_E8=0: the f16 form; AF3_ATOM_FFN_HS: the
         //  scale of the hidden tile, a power of two)
-        static const bool e8Env = fp8TriHopper() && !(getenv("AF3_ATOM_FFN_E8") && !atoi(getenv("AF3_ATOM_FFN_E8")));
-        const bool e8On = e8Env && lfmath::allowApprox2();  // (the level is a job's, not the process's: asked at every dispatch)
         if (e8On && useCond16) {
           static const float hS = [] {                    // (a power of two from 1/16 to 64; anything else is the default)
             const float v = getenv("AF3_ATOM_FFN_HS") ? (float)atof(getenv("AF3_ATOM_FFN_HS")) : 4.f;
