@@ -4109,8 +4109,8 @@ template <int NW, int BN, int ST, int KFIX = 0, bool BLK = false, bool LATE = fa
 __global__ void __launch_bounds__(128 * NW, 1)
 fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  static_assert(NW == 1 || NW == 2 || NW == 3 || NW == 4, "fp8ZeroYTileK NW");
-  static_assert(BN == 96 || BN == 192 || BN == 256, "fp8ZeroYTileK BN");
+  static_assert(NW == 1 || NW == 2 || NW == 3 || NW == 4 || NW == 5, "fp8ZeroYTileK NW");
+  static_assert(BN == 96 || BN == 128 || BN == 192 || BN == 256, "fp8ZeroYTileK BN");
   constexpr int BM = 64 * NW, BK = 128, AB = BM * BK, BB = BN * BK, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -4121,7 +4121,7 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   const int nch = KFIX > 0 ? (KFIX >> 7) : (p.K >> 7);
 
   auto loadB = [&](int s, int ch) {
-    if constexpr (BN == 96) {
+    if constexpr (BN == 96 || BN == 128) {
       tma_load_2d(sB + s * BB, &p.tmW, bars + s, ch * BK, n0);
     } else if constexpr (BN == 192) {
       tma_load_2d(sB + s * BB,           &p.tmW, bars + s, ch * BK, n0);
@@ -4137,9 +4137,13 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     } else if constexpr (NW == 3) {
       tma_load_2d(sA + s * AB,           &p.tmX, bars + s, ch * BK, m0);
       tma_load_2d(sA + s * AB + 96 * BK, &p.tmX, bars + s, ch * BK, m0 + 96);
-    } else {
+    } else if constexpr (NW == 4) {
       tma_load_2d(sA + s * AB,            &p.tmX, bars + s, ch * BK, m0);
       tma_load_2d(sA + s * AB + 128 * BK, &p.tmX, bars + s, ch * BK, m0 + 128);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 5; ++i)
+        tma_load_2d(sA + s * AB + i * 64 * BK, &p.tmX, bars + s, ch * BK, m0 + i * 64);
     }
   };
 
@@ -4237,6 +4241,11 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
       wgmma_fp8_n96<1> (acc, dA + 2ull, dB + 2ull);
       wgmma_fp8_n96<1> (acc, dA + 4ull, dB + 4ull);
       wgmma_fp8_n96<1> (acc, dA + 6ull, dB + 6ull);
+    } else if constexpr (BN == 128) {
+      wgmma_fp8_n128<SD>(acc, dA,        dB);
+      wgmma_fp8_n128<1> (acc, dA + 2ull, dB + 2ull);
+      wgmma_fp8_n128<1> (acc, dA + 4ull, dB + 4ull);
+      wgmma_fp8_n128<1> (acc, dA + 6ull, dB + 6ull);
     } else if constexpr (BN == 192) {
       wgmma_fp8_n192<SD>(acc, dA,        dB);
       wgmma_fp8_n192<1> (acc, dA + 2ull, dB + 2ull);
@@ -4391,8 +4400,8 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half*
   if (!attr) { CK(cudaFuncSetAttribute(fp8ZeroYTileK<NW, BN, ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   ZeroYP p{};
   p.warm = w8Perm32;
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, NW == 1 ? 64 : NW == 2 ? 128 : 96);
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, (NW == 1 || NW == 5) ? 64 : NW == 3 ? 96 : 128);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, (BN == 256 || BN == 128) ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   if (zyCl12On() && (gr.y % 2) == 0) pdlLaunchCl2D(fp8ZeroYTileK<NW, BN, ST, KFIX>, gr, dim3(1, 2, 1), dim3(128 * NW), smem, p);
@@ -5605,6 +5614,8 @@ inline int zy8N96(int M) {
 }
 inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
   static const bool out8N64 = !(getenv("AF3_OUT8_N64") && !atoi(getenv("AF3_OUT8_N64")));
+  static const int zy8Geom = getenv("AF3_ZY8_GEOM") ? atoi(getenv("AF3_ZY8_GEOM")) : 0;
+  static const bool zy8Force = getenv("AF3_ZY8_FORCE") && atoi(getenv("AF3_ZY8_FORCE"));
   if (const int n96 = zy8N96(M)) {
     // (seven stages for six K chunks: the seventh is never filled, but at 143,488 B of shared memory the call is ~0.3 us shorter
     //  than at 123,008 B on a 200-token fold - measured, GH200 12-19, stages 6 | 7 | 8 = 190.1 | 188.7 | 190.3 ms of diffusion)
@@ -5615,6 +5626,10 @@ inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, i
     launchFp8ZeroY2WgN64<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (M <= 1408) launchFp8ZeroY1Wg<6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (zy8Geom == 1 && (zy8Force || ((M + 255) / 256) * 6 <= smCount())) launchFp8ZeroYTile<4, 128, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (zy8Geom == 2 && (zy8Force || ((M + 319) / 320) * 8 <= smCount())) launchFp8ZeroYTile<5,  96, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (zy8Geom == 3 && (zy8Force || ((M + 319) / 320) * 6 <= smCount())) launchFp8ZeroYTile<5, 128, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
+  else if (zy8Geom == 4 && (zy8Force || ((M + 255) / 256) * 4 <= smCount())) launchFp8ZeroYTile<4, 192, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  6, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 768>(x8, w8Perm32, out, M, 768, 768, alpha);
@@ -5625,6 +5640,8 @@ inline bool useFp8DownZy(int M, int K, int N, const half* out) {
   return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
 }
 inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha) {
+  static const int zy8Geom = getenv("AF3_ZY8_GEOM") ? atoi(getenv("AF3_ZY8_GEOM")) : 0;
+  static const bool zy8Force = getenv("AF3_ZY8_FORCE") && atoi(getenv("AF3_ZY8_FORCE"));
   if (const int n96 = zy8N96(M)) {
     // (six stages = half of the twelve K chunks in flight: stages 4 | 6 | 7 | 8 | 11 = 196.3 | 189.9 | 190.3 | 192.3 | 194.8 ms)
     if (n96 == 1) launchFp8ZeroYTile<1, 96, 6, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
@@ -5632,6 +5649,10 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
   }
   else if (M <= 1408) launchFp8ZeroY1Wg<8, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (use522Ct(M)) launchFp8ZeroY2Wg<5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (zy8Geom == 1 && (zy8Force || ((M + 255) / 256) * 6 <= smCount())) launchFp8ZeroYTile<4, 128, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (zy8Geom == 2 && (zy8Force || ((M + 319) / 320) * 8 <= smCount())) launchFp8ZeroYTile<5,  96, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (zy8Geom == 3 && (zy8Force || ((M + 319) / 320) * 6 <= smCount())) launchFp8ZeroYTile<5, 128, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
+  else if (zy8Geom == 4 && (zy8Force || ((M + 255) / 256) * 4 <= smCount())) launchFp8ZeroYTile<4, 192, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 191) / 192) * 8 <= smCount()) launchFp8ZeroYTile<3, 96,  6, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 4 <= smCount()) launchFp8ZeroYTile<2, 192, 5, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   else if (((M + 127) / 128) * 3 <= smCount()) launchFp8ZeroYTile<2, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
