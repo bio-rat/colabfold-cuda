@@ -4043,6 +4043,7 @@ struct ParamsTT16_3 {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;
   const float *ob, *gb, *mask;
   int L, Lp, tilesRow, tiles;
+  int asyncWin;
 };
 
 #if LF_GIN90
@@ -4132,8 +4133,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
   uint64_t* wBarRes  = fullProd + R;                                         // 1
   uint64_t* winFull  = wBarRes + 1;                                          // 4
   uint64_t* winEmpty = winFull + WR;                                         // 4 (total 15 * 8 = 120 B <= 160 B)
+  uint32_t* sWinCnt  = reinterpret_cast<uint32_t*>(winEmpty + WR);           // 4 * 4 = 16 B (136 B <= 160 B)
 
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
+  if (tid < WR) sWinCnt[tid] = 0u;
   if constexpr (HACC) {
     if (tid < tout90::C / 2) {
       sObH[tid] = packH(p.ob[2 * tid], p.ob[2 * tid + 1]);
@@ -4197,22 +4200,30 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
 
   if (issuer && nIter > 0) { issueP(0); issueProd(0); }
 
-  auto releaseWin = [&](int wIdx) __attribute__((always_inline)) {
-    const int sl = wIdx & 3;
-    const uint32_t ph = ((uint32_t)wIdx >> 2) & 1u;
+  auto releaseWin = [&](auto uTag, int k) __attribute__((always_inline)) {
+    constexpr int U = decltype(uTag)::value, sl = U & 3;
+    constexpr uint32_t ph = (uint32_t)(U >> 2);
     __syncwarp();
-    if (lane == 0) barArrive(winEmpty + sl);
-    if (tid == 0 && wIdx + WR < 8 * maxIter) {
-      barWait(winEmpty + sl, ph);
-      barExpect(winFull + sl, 16384);
-      ldN64(su(sWinR) + (uint32_t)sl * 16384u, &p.mwin, winFull + sl, ((wIdx + WR) & 7) * 64);
+    if (p.asyncWin & 1) {
+      if (lane == 0 && atomicInc(sWinCnt + sl, (uint32_t)(4 * R - 1)) == (uint32_t)(4 * R - 1)) {
+        if (U < WR || k + 1 < maxIter) {
+          barExpect(winFull + sl, 16384);
+          ldN64(su(sWinR) + (uint32_t)sl * 16384u, &p.mwin, winFull + sl, (U ^ WR) * 64);
+        }
+      }
+    } else {
+      if (lane == 0) barArrive(winEmpty + sl);
+      if (tid == 0 && (U < WR || k + 1 < maxIter)) {
+        barWait(winEmpty + sl, ph);
+        barExpect(winFull + sl, 16384);
+        ldN64(su(sWinR) + (uint32_t)sl * 16384u, &p.mwin, winFull + sl, (U ^ WR) * 64);
+      }
     }
   };
 
   for (int k = 0; k < maxIter; ++k) {
     const bool active = k < nIter;
     const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
-    const int wBase = 8 * k;
     if (active) {
       uint32_t pOrig[KS][4];
       float saY, sbY, vaY, vbY;
@@ -4230,6 +4241,10 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(srcP[ks][0]),"=r"(srcP[ks][1]),"=r"(srcP[ks][2]),"=r"(srcP[ks][3])
                          : "r"(uP + (ks >> 2) * 8192 + row * 128 + ((chunk ^ (row & 7)) << 4)) : "memory");
+          }
+          if ((p.asyncWin & 2) && k > 0 && issuer) {
+            asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+            issueProd(k);
           }
 
           float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
@@ -4465,6 +4480,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
       const int jA = j0 + 16 * wiw + g, jB = jA + 8;
       const float mA = (i < p.L && jA < p.L) ? (p.mask ? p.mask[(size_t)jA * p.L + i] : 1.f) : 0.f;
       const float mB = (i < p.L && jB < p.L) ? (p.mask ? p.mask[(size_t)jB * p.L + i] : 1.f) : 0.f;
+      const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
 
       auto planes64H = [&](auto pcTag, uint32_t (&hacc)[16]) {
         constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
@@ -4474,7 +4490,6 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint32_t hmA = packH(0.5f * mA, 0.5f * mA), hmB = packH(0.5f * mB, 0.5f * mB);
         uint32_t pA[4], pB[4];
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
           uint32_t tv, r;
@@ -4514,40 +4529,43 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         }
       };
 
-      auto p64Ring = [&](int u, uint32_t (&d)[16]) __attribute__((always_inline)) {
-        const int wIdx = wBase + u, sl = wIdx & 3;
-        const uint32_t ph = ((uint32_t)wIdx >> 2) & 1u;
+      auto p64Ring = [&](auto uTag, uint32_t (&d)[16]) __attribute__((always_inline)) {
+        constexpr int U = decltype(uTag)::value, sl = U & 3;
+        constexpr uint32_t ph = (uint32_t)(U >> 2);
         barWait(winFull + sl, ph);
         const uint64_t dd = desc(su(sWinR) + (uint32_t)sl * 16384u);
         wgFence(); tt16Chain64h<8192>(d, pOrig, (uint32_t)dd, (uint32_t)(dd >> 32)); wgCommit();
       };
       uint32_t accAH[16], accBH[16];
-      p64Ring(0, accAH);
-      p64Ring(1, accBH); wgWait1(); releaseWin(wBase + 0); planes64H(std::integral_constant<int, 0>{}, accAH);
-      p64Ring(2, accAH); wgWait1(); releaseWin(wBase + 1); planes64H(std::integral_constant<int, 1>{}, accBH);
-      p64Ring(3, accBH); wgWait1(); releaseWin(wBase + 2); planes64H(std::integral_constant<int, 2>{}, accAH);
-      p64Ring(4, accAH); wgWait1(); releaseWin(wBase + 3); planes64H(std::integral_constant<int, 3>{}, accBH);
-      p64Ring(5, accBH); wgWait1(); releaseWin(wBase + 4); planes64H(std::integral_constant<int, 4>{}, accAH);
-      p64Ring(6, accAH); wgWait1(); releaseWin(wBase + 5); planes64H(std::integral_constant<int, 5>{}, accBH);
-      p64Ring(7, accBH); wgWait1(); releaseWin(wBase + 6); planes64H(std::integral_constant<int, 6>{}, accAH);
-      wgWait0(); releaseWin(wBase + 7);
+      p64Ring(std::integral_constant<int, 0>{}, accAH);
+      p64Ring(std::integral_constant<int, 1>{}, accBH); wgWait1(); releaseWin(std::integral_constant<int, 0>{}, k); planes64H(std::integral_constant<int, 0>{}, accAH);
+      p64Ring(std::integral_constant<int, 2>{}, accAH); wgWait1(); releaseWin(std::integral_constant<int, 1>{}, k); planes64H(std::integral_constant<int, 1>{}, accBH);
+      p64Ring(std::integral_constant<int, 3>{}, accBH); wgWait1(); releaseWin(std::integral_constant<int, 2>{}, k); planes64H(std::integral_constant<int, 2>{}, accAH);
+      p64Ring(std::integral_constant<int, 4>{}, accAH); wgWait1(); releaseWin(std::integral_constant<int, 3>{}, k); planes64H(std::integral_constant<int, 3>{}, accBH);
+      p64Ring(std::integral_constant<int, 5>{}, accBH); wgWait1(); releaseWin(std::integral_constant<int, 4>{}, k); planes64H(std::integral_constant<int, 4>{}, accAH);
+      p64Ring(std::integral_constant<int, 6>{}, accAH); wgWait1(); releaseWin(std::integral_constant<int, 5>{}, k); planes64H(std::integral_constant<int, 5>{}, accBH);
+      p64Ring(std::integral_constant<int, 7>{}, accBH); wgWait1(); releaseWin(std::integral_constant<int, 6>{}, k); planes64H(std::integral_constant<int, 6>{}, accAH);
+      wgWait0(); releaseWin(std::integral_constant<int, 7>{}, k);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fenceR4(pOrig[ks]);
       planes64H(std::integral_constant<int, 7>{}, accBH);
 
-      if (k + 1 < nIter) {
+      if (!(p.asyncWin & 2) && k + 1 < nIter) {
         if (issuer) {
           asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
           issueProd(k + 1);
         }
       }
     } else {
-#pragma unroll
-      for (int u = 0; u < 8; ++u) {
-        const int wIdx = wBase + u, sl = wIdx & 3;
-        barWait(winFull + sl, ((uint32_t)wIdx >> 2) & 1u);
-        releaseWin(wIdx);
-      }
+      auto drainWin = [&](auto uTag) __attribute__((always_inline)) {
+        constexpr int U = decltype(uTag)::value, sl = U & 3;
+        barWait(winFull + sl, (uint32_t)(U >> 2));
+        releaseWin(uTag, k);
+      };
+      drainWin(std::integral_constant<int, 0>{}); drainWin(std::integral_constant<int, 1>{});
+      drainWin(std::integral_constant<int, 2>{}); drainWin(std::integral_constant<int, 3>{});
+      drainWin(std::integral_constant<int, 4>{}); drainWin(std::integral_constant<int, 5>{});
+      drainWin(std::integral_constant<int, 6>{}); drainWin(std::integral_constant<int, 7>{});
     }
   }
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -4591,6 +4609,8 @@ inline bool runGatedTin16_3WG(const __nv_bfloat16* prodT, const float* gc, const
                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ob = fo.bias; p.gb = fg.bias; p.mask = FUSE_TIN16.mask;
   p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = L * p.tilesRow;
+  static const int asyncWinEnv = getenv("AF3_TT16_ASYNC") ? atoi(getenv("AF3_TT16_ASYNC")) : 1;
+  p.asyncWin = asyncWinEnv;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (pTrim16On(L)) {
     if (tt16HaccOn()) {
