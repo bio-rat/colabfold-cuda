@@ -6067,9 +6067,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             if (!wnB.bad && (double)wnB.bMax < 32768.0) {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
               if (preNoSync16F && !f16Dbg) {
-                if (preForceTrip & 2) {
-                  const uint32_t big = 0x47800000u; // 65536.0f > 32768.0 bound without touching cn
-                  CK(cudaMemcpyAsync(dNormBits, &big, sizeof(uint32_t), cudaMemcpyHostToDevice, STREAM));
+                if (preForceTrip & 6) {
+                  const uint32_t sentinel = (preForceTrip & 4) ? 0x7fc00000u : 0x7f7fffffu; // qNaN (bit2) or FLT_MAX finite bound trip (bit1)
+                  CK(cudaMemcpyAsync(dNormBits, &sentinel, sizeof(uint32_t), cudaMemcpyHostToDevice, STREAM));
                 }
                 norm16Safe = true;
                 fl90::PV_HACC_USED = true;
@@ -6117,9 +6117,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, nullptr, rows, Cc, condT, dBounds + 2, dBounds + 3);
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
             if (preNoSync16F && !f16Dbg) {
-              if (preForceTrip & 2) {
-                const uint32_t big = 0x47800000u; // 65536.0f > 32768.0 bound without touching cn/condT
-                CK(cudaMemcpyAsync(dBounds + 2, &big, sizeof(uint32_t), cudaMemcpyHostToDevice, STREAM));
+              if (preForceTrip & 6) {
+                const uint32_t sVal = (preForceTrip & 4) ? 0x7fc00000u : 0x7f7fffffu; // qNaN (bit2) or FLT_MAX finite bound trip (bit1)
+                const uint32_t sPair[2] = { sVal, sVal }; // covers norm-only, raw-only, and both in 16b
+                CK(cudaMemcpyAsync(dBounds + 2, sPair, sizeof(sPair), cudaMemcpyHostToDevice, STREAM));
               }
               norm16Safe = !wnB.bad && (double)wnB.bMax < 32768.0;
               raw16Safe  = !wrB.bad && (double)wrB.bMax < 32768.0;
