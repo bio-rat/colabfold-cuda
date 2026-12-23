@@ -1416,12 +1416,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (i8Now) {
             tci8::contract(np8, cs8, C, cA, cB, a8, b8, pb, mC, p8Slot, !i8Planes, !(i8Fused || i8Reader));
           } else if (p8Step == 2) {
-            if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false)) {
+            if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false, n)) {
               p8Step = 0;
               triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
             } else tci8::measure(np8, cs8, C, n, a8, b8, pb, p8Slot, alpha);     // (pass 1 only, and only with a plan)
           } else {
-            if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true)) p8Step = 0;
+            if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true, n)) p8Step = 0;
             if (p8Step == 1) tci8::warm(np8, cs8, C, mC, p8Slot, n);
             triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
           }
