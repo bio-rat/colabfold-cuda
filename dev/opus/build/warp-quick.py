@@ -434,13 +434,20 @@ def flash_body_switches(s, k):
         return flash8_addition(s)[2]
     if k == "streamRows8_4x4K":
         keys = ("AF3_BS8", "AF3_PREB_NEXT")
-    elif k in ("streamRows16_4x2K", "streamRows16_4x3K", "streamRows16_4x4K"):
+    elif k in ("streamRows16_4x2K", "streamRows16_4x3K", "streamRows16_4x4K", "streamRows16_4x4BaseK"):
         keys = ("AF3_BS16",)
     else:
         return ""
     body = kernel(s, k)
     prefix = s[:span(s, k)[0]]
     out = ""
+    if k in ("streamRows16_4x4K", "streamRows16_4x4BaseK") and "FL16_BS16_ON" in s:
+        m = re.findall(
+            r"(?ms)^#if !defined\(AF3_BS16\) \|\| AF3_BS16\nconstexpr bool FL16_BS16_ON = true;\n#else\nconstexpr bool FL16_BS16_ON = false;\n#endif\n",
+            prefix,
+        )
+        if len(m) == 1:
+            out += m[0]
     if k == "streamRows8_4x4K" and re.search(r"\bHintTag\s*<", body):
         # C216's two bias-hint paths share a tag defined before the kernel template.
         tags = re.findall(r"(?m)^[ \t]*template <bool V> struct HintTag \{ static constexpr bool value = V; \};[ \t]*$", prefix)
@@ -2334,6 +2341,15 @@ def flash_expand(files, route):
     if route == "flash16" and "++BIAST16_LAUNCHES" in s:
         require("inline LF_TLS unsigned BIAST16_LAUNCHES = 0;" in c, "Unexpected transposed-bias launch counter")
         src += "extern LF_TLS unsigned BIAST16_LAUNCHES;\n"
+    if route == "flash16":
+        if "fl16QPreEnv(" in fun_chk:
+            src += (
+                block(c, "inline bool fl16W8Env() {", "\n}")
+                + block(s, "inline bool fl16QPreEnv() {", "\n}")
+                + block(s, "inline bool fl16QPreSplitEnv() {", "\n}")
+            )
+        if "ensureFl16DynSmem" in fun_chk:
+            src += block(s, "template <auto K>\ninline void ensureFl16DynSmem(", "\n}")
     if route == "flashd16":
         src += block(s, "inline bool use279Approx()", "\n}")
         if level2:
@@ -2347,16 +2363,31 @@ def flash_expand(files, route):
         s, declared, _, _ = variant_block(s, route)
         src += declared
     name = STAGE_ROUTES[route][2][0]
-    i, j, z = span(s, name + "K")
-    src += s[i:j].rstrip() + ";\n"
-    normalized = s[:j] + s[z:]
-    fun = block(s, "template <int LAST>\ninline void " + name + "(", "\n}")
+    base_fun = None
+    if route == "flash16" and "streamRows16_4x4BaseK(" in s:
+        i2, j2, z2 = span(s, "streamRows16_4x4BaseK")
+        src += s[i2:j2].rstrip() + ";\n"
+        normalized = s[:j2] + s[z2:]
+        i, j, z = span(normalized, name + "K")
+        src += normalized[i:j].rstrip() + ";\n"
+        normalized = normalized[:j] + normalized[z:]
+        base_fun = block(normalized, "template <int LAST>\ninline void streamRows16_4x4Base(", "\n}")
+    else:
+        i, j, z = span(s, name + "K")
+        src += s[i:j].rstrip() + ";\n"
+        normalized = s[:j] + s[z:]
+    fun = block(normalized, "template <int LAST>\ninline void " + name + "(", "\n}")
     src += flash_selector_decl(s, fun, route)
     if "biasHintMode(" in fun:
         # Keep the dispatcher's exact bit selection and the base header's AF3_B_HINT default.
         helper = re.findall(r"(?m)^inline int biasHintMode\(\) *\{[^{}\n]*\}[ \t]*$", c)
         require(len(helper) == 1, "Unknown biasHintMode definition in common.cuh")
         src += helper[0] + "\n"
+    if base_fun is not None:
+        base_decl = base_fun.split("{", 1)[0].replace("inline void ", "void ")
+        base_decl_ndef = base_decl.replace("bool hPair = false)", "bool hPair)")
+        src += base_decl.rstrip() + ";\n"
+        normalized = normalized.replace(base_fun, base_decl.rstrip() + ";\n", 1)
     decl = fun.split("{", 1)[0].replace("inline void ", "void ")
     paired = route == "flash16" and "hPair" in fun
     if paired:
@@ -2377,19 +2408,50 @@ def flash_expand(files, route):
         + ";\n"
         + fun.replace("inline void " + name + "(", "inline void warp_stage_" + name + "(")
     )
-    for n in [16, 32, 48, 64]:
-        src += (
-            decl.replace("template <int LAST>", "template <>").replace(
-                name + "(", name + "<" + str(n) + ">("
-            )
-            + "{ warp_stage_"
-            + name
-            + "<"
-            + str(n)
-            + ">(p,sms,useRh,mode); }\n"
+    if base_fun is not None:
+        base_emitted = (
+            base_fun.replace("inline void streamRows16_4x4Base(", "inline void warp_stage_streamRows16_4x4Base(", 1)
+            .replace("auto kernel = ", "auto baseK = ")
+            .replace("(kernel,", "(baseK,")
+            .replace(", kernel,", ", baseK,")
+            .replace("kernel = frozen;", "baseK = frozen;")
         )
+        src += base_emitted
+        base_lasts = [16, 32, 48, 64] if "!fl16W8Env()" in fun else [16, 32, 64]
+        for n in base_lasts:
+            src += (
+                base_decl_ndef.replace("template <int LAST>", "template <>").replace(
+                    "streamRows16_4x4Base(", "streamRows16_4x4Base<" + str(n) + ">("
+                )
+                + "{ warp_stage_streamRows16_4x4Base<"
+                + str(n)
+                + ">(p,sms,useRh,mode,hPair); }\n"
+            )
+        for n in [48, 64]:
+            src += (
+                decl.replace("template <int LAST>", "template <>").replace(
+                    name + "(", name + "<" + str(n) + ">("
+                )
+                + "{ warp_stage_"
+                + name
+                + "<"
+                + str(n)
+                + ">(p,sms,useRh,mode,hPair); }\n"
+            )
+    else:
+        for n in [16, 32, 48, 64]:
+            src += (
+                decl.replace("template <int LAST>", "template <>").replace(
+                    name + "(", name + "<" + str(n) + ">("
+                )
+                + "{ warp_stage_"
+                + name
+                + "<"
+                + str(n)
+                + ">(p,sms,useRh,mode); }\n"
+            )
     src += "}\n"
-    if paired:
+    if paired and base_fun is None:
         require(src.count(">(p,sms,useRh,mode); }") == 4, "Unknown paired-head wrappers")
         src = src.replace(">(p,sms,useRh,mode); }", ">(p,sms,useRh,mode,hPair); }")
     if route == "flash16x2":
@@ -4111,8 +4173,8 @@ def guarded_flash_host(host, count):
             check, "static LF_TLS bool readyFlags[2] = {};", "bool &ready = readyFlags[useFrozen];", attr, *suffix,
         ])
 
-    s, found = re.subn(r"(?ms)^([ \t]*)(auto kernel = .*?)(?=^\1trunkPdlLaunch)", instrument, host)
-    require(found == count == host.count("auto kernel = "), "Missing launch-geometry check")
+    s, found = re.subn(r"(?ms)^([ \t]*)(auto kernel = (?!streamRows16_4x4BaseK<).*?)(?=^\1trunkPdlLaunch)", instrument, host)
+    require(found == count == len(re.findall(r"auto kernel = (?!streamRows16_4x4BaseK<)", host)), "Missing launch-geometry check")
     return guard + s
 
 
@@ -4158,6 +4220,8 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         _, new_decl, _, new = flash8_addition(get(inp, n))
         require(not old or old_decl == new_decl, "Existing BS83 declaration changed")
         families = families + new
+    if route == "flash16" and "streamRows16_4x4BaseK(" in get(inp, n):
+        families = families + ["streamRows16_4x4BaseK"]
     if route in ("tok90", "flashd16"):
         _, prior, _, old = variant_block(get(base, n), route)
         _, declared, _, new = variant_block(get(inp, n), route)
@@ -4229,18 +4293,32 @@ def stage_list(base, inp, p0, exe, args, flags, wd, bank=None):
         if route == "tok3":
             prefix = prefix[:-1] + "ILi7EEE"
         if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3"):
-            names = {
-                prefix[:-1]
-                + "ILi"
-                + str(i)
-                + "EEEvRKNS_6ParamsEi"
-                + ("" if route == "flashd16" else "bbii" if route == "flash16x2" else "bi" + ("b" if route == "flash16" and "bool hPair" in host else ""))
-                for i in [16, 32, 48, 64]
-            }
+            if route == "flash16" and "warp_stage_streamRows16_4x4Base(" in host:
+                suf = "EEEvRKNS_6ParamsEibib"
+                bpre = f"_ZN{len(ns)}{ns}{len('streamRows16_4x4Base')}streamRows16_4x4Base"
+                blasts = (16, 32, 48, 64) if "!fl16W8Env()" in host else (16, 32, 64)
+                names = {prefix[:-1] + f"ILi{i}" + suf for i in (48, 64)} | {
+                    bpre + f"ILi{i}" + suf for i in blasts
+                }
+            else:
+                names = {
+                    prefix[:-1]
+                    + "ILi"
+                    + str(i)
+                    + "EEEvRKNS_6ParamsEi"
+                    + ("" if route == "flashd16" else "bbii" if route == "flash16x2" else "bi" + ("b" if route == "flash16" and "bool hPair" in host else ""))
+                    for i in [16, 32, 48, 64]
+                }
             require(names <= strong, "Missing LAST specializations")
         else:
             names = {k for k in strong if k.startswith(prefix)}
-        count = 4 if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3") else 1
+        count = (
+            (6 if "!fl16W8Env()" in host else 5)
+            if route == "flash16" and "warp_stage_streamRows16_4x4Base(" in host
+            else 4
+            if route in ("flash16", "flash8", "flashd16", "flash16x2", "flash16x3", "flash8x3")
+            else 1
+        )
         if mix_bm and not mix_bridge:
             count = len(MIX_BM_CHOICES)
             require(all(any(z.startswith(prefix+f"{st}ELi{bm}EEE")for z in names) for st,bm in MIX_BM_CHOICES), "Missing mixed dispatcher")

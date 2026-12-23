@@ -5191,8 +5191,10 @@ preWn8XChanMaxK(const half* __restrict__ cn, size_t rows, uint32_t* __restrict__
 
 // Balanced power-of-two channel gauge: g_k = 2^round(0.5 * log2(max|W_k| / max|x_k|)), clamped to [-16, 16].
 __global__ void preWn8GaugeK(const uint32_t* __restrict__ dWMaxBits, const uint32_t* __restrict__ dXMaxBits,
-                             float* __restrict__ dG, float* __restrict__ dInvG) {
+                             float* __restrict__ dG, float* __restrict__ dInvG,
+                             unsigned* __restrict__ pvOvf = nullptr) {
   const int k = threadIdx.x;
+  if (k == 0 && pvOvf && dXMaxBits[384]) atomicExch(pvOvf, 1u);
   if (k >= 384) return;
   const float wm = __uint_as_float(dWMaxBits[k]);
   const float xm = __uint_as_float(dXMaxBits[k]);
@@ -5794,16 +5796,29 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
           if (wantWn8) {
+            static const int preNoSyncMask = getenv("AF3_PRECOMP_NOSYNC")
+                ? (atoi(getenv("AF3_PRECOMP_NOSYNC")) == 1 ? 3 : atoi(getenv("AF3_PRECOMP_NOSYNC")))
+                : 4; // default 4: zero-sync 8-bit preWn8 only (16-bit 16F sync unchanged)
+            static const int preForceTrip = getenv("AF3_PRECOMP_FORCE_TRIP") ? atoi(getenv("AF3_PRECOMP_FORCE_TRIP")) : 0;
+            static const bool wn8Dbg = getenv("AF3_PRE_G_WN8_DBG") && atoi(getenv("AF3_PRE_G_WN8_DBG")) != 0;
+            const bool wn8NoSync = ((preNoSyncMask & 1) || (preNoSyncMask & 4)) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !wn8Dbg;
             const auto wMax = prewn8::getWChanMax(wn, bn, ldn);
             if (!wMax.bad) {
               uint32_t* dXMaxBits = scratch<uint32_t>("pre.wn8XMax", 385);
               CK(cudaMemsetAsync(dXMaxBits, 0, 385 * sizeof(uint32_t), STREAM));
               prewn8::preWn8XChanMaxK<<<(unsigned)prewn8::smCount(), 384, 0, STREAM>>>(cn, rows, dXMaxBits, dXMaxBits + 384);
+              if (wn8NoSync && (preForceTrip & 1)) {
+                const uint32_t one = 1u;
+                CK(cudaMemcpyAsync(dXMaxBits + 384, &one, sizeof(uint32_t), cudaMemcpyHostToDevice, STREAM));
+              }
               uint32_t hXBad = 0;
-              CK(cudaMemcpyAsync(&hXBad, dXMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
-              CK(cudaStreamSynchronize(STREAM));
-              if (!hXBad) {
+              if (!wn8NoSync) {
+                CK(cudaMemcpyAsync(&hXBad, dXMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+                CK(cudaStreamSynchronize(STREAM));
+              }
+              if (wn8NoSync || !hXBad) {
                 useWn8 = true;
+                if (wn8NoSync) fl90::PV_HACC_USED = true;
                 prewn8::ensureAttr();
                 float* dGauge = scratch<float>("pre.wn8Gauge", 768);
                 float* dInvG = dGauge + 384;
@@ -5812,13 +5827,13 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                 cn8 = scratch<int8_t>("pre.cn8", rows * Cc);
                 cn8Sc = scratch<float>("pre.cn8Sc", rows);
                 constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
-                prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG);
+                prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG, wn8NoSync ? fl90::pvOvfPtr() : nullptr);
                 packMark();
                 prewn8::preWn8PackWK<<<(unsigned)(ldn / 32), 256, SMEM_PACKW, STREAM>>>(wn, dInvG, wn8, wn8Sc, ldn);
                 prewn8::preWn8PackXK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, rows);
               }
             }
-            if (getenv("AF3_PRE_G_WN8_DBG")) {
+            if (wn8Dbg) {
               fprintf(stderr, "preWn8: use=%d rows=%zu ldn=%d win=%d wBad=%d\n", (int)useWn8, rows, ldn, win, (int)wMax.bad);
               if (useWn8 && atoi(getenv("AF3_PRE_G_WN8_DBG")) >= 2) {
                 CK(cudaStreamSynchronize(STREAM));

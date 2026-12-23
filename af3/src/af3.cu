@@ -1049,7 +1049,16 @@ static int foldMain(int argc, char** argv) {
           ContactReady cr;
           cr.contact.assign(contactAsyncBuf.pin, contactAsyncBuf.pin + cPairs);
           if (wantMany && !cr.contact.empty()) {
-            cr.text = renderMatrix2(cr.contact, nTok);
+            const int cParts = matrixjson::hostThreads((size_t)nTok * nTok, 65536);
+            if (cParts <= 1) {
+              cr.text = renderMatrix2(cr.contact, nTok);
+            } else {
+              const auto pcs = matrixjson::renderParts(cr.contact.data(), nTok, cParts);
+              size_t sz = 0;
+              for (const auto& pc : pcs) sz += pc.size();
+              cr.text.reserve(sz);
+              for (const auto& pc : pcs) cr.text += pc;
+            }
             const ptm::Layout L = ptm::layout(asymPtr, seqPtr, nTok);
             const int nc = L.nc();
             cr.maxContact.assign((size_t)nc * nc, -1);
@@ -1657,13 +1666,8 @@ static int foldMain(int argc, char** argv) {
       auto startAllScoring = [&] {
         if (atomsPreFuture.valid()) atomsPreFuture.get();
         const FoldAtoms& fa = foldAtoms();
-        pdbTemplate();
-        structureOrder();
-        if (contactAsyncStarted) contact = contactFuture.get().contact;
-        if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
-          contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
-        contactTextPtr = contactAsyncStarted && !contactFuture.get().text.empty() ? &contactFuture.get().text : nullptr;
-        maxContactPtr = contactAsyncStarted && !contactFuture.get().maxContact.empty() ? &contactFuture.get().maxContact : nullptr;
+        // Spawn all per-sample clash + surface scorers immediately before waiting on pdbTemplate / contactFuture,
+        // so short folds (L=200..600) overlap CPU scoring with Head 0's GPU launch from t=0.
         for (int j = 0; j < (int)cn; ++j) {
           auto d = std::make_unique<SampleDone>();
           d->sd = runs[c0 + j].first; d->sk = runs[c0 + j].second; d->k = j;
@@ -1678,6 +1682,13 @@ static int foldMain(int argc, char** argv) {
           dp->scoring = matrixjson::spawn([dp, &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
           samplesFast[j] = std::move(d);
         }
+        pdbTemplate();
+        structureOrder();
+        if (contactAsyncStarted) contact = contactFuture.get().contact;
+        if (!contactAsyncStarted && contactOnce && many && !contact.empty() && !contactText.valid())
+          contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
+        contactTextPtr = contactAsyncStarted && !contactFuture.get().text.empty() ? &contactFuture.get().text : nullptr;
+        maxContactPtr = contactAsyncStarted && !contactFuture.get().maxContact.empty() ? &contactFuture.get().maxContact : nullptr;
       };
       auto finishSampleHost = [&](int k) {
         SampleDone* dp = samplesFast[k].get();
@@ -1945,8 +1956,14 @@ static int foldMain(int argc, char** argv) {
     auto f3 = f2;
     if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
-    try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    try {
+      if (hostPar && !structural && cifTpl.ok && cifPath(out) && cifTpl.withB == (conf.plddt.data() != nullptr)) {
+        writeCifTemplated(out, cifTpl, writtenCoordinates(x), conf.plddt.data());
+        order = cifTpl.order;
+      } else {
+        order = writeStructure(out, x, conf.plddt.data());   // per-atom pLDDT in the B-factor column
+      }
+    } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
