@@ -5749,17 +5749,26 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
               }
             }
+#if !defined(AF3_FL16_3Q_NARROW) || !AF3_FL16_3Q_NARROW
+#pragma unroll
+            for (int ix = N / 4; ix < 16; ++ix) S[ix] = 0xfc00fc00u;
+#endif
           }
         };
         auto issueQKT = [&](uint32_t qaLo, int r, int s, uint32_t (&S)[16], auto widthTag) __attribute__((always_inline)) {
           constexpr int N = decltype(widthTag)::value;
+          (void)N;
           fenceR(S); wgFence();
           const uint32_t kdLo = kd0Lo + (uint32_t)s * (STG >> 4) + (uint32_t)r * (KV_ROW >> 4);
           const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = KD_HI | (uint64_t)(kdLo + 2u);
           const uint64_t qa0 = KD_HI | (uint64_t)qaLo, qa1 = KD_HI | (uint64_t)(qaLo + 2u);
+#if defined(AF3_FL16_3Q_NARROW) && AF3_FL16_3Q_NARROW
           if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
           else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa1, kd1); }
           else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
+#else
+          mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1);
+#endif
           wgCommit();
         };
         auto softmaxPVT = [&](int cellIdx, int r, int s, uint32_t (&S)[16], PVAcc<true>& acc,
@@ -5818,8 +5827,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         bWaitC(smBase + B_FULL + (uint32_t)curS * 8u, curPh);
         loadBiasT(tqA, 0, curS, biasA, W64, std::false_type{});
         auto runStep3BS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+#if defined(AF3_FL16_3Q_NARROW) && AF3_FL16_3Q_NARROW
+          constexpr int COPY_WORDS = decltype(curW)::value / 4;
+#else
+          constexpr int COPY_WORDS = 16;
+#endif
 #pragma unroll
-          for (int i = 0; i < decltype(curW)::value / 4; ++i)
+          for (int i = 0; i < COPY_WORDS; ++i)
             asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasA[i]));
           issueQKT(qdA0Lo, rA0, curS, carry, curW);
           issueQKT(qdA0Lo + (4096u >> 4), rA0 + 1, curS, biasA, curW);
