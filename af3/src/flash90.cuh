@@ -896,6 +896,18 @@ FL90_DEVI uint32_t ex2h2Fold192s(uint32_t s, uint32_t b) {
   asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(q) : "r"(r));
   return q;
 }
+FL90_DEVI void ex2h2Fold192sInPlace4(uint32_t* s, uint32_t b0, uint32_t b1) {
+  asm volatile("fma.rn.relu.f16x2 %0, %0, %4, %5;\n\t"
+               "fma.rn.relu.f16x2 %2, %2, %4, %5;\n\t"
+               "fma.rn.relu.f16x2 %1, %1, %4, %6;\n\t"
+               "fma.rn.relu.f16x2 %3, %3, %4, %6;\n\t"
+               "shf.l.clamp.b32 %0, 0, %0, 4;\n\t"
+               "shf.l.clamp.b32 %2, 0, %2, 4;\n\t"
+               "shf.l.clamp.b32 %1, 0, %1, 4;\n\t"
+               "shf.l.clamp.b32 %3, 0, %3, 4;"
+               : "+r"(s[0]), "+r"(s[1]), "+r"(s[2]), "+r"(s[3])
+               : "r"(0x00400040u), "r"(b0), "r"(b1));
+}
 // Fable / ChatGPT #230 (integer peak): x is the row's INTEGER peak c = ceil(row maximum), and the addend is 1216 - 64 = 0x0480, so the
 // fold sits one unit above c (1..2 above the true maximum: fewer rescales) and b = (1152 - 64 c) x 2^-24 is exact for every |c| <= 1025
 // (a multiple of 64; the old 0x04be on a raw peak rounded).
@@ -5030,7 +5042,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   PDL_TRIGGER();
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   if (wg == 4) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     const uint32_t smBase = su(smem);
     constexpr uint32_t B_FULL = O_BARS, B_EMPTY = O_BARS + NST * 8, B_QF = B_EMPTY + NST * 8, B_QE = B_QF + (QPRE ? 2 : 1) * 8;
     constexpr uint32_t B_QHF = B_QE + (QPRE ? 2 : 1) * 8, B_QHE = B_QHF + 8;
@@ -5331,7 +5343,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     }
     return;
   }
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 120;\n" ::: "memory");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory");
   const uint32_t smBase = su(smem);
   constexpr uint32_t B_FULL = O_BARS, B_EMPTY = O_BARS + NST * 8, B_QF = B_EMPTY + NST * 8, B_QE = B_QF + (QPRE ? 2 : 1) * 8;
   constexpr uint32_t B_QHF = B_QE + (QPRE ? 2 : 1) * 8, B_QHE = B_QHF + 8;
@@ -5643,13 +5655,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t start = startBaseS + (uint32_t)s * startStepS;
       acc.fence();
 #pragma unroll
-      for (int kk = 0; kk < N / 16; ++kk) {
-        S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-        S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-        S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-        S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
-        asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-      }
+      for (int kk = 0; kk < N / 16; ++kk) ex2h2Fold192sInPlace4(S + 4 * kk, b0, b1);
       wgFence();
 #pragma unroll
       for (int kk = 0; kk < N / 16; ++kk) {
@@ -5743,16 +5749,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
               }
             }
-#pragma unroll
-            for (int ix = N / 4; ix < 16; ++ix) S[ix] = 0xfc00fc00u;
           }
         };
-        auto issueQKT = [&](uint32_t qaLo, int r, int s, uint32_t (&S)[16]) __attribute__((always_inline)) {
+        auto issueQKT = [&](uint32_t qaLo, int r, int s, uint32_t (&S)[16], auto widthTag) __attribute__((always_inline)) {
+          constexpr int N = decltype(widthTag)::value;
           fenceR(S); wgFence();
           const uint32_t kdLo = kd0Lo + (uint32_t)s * (STG >> 4) + (uint32_t)r * (KV_ROW >> 4);
           const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = KD_HI | (uint64_t)(kdLo + 2u);
           const uint64_t qa0 = KD_HI | (uint64_t)qaLo, qa1 = KD_HI | (uint64_t)(qaLo + 2u);
-          mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1);
+          if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
+          else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa1, kd1); }
+          else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
           wgCommit();
         };
         auto softmaxPVT = [&](int cellIdx, int r, int s, uint32_t (&S)[16], PVAcc<true>& acc,
@@ -5792,13 +5799,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           const uint32_t start = sBaseR + (uint32_t)s * startStepS;
           acc.fence();
 #pragma unroll
-          for (int kk = 0; kk < N / 16; ++kk) {
-            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
-            asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-          }
+          for (int kk = 0; kk < N / 16; ++kk) ex2h2Fold192sInPlace4(S + 4 * kk, b0, b1);
           wgFence();
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
@@ -5818,10 +5819,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         loadBiasT(tqA, 0, curS, biasA, W64, std::false_type{});
         auto runStep3BS = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
 #pragma unroll
-          for (int i = 0; i < 16; ++i)
+          for (int i = 0; i < decltype(curW)::value / 4; ++i)
             asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasA[i]));
-          issueQKT(qdA0Lo, rA0, curS, carry);
-          issueQKT(qdA0Lo + (4096u >> 4), rA0 + 1, curS, biasA);
+          issueQKT(qdA0Lo, rA0, curS, carry, curW);
+          issueQKT(qdA0Lo + (4096u >> 4), rA0 + 1, curS, biasA, curW);
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry);
           softmaxPVT(0, rA0, curS, carry, a0, thresh0, bFold0, ovfPack, firstTag, curW);
@@ -5831,7 +5832,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           fenceR(carry); a0.fence();
           loadBiasT(1, t, curS, carry, curW, curLast);
-          issueQKT(qdBLo, wgU, curS, carry);
+          issueQKT(qdBLo, wgU, curS, carry, curW);
           wgWait0(); fenceR(biasA); a1.fence(); fenceR(carry);
           if constexpr (!decltype(hasNext)::value) {
             if (lane == 0) {
@@ -5922,7 +5923,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       writeOut(q0, a0, ovfBad0); writeOut(q0 + BQ, a1, ovfBad1); writeOut(q0 + 2 * BQ, a2, ovfBad2);
       }
     } else if constexpr (USE_BS16) {
-      // Bias-stationary 4x4 quads (Wave 8 Strike T1: 24/120 regs, 0 spills, 0 C751x, full 4-row PV_r + QK_{r+1} wgWait1 overlap):
+      // Bias-stationary 4x4 quads (Wave 8 Strike T1: 32/112 regs = 61,440 == 640*96 CTA pool, 0 spills, 0 C751x, full 4-row PV_r + QK_{r+1} wgWait1 overlap):
       // WG wg owns query tile tq=wg across all 4 rows r=0..3, accumulating QK_{r+1} in-place into biasReg<->carry (0 next[16]).
       const int wgU = __shfl_sync(~0u, wg, 0);
       const int bIdx = P8 ? __shfl_sync(~0u, isPair ? (wgU & 1) : wgU, 0) : wgU;
@@ -5994,73 +5995,6 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa0 + 2ull, kd0 + 2ull); }
         else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa0 + 2ull, kd0 + 2ull); }
         else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa0 + 2ull, kd0 + 2ull); }
-        wgCommit();
-      };
-      constexpr bool BS16_INTERLEAVE = (LAST == 64 || ROW_HEADS || P8);
-      auto softmaxPV_BS = [&](int r, int s, uint32_t (&S)[16], PVAcc<true>& acc,
-                              __half2& threshold, uint32_t& bFold, uint32_t& ovfPack,
-                              auto firstTag, auto widthTag) __attribute__((always_inline)) {
-        constexpr bool IS_FIRST = decltype(firstTag)::value;
-        constexpr int N = decltype(widthTag)::value;
-        if constexpr (!BS16_INTERLEAVE) {
-          const uint32_t sBaseR = startBaseBs + (uint32_t)r * startStepR;
-          uint32_t ovfTmp = 0u; __half2 deadPeak{};
-          softmaxPV192s<IS_FIRST, N, true>(s, S, acc, deadPeak, threshold, bFold, ovfTmp, sBaseR, startStepS, p.use195 ? 8.5f : 4.5f);
-          if (ovfTmp) {
-            if (ovfTmp & 0x00008000u) ovfPack |= (1u << (2 * r));
-            if (ovfTmp & 0x80000000u) ovfPack |= (2u << (2 * r));
-          }
-          return;
-        }
-        __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-        for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
-        if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
-          __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
-          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
-          both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = p.use195 ? 8.5f : 4.5f;
-          const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
-          __half2 cOld = kLow;
-          if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
-          const float2 nf = __half22float2(both);
-          if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfPack |= (1u << (2 * r));
-          if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfPack |= (2u << (2 * r));
-          const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
-          if constexpr (!IS_FIRST) {
-            uint32_t sc;
-            asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
-                : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
-            asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
-            const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
-            acc.scaleH(__low2half2(sch), __high2half2(sch));
-          }
-          threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s(asU32(__hmax2(cNew, kLow)));
-        }
-        const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
-        const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
-        constexpr uint32_t VD_DN = (64u << 16) - 64u, VD_RDN = 0u - startStepR;
-        const uint32_t vMin = (startBaseBs + (uint32_t)s * startStepS - 3u * VD_RDN - 3u * VD_DN) & 0x3fffffffu;
-        const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
-        acc.fence();
-#pragma unroll
-        for (int g2 = 0; g2 < N / 16; g2 += 2) {
-#pragma unroll
-          for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
-            S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-            S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-            S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-            S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
-            asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-          }
-          wgFence();
-#pragma unroll
-          for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
-            const uint64_t vd = vdMin + (uint64_t)((uint32_t)(3 - r) * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
-            acc.mma(S + 4 * kk, vd);
-          }
-        }
         wgCommit();
       };
       PVAcc<true> a0{}, a1{}, a2{}, a3{};
@@ -6141,13 +6075,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
         acc.fence();
 #pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], b0);
-          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], b0);
-          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], b1);
-          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], b1);
-          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
-        }
+        for (int kk = 0; kk < N / 16; ++kk) ex2h2Fold192sInPlace4(S + 4 * kk, b0, b1);
         wgFence();
 #pragma unroll
         for (int kk = 0; kk < N / 16; ++kk) {
