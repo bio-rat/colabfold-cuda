@@ -9865,12 +9865,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 // (#720) Two Q slots in the 8-bit 4x4 V8T kernel: by default for a tail of 33..48 keys from 1,089 to 1,408 tokens (one producer
 // warp; the 64-key tail has a warp for Q alone already). Same bytes. H100 SXM, R10 S5 T200, medians, warm folds: 1,200 tokens
 // 4,677.6 -> 4,670.2 ms (-8.45 paired, 7/8); 600 -2.5 (4/6), 800 +1.1, 1,000 -0.65, 1,400 +2.25 (1/8). GH200: level at 1,200 / 1,400.
-// AF3_FL8_QS2=1 every length, 0 never
+// AF3_FL8_QS2=1 every length, 0 never; AF3_FL8_16T_QPK_QS2=1 (default) enables 2-slot Q + packed Q on the safe
+// 16-tile 8-bit bucket (qt1 == 16, (n & 7) == 0, lastKeys > 32, i.e. 1000/1008/1016/1024; 0 restores qt1 != 16)
 inline bool flQ8Slots2(int n, int lastKeys) {
-  (void)lastKeys;
   static const int env = getenv("AF3_FL8_QS2") ? atoi(getenv("AF3_FL8_QS2")) : -1;
+  static const bool qpk16 = !(getenv("AF3_FL8_16T_QPK_QS2") && !atoi(getenv("AF3_FL8_16T_QPK_QS2")));
   const int qt1 = (n + BQ - 1) / BQ;
-  return env >= 0 ? env != 0 : (n >= 577 && n <= 1408 && qt1 != 16);
+  return env >= 0 ? env != 0 : (n >= 577 && n <= 1408 && (qt1 != 16 || (qpk16 && (n & 7) == 0 && lastKeys > 32)));
 }
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
