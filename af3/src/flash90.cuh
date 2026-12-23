@@ -5867,7 +5867,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t vMin = (startBaseBs + (uint32_t)s * startStepS - 3u * VD_RDN - 3u * VD_DN) & 0x3fffffffu;
         const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
         acc.fence();
-        if constexpr (LAST == 48 && ROW_HEADS) {
+        if constexpr ((LAST == 48 && ROW_HEADS) || (P8 && LAST == 64)) {
           // GROUP 2 (ASTRA / fable): the exps of two 16-key groups, one fence, their two PVs; then the next two
 #pragma unroll
           for (int g2 = 0; g2 < N / 16; g2 += 2) {
@@ -6056,15 +6056,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
               a2.fence(); fenceR(biasReg);
 #pragma unroll
-              for (int kk = 0; kk < N / 16; ++kk) {
-                carry[4 * kk + 0] = ex2h2Fold192s<P6>(carry[4 * kk + 0], b0);
-                carry[4 * kk + 2] = ex2h2Fold192s<P6>(carry[4 * kk + 2], b0);
-                carry[4 * kk + 1] = ex2h2Fold192s<P6>(carry[4 * kk + 1], b1);
-                carry[4 * kk + 3] = ex2h2Fold192s<P6>(carry[4 * kk + 3], b1);
-                asm volatile("" : "+r"(carry[4 * kk + 0]), "+r"(carry[4 * kk + 1]), "+r"(carry[4 * kk + 2]), "+r"(carry[4 * kk + 3]) :: "memory");
+              for (int g2 = 0; g2 < N / 16; g2 += 2) {
+#pragma unroll
+                for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
+                  carry[4 * kk + 0] = ex2h2Fold192s<P6>(carry[4 * kk + 0], b0);
+                  carry[4 * kk + 2] = ex2h2Fold192s<P6>(carry[4 * kk + 2], b0);
+                  carry[4 * kk + 1] = ex2h2Fold192s<P6>(carry[4 * kk + 1], b1);
+                  carry[4 * kk + 3] = ex2h2Fold192s<P6>(carry[4 * kk + 3], b1);
+                  asm volatile("" : "+r"(carry[4 * kk + 0]), "+r"(carry[4 * kk + 1]), "+r"(carry[4 * kk + 2]), "+r"(carry[4 * kk + 3]) :: "memory");
+                }
                 wgFence();
-                const uint64_t vd = vdMin + (uint64_t)(1u * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
-                a2.mma(carry + 4 * kk, vd);
+#pragma unroll
+                for (int kk = g2; kk < g2 + 2 && kk < N / 16; ++kk) {
+                  const uint64_t vd = vdMin + (uint64_t)(1u * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
+                  a2.mma(carry + 4 * kk, vd);
+                }
               }
               const uint64_t kd3 = kdBs0 + (uint64_t)((uint32_t)curS * (STG >> 4) + 3u * (KV_ROW >> 4));
               const uint64_t qa3 = qaBs0 + (uint64_t)(3u * (4096u >> 4));
