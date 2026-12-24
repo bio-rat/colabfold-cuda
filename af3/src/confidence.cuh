@@ -48,6 +48,49 @@ __global__ void confidenceBinK(const float* beta, int n, int bins, float dmin, f
   }
   binOut[ij] = bin; sqOut[ij] = sq;
 }
+// Fast bit-identical distogram bin lookup for non-caBins, non-chaiBins (bins <= 64, 2D grid -> 0 div,
+// SMEM sLo2/sHi2 -> 0 FP64 div, FP32 sqrtf guess + exact FP64 interval check -> 0 FP64 sqrt).
+__global__ void confidenceBinFastK(const float* __restrict__ beta, int n, int bins, float dmin, float dmax,
+                                   int* __restrict__ binOut, float* __restrict__ sqOut) {
+  __shared__ double sLo2[64], sHi2[64];
+  const int tid = threadIdx.x;
+  if (tid < bins) {
+    const double span = (double)(dmax - dmin);
+    const double lo = dmin + span * tid / (bins - 1);
+    const double hi = dmin + span * (tid + 1) / (bins - 1);
+    sLo2[tid] = lo * lo;
+    sHi2[tid] = (tid + 1 < bins) ? (hi * hi) : 1e8;
+  }
+  __syncthreads();
+  const int i = (int)blockIdx.y;
+  const int j = (int)blockIdx.x * blockDim.x + tid;
+  if (j >= n) return;
+  float sq = 0.f;
+  for (int k = 0; k < 3; ++k) { float d = beta[i * 3 + k] - beta[j * 3 + k]; sq += d * d; }
+  int bin = -1;
+  const double sqd = (double)sq;
+  const float invStep = (float)((bins - 1) / (double)(dmax - dmin));
+  int b0 = (int)((sqrtf(sq) - dmin) * invStep);
+  if (b0 < 0) b0 = 0;
+  else if (b0 >= bins) b0 = bins - 1;
+  for (int d = -1; d <= 1; ++d) {
+    int b = b0 + d;
+    if (b < 0 || b >= bins) continue;
+    if (sqd > sLo2[b] && sqd < sHi2[b]) { bin = b; break; }
+  }
+  if (bin < 0 && sqd > sLo2[0] && sqd < sHi2[bins - 1]) {
+    int lo = 0, hi = bins - 1;
+    while (lo <= hi) {
+      int mid = (lo + hi) >> 1;
+      if (sqd >= sHi2[mid]) lo = mid + 1;
+      else if (sqd <= sLo2[mid]) hi = mid - 1;
+      else { bin = mid; break; }
+    }
+  }
+  const size_t ij = (size_t)i * n + j;
+  binOut[ij] = bin;
+  sqOut[ij] = sq;
+}
 template <class PT = float>
 __global__ void confidencePairInitK(float* pair, const float* left, const float* right, const int* binOf,
                                     const float* sqOf, const float* pairMask, const float* Wd, int n, int C,
@@ -105,8 +148,72 @@ __global__ void tmChainK(const float* logits, float* out, size_t rows, size_t r0
   for (int k = 0; k < bins; ++k) { const float e = expf(l[k] - mx); total += e; w += e * t[k]; }
   out[r] = w / total;
 }
+template <class PT = float>
+__global__ void confidencePairInitSrcK(const float* srcPair, float* pair, const float* left, const float* right, const int* binOf,
+                                       const float* sqOf, const float* pairMask, const float* Wd, int n, int C,
+                                       const float* Wdist, bool caBins, bool unmasked = false, size_t t0 = 0, size_t tEnd = 0) {
+  size_t end = tEnd ? tEnd : (size_t)n * n * C;
+  if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
+    size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t4 >= (end >> 2)) return;
+    size_t c4 = (size_t)(C >> 2), ij = t4 / c4;
+    int c = (int)(t4 % c4) << 2, i = (int)(ij / n), j = (int)(ij % n);
+    float4 l = *(const float4*)(left + (size_t)j * C + c);
+    float4 r = *(const float4*)(right + (size_t)i * C + c);
+    float4 v = make_float4(l.x + r.x, l.y + r.y, l.z + r.z, l.w + r.w);
+    int bin = binOf[ij];
+    if (bin >= 0) {
+      float m = unmasked ? 1.f : pairMask[ij];
+      float4 wd = *(const float4*)(Wd + (size_t)bin * C + c);
+      v.x += wd.x * m; v.y += wd.y * m; v.z += wd.z * m; v.w += wd.w * m;
+    }
+    if (!caBins && Wdist) {
+      float dist = sqrtf(sqOf[ij] + 1e-10f);
+      float4 wdi = *(const float4*)(Wdist + c);
+      v.x += dist * wdi.x; v.y += dist * wdi.y; v.z += dist * wdi.z; v.w += dist * wdi.w;
+    }
+    float4 p = pairLd4<PT>(srcPair, t4 << 2);
+    pairSt4<PT>(pair, t4 << 2, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
+    return;
+  }
+  size_t t = t0 + (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= end) return;
+  int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
+  float v = left[(size_t)j * C + c] + right[(size_t)i * C + c];
+  int bin = binOf[ij];
+  if (bin >= 0) v += Wd[(size_t)bin * C + c] * (unmasked ? 1.f : pairMask[ij]);
+  if (!caBins && Wdist) v += sqrtf(sqOf[ij] + 1e-10f) * Wdist[c];
+  pairSt<PT>(pair, t, pairLd<PT>(srcPair, t) + v);
+}
 // Fused PAE expectation + global TM term + per-chain interface TM term for 64-bin non-symmetric logits:
 // one pass over [rows, 64] logits with float4 loads (exact same arithmetic as expectationK + tmChainK).
+__global__ void expectationTmNoChain64K(const float* __restrict__ logits, float* __restrict__ paeOut,
+                                        const float* __restrict__ mask, size_t rows,
+                                        const float* __restrict__ centres, float* __restrict__ tmOut,
+                                        const float* __restrict__ perBin) {
+  const size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  const float4* l0 = reinterpret_cast<const float4*>(logits + r * 64);
+  float mx = -INFINITY;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float4 a = l0[k];
+    mx = fmaxf(mx, a.x); mx = fmaxf(mx, a.y); mx = fmaxf(mx, a.z); mx = fmaxf(mx, a.w);
+  }
+  const float4* c1 = reinterpret_cast<const float4*>(centres);
+  const float4* c2 = reinterpret_cast<const float4*>(perBin);
+  float total = 0.f, weighted = 0.f, weighted2 = 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float4 a = l0[k], c = c1[k], d = c2[k];
+    float p0 = expf(a.x - mx); total += p0; weighted += p0 * c.x; weighted2 += p0 * d.x;
+    float p1 = expf(a.y - mx); total += p1; weighted += p1 * c.y; weighted2 += p1 * d.y;
+    float p2 = expf(a.z - mx); total += p2; weighted += p2 * c.z; weighted2 += p2 * d.z;
+    float p3 = expf(a.w - mx); total += p3; weighted += p3 * c.w; weighted2 += p3 * d.w;
+  }
+  paeOut[r] = weighted / total * (mask ? mask[r] : 1.f);
+  tmOut[r] = weighted2 / total;
+}
 __global__ void expectationTmChain64K(const float* __restrict__ logits, float* __restrict__ paeOut,
                                       const float* __restrict__ mask, size_t rows, size_t r0, int n,
                                       const float* __restrict__ centres, float* __restrict__ tmOut,
@@ -507,14 +614,14 @@ struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPl
 // tmChainK's inputs for tokens of chain `chainOfToken` (any id; < 0 or masked: none): the dense chain index of every
 // token and, a chain pair, the bins' weights at d0 of the pair's tokens - the chain's own on the diagonal, the two
 // chains' summed off it (confidence_head.py: num_interface_tokens). centres: the bins' centres
-struct ChainTm { int nc = 0; int* chainOf = nullptr; float* tables = nullptr; };
+struct ChainTm { int nc = 0; int* chainOf = nullptr; float* tables = nullptr; bool allInChain0 = false; };
 inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag,
                              bool otherChains = false) {
   // (opus-55-opt-h100: stage through TLS pinned memory + cache per fold so confidenceHead avoids cudaStreamSynchronize
   //  in the middle of every sample's head)
   struct PinSlot {
     int* of = nullptr; float* tab = nullptr; size_t ofCap = 0, tabCap = 0;
-    uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, bins = 0, nc = 0; bool other = false;
+    uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, bins = 0, nc = 0; bool other = false; bool allInChain0 = false;
     int* devOf = nullptr; float* devTab = nullptr;
   };
   static LF_TLS std::map<std::string, PinSlot> pins;
@@ -531,10 +638,14 @@ inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, c
   const std::vector<int>& of = L.of;
   const std::vector<float> tab = ptm::tables(L, centres, bins, otherChains);
   ChainTm c; c.nc = L.nc();
+  c.allInChain0 = (c.nc == 1 && !otherChains && L.count[0] == n);
+  if (c.allInChain0) {
+    for (int i = 0; i < n; ++i) if (of[i] != 0) { c.allInChain0 = false; break; }
+  }
   c.chainOf = scratch<int>(tag + ".chainOf", n);
   c.tables = scratch<float>(tag + ".chainTables", tab.size());
   if (ps.atomGen == SCORE_ATOMS_GEN && ps.scratchRel == SCRATCH_RELEASES && ps.n == n && ps.bins == bins &&
-      ps.other == otherChains && ps.devOf == c.chainOf && ps.devTab == c.tables && ps.nc == c.nc) {
+      ps.other == otherChains && ps.allInChain0 == c.allInChain0 && ps.devOf == c.chainOf && ps.devTab == c.tables && ps.nc == c.nc) {
     return c;
   }
   if (ps.ofCap < (size_t)n) { if (ps.of) CK(cudaFreeHost(ps.of)); CK(cudaMallocHost(&ps.of, (size_t)n * sizeof(int))); ps.ofCap = (size_t)n; }
@@ -544,7 +655,7 @@ inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, c
   CK(cudaMemcpyAsync(c.chainOf, ps.of, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(c.tables, ps.tab, tab.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   ps.atomGen = SCORE_ATOMS_GEN; ps.scratchRel = SCRATCH_RELEASES; ps.n = n; ps.bins = bins; ps.nc = c.nc;
-  ps.other = otherChains; ps.devOf = c.chainOf; ps.devTab = c.tables;
+  ps.other = otherChains; ps.allInChain0 = c.allInChain0; ps.devOf = c.chainOf; ps.devTab = c.tables;
   return c;
 }
 
@@ -654,6 +765,7 @@ struct ConfDeferred {
   size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
   std::vector<float> seqBuf; const float* hostSeq = nullptr;
   bool hasPde = true;
+  bool tmAliased = false;
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
 inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
@@ -756,10 +868,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     boltz2Reembed(pair, single, trunkPair, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, p16);
     if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
-  if (!inPlace) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
-  if (!inPlace && trunkPairRead) trunkPairRead();
+  static const bool confZeroCopyOn = getenv("AF3_CONF_ZEROCOPY") && atoi(getenv("AF3_CONF_ZEROCOPY"));
+  const bool globalNorm = M.flag("trunk.dialect.confidenceGlobalNorm");
+  const bool zeroCopyHere = confZeroCopyOn && !inPlace && !globalNorm && !shortPair(pairs, C);
+  if (!inPlace && !zeroCopyHere) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && !zeroCopyHere && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
-  if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
+  if (globalNorm) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
     // vendor's 449 columns, two wider than ours)
     float* tf = scratch<float>("conf.targetFeat", (size_t)n * F);
@@ -804,10 +919,21 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   int bins = (int)(lenW(P + ".distogramFeatProject") / C);
   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
   const bool chai = M.flag("trunk.dialect.chaiConfidence");     // chai-1's 16-bin distance embedding, unmasked
-  confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
+  static const bool confFastBinOn = getenv("AF3_CONF_FASTBIN") && atoi(getenv("AF3_CONF_FASTBIN"));
+  if (confFastBinOn && !caDgram && !chai && bins > 1 && bins <= 64 && n > 0 && n <= 65535) {
+    confidenceBinFastK<<<dim3((unsigned)((n + 255) / 256), (unsigned)n), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, binOf, sqOf);
+  } else {
+    confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
+  }
   size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
-  WITH_PT(p16, confidencePairInitK<PT><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
-    W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+  if (zeroCopyHere) {
+    WITH_PT(p16, confidencePairInitSrcK<PT><<<blocks(initGrid), 256, 0, STREAM>>>(trunkPair, pair, left, right, binOf, sqOf, pairMask,
+      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+    if (trunkPairRead) trunkPairRead();
+  } else {
+    WITH_PT(p16, confidencePairInitK<PT><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+  }
   if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
   if (hasW(P + ".inputSingleNormScale")) {
     // the trunk single clamped to +-512 and LayerNormed before any use (protenix2)
@@ -943,8 +1069,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     linear<float, float>(xn, interLogits, cnt, C, NB, P + "." + inter);
     interChainLogitsChunkK<<<blocks(cnt * NB), 256, 0, STREAM>>>(logits, interLogits, asymDev, n, NB, r0, cnt);
   };
-  float* tmTerm = scratch<float>("conf.tmTerm", pairs);
-  float* tmChain = scratch<float>("conf.tmChain", pairs);
+  static const bool confTmDedupOn = getenv("AF3_CONF_TMDEDUP") && atoi(getenv("AF3_CONF_TMDEDUP"));
   // chai-1's ipTM takes d0 from the tokens outside the anchor's chain (chai_lab/ranking/ptm.py): a term of its own
   ChainTm co; float* tmOthers = nullptr;
   if (M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) {
@@ -952,6 +1077,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
     tmOthers = scratch<float>("conf.tmOthers", pairs);
   }
+  const bool tmDedup = confTmDedupOn && confOptOn && NB == 64 && ct.allInChain0 && !tmOthers;
+  float* tmTerm = scratch<float>("conf.tmTerm", pairs);
+  float* tmChain = tmDedup ? nullptr : scratch<float>("conf.tmChain", pairs);
   if (chunked) {
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
@@ -1005,7 +1133,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
         }
         chunkLogits(xn, r0, cnt, "paeLogits", "paeInterLogits");
       }
-      if (confOptOn && NB == 64) {
+      if (tmDedup) {
+        expectationTmNoChain64K<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt,
+          dCentres, tmTerm + r0, dPerBin);
+      } else if (confOptOn && NB == 64) {
         expectationTmChain64K<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, r0, n,
           dCentres, tmTerm + r0, dPerBin, tmChain + r0, ct.chainOf, ct.nc, ct.tables);
       } else {
@@ -1027,7 +1158,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pde, pairMask, pairs, NB, dCentres, preSym ? 0 : n, 1.f);
     }
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
-    if (confOptOn && NB == 64) {
+    if (tmDedup) {
+      expectationTmNoChain64K<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs,
+        dCentres, tmTerm, dPerBin);
+    } else if (confOptOn && NB == 64) {
       expectationTmChain64K<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, 0, n,
         dCentres, tmTerm, dPerBin, tmChain, ct.chainOf, ct.nc, ct.tables);
     } else {
@@ -1042,28 +1176,31 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   confidencePlddt(out, single, n, Cs, headNorm);
   if (CONF_DEFER) {
     ConfDeferred& d = *CONF_DEFER;
-    const size_t nMat = needPde ? 4 : 3;
+    const size_t nMat = (needPde ? 1 : 0) + (tmDedup ? 2 : 3);
     const size_t pd = (size_t)n * std::min(dense, 24), need = nMat * pairs + pd;
     if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
     if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
     CK(cudaMemcpyAsync(d.pin, tmTerm, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(d.pin + pairs, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(d.pin + 2 * pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    if (needPde) CK(cudaMemcpyAsync(d.pin + 3 * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(d.pin + nMat * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
+    size_t slotOff = 1;
+    if (!tmDedup) { CK(cudaMemcpyAsync(d.pin + slotOff * pairs, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM)); ++slotOff; }
+    CK(cudaMemcpyAsync(d.pin + slotOff * pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM)); ++slotOff;
+    if (needPde) { CK(cudaMemcpyAsync(d.pin + slotOff * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM)); ++slotOff; }
+    CK(cudaMemcpyAsync(d.pin + slotOff * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
     CK(cudaEventRecord(d.ev, STREAM));
-    d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde;
+    d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde; d.tmAliased = tmDedup;
     d.seqBuf.clear(); d.hostSeq = hostSeqMask(seqMask, n, d.seqBuf);
     return out;
   }
-  std::vector<float> tmHost(pairs), chainHost(pairs);
+  std::vector<float> tmHost(pairs), chainHost;
+  if (!tmDedup) chainHost.resize(pairs);
   out.pae.resize(pairs);
   if (needPde) out.pde.resize(pairs);
   CK(cudaMemcpyAsync(tmHost.data(), tmTerm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaMemcpyAsync(chainHost.data(), tmChain, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (!tmDedup) CK(cudaMemcpyAsync(chainHost.data(), tmChain, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.pae.data(), pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   if (needPde) CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
+  if (tmDedup) chainHost = tmHost;
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), seqMask, n);
   if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
@@ -1074,23 +1211,26 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 // confidenceFinish copies them out - af3.cu's sample thread renders the file's text and reduces the summary's chain
 // scores from them while confidenceFinish runs)
 inline void confidenceWait(ConfDeferred& d) { CK(cudaEventSynchronize(d.ev)); }
-inline const float* confidencePae(const ConfDeferred& d) { return d.pin + 2 * d.pairs; }
-inline const float* confidenceChainTerm(const ConfDeferred& d) { return d.pin + d.pairs; }     // (ConfidenceOut's tmTerm)
+inline const float* confidencePae(const ConfDeferred& d) { return d.pin + (d.tmAliased ? 1 : 2) * d.pairs; }
+inline const float* confidenceChainTerm(const ConfDeferred& d) { return d.pin + (d.tmAliased ? 0 : 1) * d.pairs; }     // (ConfidenceOut's tmTerm)
 // confidenceFinish in its two parts: the per-atom pLDDT first - all a structure file needs of the head, so af3.cu starts
 // the sample's structure on it - then the pair planes and the TM scores
 inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
   CK(cudaEventSynchronize(d.ev));
-  const size_t p = d.pairs, nMat = d.hasPde ? 4 : 3;
+  const size_t p = d.pairs, nMat = (d.hasPde ? 1 : 0) + (d.tmAliased ? 2 : 3);
   out.plddt.assign(d.pin + nMat * p, d.pin + nMat * p + d.plddtN);
   finishConfidencePlddt(out, d.n, d.dense);
 }
 inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
   const size_t p = d.pairs;
+  const size_t paeOff = d.tmAliased ? 1 : 2;
+  const size_t pdeOff = paeOff + 1;
+  const size_t chOff = d.tmAliased ? 0 : 1;
   auto planes = [&] {
-    out.pae.assign(d.pin + 2 * p, d.pin + 3 * p);
-    if (d.hasPde) out.pde.assign(d.pin + 3 * p, d.pin + 4 * p);
+    out.pae.assign(d.pin + paeOff * p, d.pin + (paeOff + 1) * p);
+    if (d.hasPde) out.pde.assign(d.pin + pdeOff * p, d.pin + (pdeOff + 1) * p);
   };
-  auto chain = [&] { return std::vector<float>(d.pin + p, d.pin + 2 * p); };
+  auto chain = [&] { return std::vector<float>(d.pin + chOff * p, d.pin + (chOff + 1) * p); };
   // (the planes' copies - 8 MB each at 1,400 tokens - beside the TM reduction where they are worth a thread; the TM
   // plane is read in place, not copied)
   // (fable #705: on pool workers, whose wake is a few us where a thread's start was ~100 - so from 256 tokens, not 724)
