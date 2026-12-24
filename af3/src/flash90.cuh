@@ -426,6 +426,11 @@ struct Params {
   CUtensorMap mq8;           // Q8: the same box unswizzled: an item's e4m3 queries
   CUtensorMap mg;            // qkvg again, box {32, 64, 1} unswizzled: a work item's q and gate tiles, read by plain loads
   bool k8t = false, biasT = false;   // (biasT, #333: the bias is stored [h][key][query] - 4x4 PV8T kernels only)
+  // (host-verified __umulhi reciprocal pack in existing 62B pad before CUtensorMap mk8t; 17B fields / 18B span, 0 ABI change)
+  uint8_t fdRotMode = 0;
+  uint32_t fdMG = 0, fdMD = 0;
+  int fdFullWaves = 0;
+  uint32_t fdG0 = 0;
   CUtensorMap mk8t;          // (K8T, #332) the producer's e4m3 K blocks [rg][h][t][4 rows][64 keys][32 B]: box {32, 256, 1}, 32B swizzle
   CUtensorMap mv8t;          // (PV8T, #323) toutGin's e4m3 V^T tiles [row][tile * 128 + h * 32 + d][64 keys, permuted]: box {64, 32, 1}, 64B swizzle
   bool pv8t = false;
@@ -7531,9 +7536,12 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
 template <bool V> struct HintTag { static constexpr bool value = V; };
 template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
-  constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
+  constexpr int OPT = EXPF / 1000;
+  constexpr int EXPF_B = EXPF % 1000;
+  constexpr int EXP_FMA = EXPF_B % 100; constexpr bool FZ = EXPF_B >= 100;   // (#756: see flFrozen16 / flFrozen8)
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = QSL;
+  constexpr bool UMUL_DIV = (FZ && PV8 && V8T && !SPLIT && OPT == 1);   // (host-packed __umulhi atop C252 two-tier decode, 0 runtime guards)
   // (fable, ChatGPT #477, mirroring Gemini's 16-bit P8: EXP_FMA == 26 is the EXP_FMA 24 kernel for QT = 4q + 2 with no triples - a group of
   //  EIGHT rows runs q quads on rows 0..3, q quads on rows 4..7 and ONE pair item of 8 rows x 2 query tiles: warpgroup wg takes query
   //  tile wg & 1 and rows 4 (wg >> 1) .. + 3 with the same BS8 quad loop. A pair stage holds bias 0 / 1, the second group's KV8P box in the
@@ -7618,12 +7626,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   __syncthreads();
   PDL_WAIT();
   PDL_TRIGGER();
-  auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const int G = (int)gridDim.x;
   const int rotDen = P8 ? (2 * (qt1 / 4) + 1) : qtp;
-  const int rotMode = ((!P8 && nPair == 0) || gcdInt(G, rotDen) == 1) ? 0
-                    : (gcdInt(G + 1, rotDen) == 1) ? 1
-                    : (gcdInt(G + 3, rotDen) == 1) ? 3 : 5;
+  int rotMode = 0;
+  if constexpr (UMUL_DIV) {
+    rotMode = (int)p.fdRotMode;
+  } else {
+    auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
+    rotMode = ((!P8 && nPair == 0) || gcdInt(G, rotDen) == 1) ? 0
+            : (gcdInt(G + 1, rotDen) == 1) ? 1
+            : (gcdInt(G + 3, rotDen) == 1) ? 3 : 5;
+  }
   // (fable #664b / #664c / #670 / #673: the packed dense Q exists only where the last key tile is wider than 32, so the
   //  <16> / <32> bodies carry none of its paths)
   const int qHpK = (LAST > 32) ? p.qHp : 0;
@@ -7638,20 +7651,36 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const int qF = qt1 / 4, nQ = 2 * (qF - 1), per = nQ + 3;
       int grp, kd;
       if (p.tailHA == 0) {
-        const int fullWaves = p.items / G;
+        const int fullWaves = UMUL_DIV ? p.fdFullWaves : (p.items / G);
         int item;
-        if (k < fullWaves) { const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G); item = b + k * G; }
+        if (k < fullWaves) {
+          int b;
+          if constexpr (UMUL_DIV) {
+            if (rotMode == 0) b = c;
+            else { const int x = c + k * rotMode; b = x - (int)__umulhi((uint32_t)x, p.fdMG) * G; }
+          } else { b = (rotMode == 0) ? c : ((c + k * rotMode) % G); }
+          item = b + k * G;
+        }
         else { item = c + k * G; if (item >= p.items) return false; }
-        grp = item / per; kd = item - per * grp;
+        grp = UMUL_DIV ? (int)__umulhi((uint32_t)item, p.fdMD) : (item / per);
+        kd = item - per * grp;
       }
-      else if (k < p.tailP) { const int item = k * G + c; grp = item / 7; kd = item - 7 * grp; }
+      else if (k < p.tailP) {
+        const int item = k * G + c;
+        grp = UMUL_DIV ? (int)__umulhi((uint32_t)item, 613566757u) : (item / 7);
+        kd = item - 7 * grp;
+      }
       else {
         const int a = p.tailHA, d = p.tailHB, tc = G - a - d, r = k - p.tailP;   // (SMs of the 6 + 1, 5 + 2 and 3 + 5 classes)
         const int cls = c < a ? 0 : (c < a + d ? 1 : 2);
         const int nb = cls == 0 ? 6 : (cls == 1 ? 5 : 3), nt = cls == 0 ? 1 : (cls == 1 ? 2 : 5);
         if (r >= nb + nt) return false;
-        const int g0 = p.tailP * G / 7;
-        if (r < nb) { const int j = (r < 3) ? r * G + c : 3 * G + (r - 3) * (a + d) + c; grp = g0 + j / 5; kd = j % 5; }
+        const int g0 = UMUL_DIV ? (int)p.fdG0 : (p.tailP * G / 7);
+        if (r < nb) {
+          const int j = (r < 3) ? r * G + c : 3 * G + (r - 3) * (a + d) + c;
+          if constexpr (UMUL_DIV) { const int q5 = (int)__umulhi((uint32_t)j, 858993460u); grp = g0 + q5; kd = j - 5 * q5; }
+          else { grp = g0 + j / 5; kd = j % 5; }
+        }
         else {
           const int q = r - nb, j = (q == 0) ? c : (q == 1 ? G + c - a : G + d + tc + (q - 2) * tc + c - a - d);
           grp = g0 + (j >> 1); kd = 5 + (j & 1);
@@ -7674,10 +7703,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
     if constexpr (P8) {   // (item order as Gemini's 16-bit P8: per (8-row group, head) q quads on rows 0..3, q on rows 4..7, the pair item)
       const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;   // (#890: with the partial last group)
-      const int fullWaves = p.items / G;
+      const int fullWaves = UMUL_DIV ? p.fdFullWaves : (p.items / G);
       int item;
       if (k < fullWaves) {
-        const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
+        int b;
+        if constexpr (UMUL_DIV) {
+          if (rotMode == 0) b = c;
+          else { const int x = c + k * rotMode; b = x - (int)__umulhi((uint32_t)x, p.fdMG) * G; }
+        } else { b = (rotMode == 0) ? c : ((c + k * rotMode) % G); }
         item = b + k * G;
       } else {
         item = c + k * G;
@@ -7685,7 +7718,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
       int g8, qi;
       if constexpr (ROW_HEADS) {
-        const unsigned grp = (unsigned)item / (unsigned)p8PerG8;
+        const unsigned grp = UMUL_DIV ? __umulhi((uint32_t)item, p.fdMD) : ((unsigned)item / (unsigned)p8PerG8);
         qi = item - (int)grp * p8PerG8;
         if (heads == 4 && qOrdK) {   // (fable #670, P8 form + KITE two-tier)
           const int g = (int)grp;
@@ -7697,7 +7730,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           g8 = (int)(grp / (unsigned)heads); h = (int)grp - g8 * heads;
         }
       } else {
-        const unsigned grp = (unsigned)item / (unsigned)p8PerG8;
+        const unsigned grp = UMUL_DIV ? __umulhi((uint32_t)item, p.fdMD) : ((unsigned)item / (unsigned)p8PerG8);
         qi = item - (int)grp * p8PerG8;
         if (heads == 4) {
           const int g = (int)grp;
@@ -7723,7 +7756,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
     int item;
     if (k < p.tailP) {
-      const int b = (rotMode == 0) ? c : ((c + k * rotMode) % G);
+      int b;
+      if constexpr (UMUL_DIV) {
+        if (rotMode == 0) b = c;
+        else { const int x = c + k * rotMode; b = x - (int)__umulhi((uint32_t)x, p.fdMG) * G; }
+      } else { b = (rotMode == 0) ? c : ((c + k * rotMode) % G); }
       item = b + k * G;
       if (item >= p.items) return false;
     } else {
@@ -7732,7 +7769,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     }
     int qi;
     if constexpr (ROW_HEADS) {
-      const unsigned grp = (unsigned)item / (unsigned)qtp;
+      const unsigned grp = UMUL_DIV ? __umulhi((uint32_t)item, p.fdMD) : ((unsigned)item / (unsigned)qtp);
       qi = item - (int)grp * qtp;
       if (heads == 4 && qOrdK) {   // (fable #670 + KITE two-tier: head-major, grp = 4 * rg + h < 4 * rg4)
         const int g = (int)grp;
@@ -7745,9 +7782,21 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         h = (int)grp - rg * heads; row0 = rg * 4;
       }
     } else {
-      const int hq = rg4 * qtp;
-      h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
-      qi = rem - rg * qtp; row0 = rg * 4;
+      if constexpr (UMUL_DIV) {
+        const unsigned grp = __umulhi((uint32_t)item, p.fdMD);
+        qi = item - (int)grp * qtp;
+        if (heads == 4) {
+          const int g = (int)grp;
+          const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
+          h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
+        } else {
+          h = (int)(grp / (unsigned)rg4); row0 = 4 * ((int)grp - h * rg4);
+        }
+      } else {
+        const int hq = rg4 * qtp;
+        h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
+        qi = rem - rg * qtp; row0 = rg * 4;
+      }
     }
     isPair = (qi >= nTrip);
     q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
@@ -8686,6 +8735,46 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   ps.bHint = (uint8_t)((((biasHintMode() >> 1) & 1) || (((biasHintMode() >> 2) & 1) && ps.n <= 1088)) ? 1 : 0);   // (fable #673, 8-bit: bit 2 only up to 1,088 keys)
   if (LAST <= 32 && ps.qHp) { fprintf(stderr, "flash90: packed Q (AF3_Q_PACKED) reached a last key tile of %d\n", LAST); lfExit(1); }
   const int qt1 = (ps.n + BQ - 1) / BQ, nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4;
+  static const int fl8HostUmul = getenv("AF3_FL8_HOST_UMUL") ? atoi(getenv("AF3_FL8_HOST_UMUL")) : 0;
+  auto fillFd = [&](int rotDen, bool allowRot0, bool isP8OrT, bool isP8T) -> bool {
+    ps.fdRotMode = 0; ps.fdMG = 0; ps.fdMD = 0; ps.fdFullWaves = 0; ps.fdG0 = 0;
+    if (!fl8HostUmul) return false;
+    const int G = std::min(ps.items, sms);
+    if (G < 5 || ps.items <= 0 || rotDen <= 1) return false;
+    if ((uint64_t)ps.items * (uint64_t)G >= (1ull << 32)) return false;
+    const uint32_t mG = 1u + 0xffffffffu / (uint32_t)G;
+    const int fw = (int)(((uint64_t)(uint32_t)ps.items * (uint64_t)mG) >> 32);
+    if (fw != ps.items / G) return false;
+    int rm = 0;
+    if (!allowRot0) {
+      int a = G, b = rotDen;
+      while (b) { int t = a % b; a = b; b = t; }
+      if (a != 1) {
+        a = G + 1; b = rotDen; while (b) { int t = a % b; a = b; b = t; }
+        if (a == 1) rm = 1;
+        else {
+          a = G + 3; b = rotDen; while (b) { int t = a % b; a = b; b = t; }
+          rm = (a == 1) ? 3 : 5;
+        }
+      }
+    }
+    const uint64_t mk = (uint64_t)(isP8OrT ? fw : (fw + 2));
+    if (rm != 0 && ((uint64_t)G + 5ull * mk) * (uint64_t)G >= (1ull << 32)) return false;
+    if ((uint64_t)(ps.items - 1) * (uint64_t)rotDen >= (1ull << 32)) return false;
+    uint32_t g0 = 0u;
+    if (isP8T && ps.tailHA != 0) {
+      if (ps.tailP < 0 || ps.tailP >= 0x7fffffff) return false;
+      const uint64_t tpG = (uint64_t)ps.tailP * (uint64_t)G;
+      if (tpG * 7ull >= (1ull << 32) || (uint64_t)(6 * G) * 5ull >= (1ull << 32)) return false;
+      g0 = (uint32_t)(tpG / 7ull);
+    }
+    ps.fdMG = mG;
+    ps.fdMD = 1u + 0xffffffffu / (uint32_t)rotDen;
+    ps.fdFullWaves = fw;
+    ps.fdRotMode = (uint8_t)rm;
+    ps.fdG0 = g0;
+    return true;
+  };
   constexpr size_t SMEM = 206848 + 8 * 8;
   constexpr size_t SMEM8T = 3 * 51200 + 2048 + 32768 + 8 * 8;   // (V8T: 188480)
   constexpr size_t QS2_MORE = 32768 + 2 * 8;                    // (#720: the second Q slot and its two barriers: 221,264, P8 227,408)
@@ -8741,9 +8830,16 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
         ps.outSc == 1.f && ps.pv8t && ps.kv8p) {
       constexpr size_t SMEM_P8 = 3 * 53248 + 2048 + 32768 + 8 * 8;   // (194,624)
       ps.items = ps.heads * ((ps.rows + 7) / 8) * (2 * (qt1 / 4) + 1);
+      const bool fdOk = fillFd(2 * (qt1 / 4) + 1, false, true, false);
       ++V8T_LAUNCHES;
       auto launchP8 = [&](auto rhTag, auto btTag) {
-        launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 26, false, true, true, decltype(btTag)::value, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 126, false, true, true, decltype(btTag)::value, 2>, SMEM_P8, std::integral_constant<int, 8 + (decltype(rhTag)::value ? 1 : 0) + (decltype(btTag)::value ? 2 : 0)>{});
+        constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;
+        auto goOpt = [&](auto optTag) {
+          constexpr int O = decltype(optTag)::value;
+          launchQS(streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 2>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 126 + 1000 * O, false, true, true, BTV, 2>, SMEM_P8, std::integral_constant<int, 8 + (RHV ? 1 : 0) + (BTV ? 2 : 0) + 32 * O>{});
+        };
+        if (fdOk) goOpt(std::integral_constant<int, 1>{});
+        else goOpt(std::integral_constant<int, 0>{});
       };
       if (useRh) { if (ps.biasT) launchP8(std::true_type{}, std::true_type{}); else launchP8(std::true_type{}, std::false_type{}); }
       else       { if (ps.biasT) launchP8(std::false_type{}, std::true_type{}); else launchP8(std::false_type{}, std::false_type{}); }
@@ -8763,10 +8859,16 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       ps.items = ps.heads * ((ps.rows + 7) / 8) * (2 * (qt1 / 4) + 1);
       if (deal800) { ps.tailP = 14; ps.tailHA = 76; ps.tailHB = 28; }
       else { ps.tailP = (ps.items + std::min(ps.items, sms) - 1) / std::min(ps.items, sms); ps.tailHA = ps.tailHB = 0; }
+      const bool fdOk = fillFd(2 * (qt1 / 4) + 1, false, true, true);
       ++V8T_LAUNCHES;
       auto launchT = [&](auto rhTag, auto btTag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;
-        launchQS(streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 2>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 2>, SMEM_P8, std::integral_constant<int, 20 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{});
+        auto goOpt = [&](auto optTag) {
+          constexpr int O = decltype(optTag)::value;
+          launchQS(streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 2>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 1>, streamRows8_4x4K<LAST, RHV, 127 + 1000 * O, false, true, true, BTV, 2>, SMEM_P8, std::integral_constant<int, 20 + (RHV ? 1 : 0) + (BTV ? 2 : 0) + 32 * O>{});
+        };
+        if (fdOk) goOpt(std::integral_constant<int, 1>{});
+        else goOpt(std::integral_constant<int, 0>{});
       };
       if (useRh) { if (ps.biasT) launchT(std::true_type{}, std::true_type{}); else launchT(std::true_type{}, std::false_type{}); }
       else       { if (ps.biasT) launchT(std::false_type{}, std::true_type{}); else launchT(std::false_type{}, std::false_type{}); }
@@ -8775,6 +8877,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   }
 #endif
   fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
+  const bool fdOkDef = fillFd(nTrip + nPair, nPair == 0, false, false);
   auto go = [&](auto rhTag, auto efTag) {
     auto kernel = streamRows8_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
@@ -8782,14 +8885,25 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
     trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   auto goPv8 = [&](auto rhTag) {   // (PV8: #195's output scale 1 and V/256 producer; 207872 + 8 x 2560 B)
+    constexpr bool RHV = decltype(rhTag)::value;
     if (ps.pv8t && ps.biasT) {
       ++V8T_LAUNCHES;
-      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, true, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, true, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, true, 2>, SMEM8T, std::integral_constant<int, 12 + (decltype(rhTag)::value ? 1 : 0)>{});
+      auto goOpt = [&](auto optTag) {
+        constexpr int O = decltype(optTag)::value;
+        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 1>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 2>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 1>, streamRows8_4x4K<LAST, RHV, 124 + 1000 * O, false, true, true, true, 2>, SMEM8T, std::integral_constant<int, 12 + (RHV ? 1 : 0) + 32 * O>{});
+      };
+      if (fdOkDef) goOpt(std::integral_constant<int, 1>{});
+      else goOpt(std::integral_constant<int, 0>{});
       return;
     }
     if (ps.pv8t) {
       ++V8T_LAUNCHES;
-      launchQS(streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 24, false, true, true, false, 2>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, false, 1>, streamRows8_4x4K<LAST, decltype(rhTag)::value, 124, false, true, true, false, 2>, SMEM8T, std::integral_constant<int, 16 + (decltype(rhTag)::value ? 1 : 0)>{});
+      auto goOpt = [&](auto optTag) {
+        constexpr int O = decltype(optTag)::value;
+        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 1>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 2>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 1>, streamRows8_4x4K<LAST, RHV, 124 + 1000 * O, false, true, true, false, 2>, SMEM8T, std::integral_constant<int, 16 + (RHV ? 1 : 0) + 32 * O>{});
+      };
+      if (fdOkDef) goOpt(std::integral_constant<int, 1>{});
+      else goOpt(std::integral_constant<int, 0>{});
       return;
     }
     constexpr size_t SMEM8 = 207872 + 8 * 2560;
