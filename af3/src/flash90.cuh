@@ -6173,7 +6173,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             if constexpr (!HAS_NEXT_T) { if (lane == 0) barArrive(qEmpty); }
             softmaxPV_BS16PP(3, curS, biasReg, a3, peaks3, thresh3, bFold3, ovfPack, firstTag, curW,
                              std::integral_constant<bool, PP4>{}, std::false_type{});
-            if constexpr (PP4 || PP2) { if (HAS_NEXT_T || wgU < 2) ppArriveOther16(); }
+            if constexpr (PP4 || PP2) {   // (low half's item-end signal is a sync: the next item's first arrive cannot run ahead of the high half's last wait)
+              if constexpr (HAS_NEXT_T) ppArriveOther16();
+              else if (wgU < 2) { __syncwarp(); asm volatile("barrier.cta.sync 6, 512;\n" ::: "memory"); }
+            }
             if constexpr (HAS_NEXT_T) {
               int nxtS = curS + 1; uint32_t nxtPh = curPh;
               if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
@@ -6881,7 +6884,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4Cl2K(const __grid_cons
       if constexpr (!HAS_NEXT) { if (lane == 0) barArrive(qEmpty); }
       softmaxPV_BS(3, curS, biasReg, a3, thresh3, bFold3, ovfPack, firstTag,
                    std::integral_constant<bool, PP4>{}, std::false_type{});
-      if constexpr (PP4 || PP2) { if (HAS_NEXT || wgU < 2) ppArriveOther(); }
+      if constexpr (PP4 || PP2) {   // (low half's item-end signal is a sync: the next item's first arrive cannot run ahead of the high half's last wait)
+        if constexpr (HAS_NEXT) ppArriveOther();
+        else if (wgU < 2) { __syncwarp(); asm volatile("barrier.cta.sync 6, 512;\n" ::: "memory"); }
+      }
       if constexpr (HAS_NEXT) {
         const int nxtS = (int)((u + 1u) & 1u); const uint32_t nxtPh = ((u + 1u) >> 1) & 1u;
         wgWait0(); fenceR(biasReg); a3.fence();
@@ -9134,7 +9140,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             uint32_t ovf3 = 0u;
             softmaxPV8<decltype(firstTag)::value, decltype(curW)::value>(next, a3, thresh3, bFold3, ovf3, v8BS(curS, 3), v8DescHi, p.pv8Th);
             ovfAll |= ovf3 >> 3;
-            if (wg < 2) ppArriveOther8();
+            if (wg < 2) { __syncwarp(); asm volatile("barrier.cta.sync 6, 512;\n" ::: "memory"); }   // (item end: sync, not arrive - see the 16-bit body)
             wgWait0(); fenceR(next); a3.fence();
             if (lane == 0) barArrive(empty + curS);
           }
