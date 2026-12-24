@@ -3517,6 +3517,27 @@ inline LF_TLS int DT_PHASE = 0;
 // DT_FORK: a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3) runs it on the second
 // stream beside its attention
 inline LF_TLS bool DT_FORK = false;
+inline const unsigned long long* dtOffDevicePtr() {
+  static LF_TLS unsigned long long* ptr = nullptr;
+  if (!ptr) CK(cudaGetSymbolAddress(reinterpret_cast<void**>(&ptr), LF_DT_OFF));
+  return ptr;
+}
+inline bool dsmemGaaReady(int grows, int krows, int C, size_t ldr, size_t ldn, bool tok, bool noResidual,
+                          int n, const void* actPtr, const void* gate, const void* scale, const void* shift, const void* out) {
+  if (dgemm90::dgDsmemGaaMode() <= 0 || !dgemm90::dgDsmemGaaEligibleM(grows)) return false;
+  if (!DT_ACT_BF16 || !DT_ACT_F16 || !lfmath::allowApprox2() || !hopperKernels() || tri90::smCount() < 114) return false;
+  if (tok || noResidual || ADA_RAW || C != 768 || krows < 64 || krows != 5 * n || n < actBf16MinN() || n > 65535) return false;
+  if ((ldr & 7) || (ldn & 7) || !gaaBf16V8On()) return false;
+  if (((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(gate) |
+        reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift)) & 15u) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(out) & 15u) != 0) return false;
+  return true;
+}
+inline uint64_t dsmemGaaAProp() {
+  static const int gaaL2 = getenv("AF3_GAA_L2") ? atoi(getenv("AF3_GAA_L2")) : -1;
+  using A = cuda::access_property;
+  return static_cast<uint64_t>((gaaL2 != 0) ? A{A::persisting{}} : A{});
+}
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -3679,6 +3700,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
   bool prevFused = false;      // (the previous block's down projection already added its residual and made this block's x: ctln90)
+  bool prevFusedX8 = false;    // (Step B: previous block's fused 8b DOWN already wrote dt.x8)
   const bool actBf16Shape = std::is_same_v<T, half> && actBf16Eligible(n, krows, C, ldr, ldn, tok, noResidual);
   const bool actF16Shape = actBf16Shape && tc.nblocks <= 24 && actF16Eligible(n, krows, C, ldr, ldn, tok, noResidual);
   DT_ACT_BF16 = nullptr; DT_ACT_F16 = false;
@@ -3768,9 +3790,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (=6, fable + gemini 12-19, level 2: =4 with Q and K stored e4m3 [row][2048] with qBias and logit scale folded in for
       //  e4m3 Q K^T in tok90_{7wg600,5s3q,6wg,5wg}_pv8tK; AF3_QK8_EXPAND=1/2 expands back to f16 / checks zero pads)
       qkvg8 = (qkvg8Mode == 2 || ((qkvg8Mode == 4 || qkvg8Mode == 6) && af3OwnQ8 == 1)) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && hopperKernels() && tri90::smCount() >= 114
-              && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768 && krows >= 64
+              && !noResidual && !tok && !shardedQ && (!prevFused || prevFusedX8) && C == 768 && Wd == 768 && krows >= 64
               && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW;
       if (qkvg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
+      prevFusedX8 = false;
     }
     if (krows) {
       if (noResidual) {
@@ -4204,7 +4227,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gateTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(o, qkvg, (int)rows, Wd);
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
-    bool attLnDone = false;
+    bool attLnDone = false, attGaa8Done = false;
+    uint8_t* attTn8 = nullptr;
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
         const half* wo = Wh(B + ".Transition2");
@@ -4223,7 +4247,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
           const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-          dgemm90::runFp8OutZy(o8, w8.first, att, (int)grows, outAlpha);
+          static const bool up8Env = !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+          if (up8Env && !tok && !noResidual && C == 768 && krows >= 64) {
+            uint8_t* tn8Cand = scratch<uint8_t>("dt.tn8", prows * C);
+            if (dsmemGaaReady((int)grows, krows, C, ldr, ldn, tok, noResidual, n, DT_ACT_BF16, z, g + 2 * C, g + 3 * C, tn8Cand)) {
+              zeroOnce(tn8Cand, prows * C);
+              if (dgemm90::launchFp8ZeroYTile192x256_3WgCl13Gaa<4, 768, true>(
+                    o8, w8.first, (int)grows, C, Wd, outAlpha,
+                    reinterpret_cast<half*>(DT_ACT_BF16), z, g + 2 * C, g + 3 * C, tn8Cand,
+                    dtOffDevicePtr(), (int)ldr, (int)ldn, n, krows, 16.f, dsmemGaaAProp())) {
+                attGaa8Done = true; attTn8 = tn8Cand;
+              }
+            }
+          }
+          if (!attGaa8Done) dgemm90::runFp8OutZy(o8, w8.first, att, (int)grows, outAlpha);
         } else {
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -4258,8 +4295,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           oDone = true;
         }
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16OutZy((int)grows, Wd, C, at(att, C))) {
-          dgemm90::runF16OutZy(at(o, Wd), dgemm90::kMajorPerm32(Wh(B + ".Transition2"), Wd, C, wRnd(2)), at(att, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
-          oDone = true;
+          const half* wPerm = dgemm90::kMajorPerm32(Wh(B + ".Transition2"), Wd, C, wRnd(2));
+          if (!fp8TriHopper() && dsmemGaaReady((int)grows, krows, C, ldr, ldn, tok, noResidual, n, DT_ACT_BF16, at(z, ldr), at(g + 2 * C, ldn), at(g + 3 * C, ldn), at(tn, C))) {
+            if (dgemm90::launchF16Tile192x256_3WgCl13Gaa<4, 768, false>(
+                  at(o, Wd), wPerm, (int)grows, C, Wd,
+                  reinterpret_cast<half*>(DT_ACT_BF16), at(z, ldr), at(g + 2 * C, ldn), at(g + 3 * C, ldn), at(tn, C),
+                  dtOffDevicePtr(), (int)ldr, (int)ldn, n, krows, 0.f, dsmemGaaAProp())) {
+              oDone = attLnDone = true;
+            }
+          }
+          if (!oDone) {
+            dgemm90::runF16OutZy(at(o, Wd), wPerm, at(att, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
+            oDone = true;
+          }
         }
         if (!oDone && !tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C, wRnd(2)), at(att, C), (int)grows);
@@ -4283,11 +4331,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const bool dOn = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
       static const bool fuseOn = !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
       if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
-        uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
-        zeroOnce(tn8, prows * C);
-        ADALN_E8 = 16.f;
-        gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
-        ADALN_E8 = 0.f;
+        uint8_t* tn8 = attGaa8Done ? attTn8 : scratch<uint8_t>("dt.tn8", prows * C);
+        if (!attGaa8Done) {
+          zeroOnce(tn8, prows * C);
+          ADALN_E8 = 16.f;
+          gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
+          ADALN_E8 = 0.f;
+        }
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
@@ -4375,7 +4425,29 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
             }
             const float downAlpha = 1.f / (downScale * w8.second);
-            dgemm90::runFp8DownZy(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+            bool downGaaDone = false;
+            if (b + 1 < tc.nblocks && !tok && !noResidual && !shardedQ && !ADA_RAW && C == 768 && I == 1536 && krows >= 64 &&
+                (qkvg8Mode == 2 || qkvg8Mode == 4 || qkvg8Mode == 6) && lfmath::allowApprox() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) {
+              const std::string Bnext = Tn + ".superBlocks." + std::to_string((b + 1) / perSuper) + ".blocks." + std::to_string((b + 1) % perSuper);
+              if (!hasW(Bnext + ".queryLayerNormScale")) {
+                uint8_t* x8Next = scratch<uint8_t>("dt.x8", prows * C);
+                const T* gNext = gNorm + (size_t)(b + 1) * 4 * C;
+                const T* zCur  = gRaw  + (size_t)b * 2 * C + C;
+                if (dsmemGaaReady((int)grows, krows, C, ldr, ldn, tok, noResidual, n, DT_ACT_BF16, zCur, gNext, gNext + C, x8Next)) {
+                  zeroOnce(x8Next, prows * C);
+                  if (dgemm90::launchFp8ZeroYTile192x256_3WgCl13Gaa<4, 1536, true>(
+                        reinterpret_cast<const uint8_t*>(gated), w8.first, (int)grows, C, I, downAlpha,
+                        reinterpret_cast<half*>(DT_ACT_BF16), zCur, gNext, gNext + C, x8Next,
+                        dtOffDevicePtr(), (int)ldr, (int)ldn, n, krows, 16.f, dsmemGaaAProp())) {
+                    downGaaDone = prevFused = prevFusedX8 = true;
+                  }
+                }
+              }
+            }
+            if (!downGaaDone) {
+              dgemm90::runFp8DownZy(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+              prevFused = prevFusedX8 = false;
+            }
           } else {
             static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
             static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -4422,8 +4494,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dDone = true;
           }
           if (!dDone && down152 && hopperKernels() && dgemm90::useF16DownZy((int)grows, I, C, at(proj, C))) {
-            dgemm90::runF16DownZy(at(gated, I), dgemm90::kMajorPerm32(Wh(B + ".ffwTransition2"), I, C, wRnd(4)), at(proj, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
-            dDone = true;
+            const half* wPerm = dgemm90::kMajorPerm32(Wh(B + ".ffwTransition2"), I, C, wRnd(4));
+            if (!fp8TriHopper() && b + 1 < tc.nblocks) {
+              const T* gNext = gNorm + (size_t)(b + 1) * 4 * C;
+              const T* zCur  = gRaw  + (size_t)b * 2 * C + C;
+              if (dsmemGaaReady((int)grows, krows, C, ldr, ldn, tok, noResidual, n, DT_ACT_BF16, at(zCur, ldr), at(gNext, ldn), at(gNext + C, ldn), at(x, C))) {
+                if (dgemm90::launchF16Tile192x256_3WgCl13Gaa<4, 1536, false>(
+                      at(gated, I), wPerm, (int)grows, C, I,
+                      reinterpret_cast<half*>(DT_ACT_BF16), at(zCur, ldr), at(gNext, ldn), at(gNext + C, ldn), at(x, C),
+                      dtOffDevicePtr(), (int)ldr, (int)ldn, n, krows, 0.f, dsmemGaaAProp())) {
+                  dDone = prevFused = true;
+                }
+              }
+            }
+            if (!dDone) {
+              dgemm90::runF16DownZy(at(gated, I), wPerm, at(proj, C), (int)grows, (!tok && mg::WORLD == 1) ? (int)rows : (int)grows);
+              dDone = true;
+            }
           }
           if (!dDone && down152 && hopperKernels() && grows > 1024 && grows <= 1408 && C == 768 && I % 64 == 0) {
             if (dgemm90::useBm128()) {
