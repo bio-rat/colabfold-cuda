@@ -7739,7 +7739,7 @@ struct Lay5s3qVT {
   static constexpr int Q_OFF = KV_OFF + NKV * KV_SLOT;            // 131,072 B (f16) or 149,504 B (QK8)
   static constexpr int QONLY = 5 * 3 * Q_B;                       // 92,160 B (f16) or 61,440 B (QK8)
   static constexpr int BARS = Q_OFF + QONLY;                      // 223,232 B (f16) or 210,944 B (QK8)
-  static constexpr int BYTES = BARS + (2 * NB + 2 * NKV + 4) * 8 + 1024; // <= 232,448 B
+  static constexpr int BYTES = BARS + (2 * NB + 3 * NKV + 4) * 8 + 1024; // <= 232,448 B (+kvReady[NKV] for CL2)
   static constexpr int THREADS = 6 * 128;                         // 768 thr (5x88 + 1x40 = 61,440)
 };
 static_assert(Lay5s3qVT<false>::BYTES <= 232448, "Lay5s3qVT<false> smem");
@@ -7764,6 +7764,33 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   uint64_t* g0Full = qFull + 1;
   uint64_t* g1Full = g0Full + 1;
   uint64_t* g2Full = g1Full + 1;
+  uint64_t* kvReady = g2Full + 1;
+  const bool cl2 = (p.packFirst != 0);
+  uint32_t crank = 0u;
+  if (cl2) asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(crank));
+  const uint32_t peer = crank ^ 1u;
+  auto clSync = [&]() __attribute__((always_inline)) {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+  };
+  auto barArrCl = [&](uint64_t* localBar, uint32_t peerRank) __attribute__((always_inline)) {
+    uint32_t peerAddr;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(peerAddr) : "r"(su(localBar)), "r"(peerRank));
+    asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];\n" :: "r"(peerAddr) : "memory");
+  };
+  auto barWaitCl = [&](uint64_t* b, uint32_t ph) __attribute__((always_inline)) {
+    uint32_t ok = 0;
+    while (!ok)
+      asm volatile("{\n .reg .pred pr;\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 pr, [%1], %2;\n selp.u32 %0, 1, 0, pr;\n}\n"
+                   : "=r"(ok) : "r"(su(b)), "r"(ph) : "memory");
+  };
+  auto tma3Mc = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint16_t mask) __attribute__((always_inline)) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+                 :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "h"(mask) : "memory");
+  };
+  auto arrKvEmpty = [&](int s) __attribute__((always_inline)) {
+    if (!cl2) barArrive(kvEmpty + s);
+    else { barArrive(kvEmpty + s); barArrCl(kvEmpty + s, peer); }
+  };
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   const int nPair = (QT == 16) ? 8 : ((QT == 13) ? 7 : ((3 - (QT % 3)) % 3));
@@ -7797,11 +7824,16 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     } else {
       for (int s = 0; s < NB; ++s) { barInit(bFull + s, 1); barInit(bEmpty + s, 20); }
     }
-    for (int s = 0; s < NKV; ++s) { barInit(kvFull + s, W4 ? 3 : 1); barInit(kvEmpty + s, 20); }
+    for (int s = 0; s < NKV; ++s) {
+      barInit(kvFull + s, W4 ? 3 : 1);
+      barInit(kvEmpty + s, cl2 ? 40 : 20);
+      if (cl2) barInit(kvReady + s, W4 ? 3 : 1);
+    }
     barInit(qFull, W4 ? 4 : 1); barInit(g0Full, 1); barInit(g1Full, 1); barInit(g2Full, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  if (cl2) clSync();
   // #519 (ChatGPT, after ASTRA): the bias is made before the steps (p.biasPre): its first tile - the producer's first
   // request in both forms, slot 0 / bFull[0], (key tile 0, qt0, h) - is asked for before the PDL wait
   const bool bPre0 = p.biasPre;
@@ -7827,6 +7859,14 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       } else {
         tma3(dst,        &p.mq32, bar, Wd + h * D,      t * BK, s);
         tma3(dst + PL32, &p.mq,   bar, Wd + h * D + 32, t * BK, s);
+      }
+    };
+    auto ldK5Mc = [&](uint32_t dst, uint64_t* bar, int t, int s) __attribute__((always_inline)) {
+      if constexpr (QK8) {
+        tma3Mc(dst, &p.mq32, bar, 1024 + h * 64, t * BK, s, 3u);
+      } else {
+        tma3Mc(dst,        &p.mq32, bar, Wd + h * D,      t * BK, s, 3u);
+        tma3Mc(dst + PL32, &p.mq,   bar, Wd + h * D + 32, t * BK, s, 3u);
       }
     };
     if constexpr (W4) {
@@ -7867,7 +7907,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
           const int gCol = useG8 ? (h * D) : (3 * Wd + h * D);
           const int gs0 = (int)(ku % (uint32_t)NKV);
           const uint32_t gph0 = (ku / (uint32_t)NKV) & 1u;
-          if (ku >= (uint32_t)NKV) barWait(kvEmpty + gs0, gph0 ^ 1u);
+          if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + gs0, gph0 ^ 1u); else barWait(kvEmpty + gs0, gph0 ^ 1u); }
           const uint32_t dst0 = su(smem) + L::KV_OFF + (uint32_t)gs0 * L::KV_SLOT;
           barExpect(g0Full, gTx5);
 #pragma unroll
@@ -7876,7 +7916,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
           if (hasQ2 || QK8) {
             const int gs1 = (int)(ku % (uint32_t)NKV);
             const uint32_t gph1 = (ku / (uint32_t)NKV) & 1u;
-            if (ku >= (uint32_t)NKV) barWait(kvEmpty + gs1, gph1 ^ 1u);
+            if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + gs1, gph1 ^ 1u); else barWait(kvEmpty + gs1, gph1 ^ 1u); }
             const uint32_t dst1 = su(smem) + L::KV_OFF + (uint32_t)gs1 * L::KV_SLOT;
             barExpect(g1Full, gTx5);
 #pragma unroll
@@ -7898,18 +7938,32 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
           const uint32_t tx = (uint32_t)((sEnd - sBeg) * (Q_B + VT_RAW));
           int ks = 0; uint32_t kph = 0;
           for (uint32_t ku = 0; ku < (uint32_t)tiles; ++ku) {
-            if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
+            if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u); }
             const uint32_t kvSt = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
             const uint32_t vt = kvSt + 5 * Q_B;
             barExpect(kvFull + ks, tx);
-            for (int s = sBeg; s < sEnd; ++s) {
-              ldK5(kvSt + s * Q_B, kvFull + ks, (int)ku, s);
-              tma3(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, (int)ku * 24, s * p.heads + h);
+            if (cl2) {
+              const uint32_t owner = (uint32_t)(ks & 1);
+              if (crank == owner) {
+                barWaitCl(kvReady + ks, kph);
+                for (int s = sBeg; s < sEnd; ++s) {
+                  ldK5Mc(kvSt + s * Q_B, kvFull + ks, (int)ku, s);
+                  tma3Mc(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, (int)ku * 24, s * p.heads + h, 3u);
+                }
+              } else {
+                barArrCl(kvReady + ks, owner);
+              }
+            } else {
+              for (int s = sBeg; s < sEnd; ++s) {
+                ldK5(kvSt + s * Q_B, kvFull + ks, (int)ku, s);
+                tma3(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, (int)ku * 24, s * p.heads + h);
+              }
             }
             if (++ks == NKV) { ks = 0; kph ^= 1u; }
           }
         }
       }
+      if (cl2) clSync();
       return;
     }
     if ((tid & 127) == 0) {
@@ -7924,14 +7978,28 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       uint32_t bu = 0, ku = 0;
       int ks = 0; uint32_t kph = 0;
       for (int t = 0; t < tiles; ++t) {
-        if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
+        if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u); }
         const uint32_t kvSt = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
         barExpect(kvFull + ks, L::KV_TX);
+        if (cl2) {
+          const uint32_t owner = (uint32_t)(ks & 1);
+          if (crank == owner) {
+            barWaitCl(kvReady + ks, kph);
 #pragma unroll
-        for (int s = 0; s < 5; ++s) ldK5(kvSt + s * Q_B, kvFull + ks, t, s);
-        const uint32_t vt = kvSt + 5 * Q_B;
+            for (int s = 0; s < 5; ++s) ldK5Mc(kvSt + s * Q_B, kvFull + ks, t, s);
+            const uint32_t vt = kvSt + 5 * Q_B;
 #pragma unroll
-        for (int s = 0; s < 5; ++s) tma3(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, t * 24, s * p.heads + h);
+            for (int s = 0; s < 5; ++s) tma3Mc(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, t * 24, s * p.heads + h, 3u);
+          } else {
+            barArrCl(kvReady + ks, owner);
+          }
+        } else {
+#pragma unroll
+          for (int s = 0; s < 5; ++s) ldK5(kvSt + s * Q_B, kvFull + ks, t, s);
+          const uint32_t vt = kvSt + 5 * Q_B;
+#pragma unroll
+          for (int s = 0; s < 5; ++s) tma3(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, t * 24, s * p.heads + h);
+        }
         ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; }
         if constexpr (BS) {
           if (hasQ2) {
@@ -7982,14 +8050,14 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         const bool useG8 = B8 && p.g8;
         const uint32_t gTx5 = useG8 ? (5 * (KV_B / 2)) : (5 * KV_B);
         const int gCol = useG8 ? (h * D) : (3 * Wd + h * D);
-        if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
+        if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u); }
         const uint32_t dst0 = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
         barExpect(g0Full, gTx5);
 #pragma unroll
         for (int s = 0; s < 5; ++s) tma3(dst0 + s * KV_B, &p.mg, g0Full, gCol, qt0 * BQ, s);
         ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; }
         if (hasQ2 || QK8) {
-          if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
+          if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u); }
           const uint32_t dst1 = su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT;
           barExpect(g1Full, gTx5);
 #pragma unroll
@@ -8013,6 +8081,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         }
       }
     }
+    if (cl2) clSync();
     return;
   }
 
@@ -8326,7 +8395,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       fenceR(S1);
       runSoftPVVT(vdB + kSD, S1, acc1, peaks1, thresh1, bFold1, keysTag, firstTag);
       wgWait0(); fenceR14(acc0); fenceR14(acc1);
-      if (lane == 0) barArrive(kvEmpty + cks);
+      if (lane == 0) arrKvEmpty(cks);
       if (++cks == NKV) { cks = 0; ckph ^= 1u; }
     };
     doStepP(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
@@ -8354,6 +8423,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       if (tqA == 0) barWait(g1Full, 0);
       writeOut(sB, qt1 * BQ, g1Ptr(sB), acc1, peaks1);
     }
+    if (cl2) clSync();
     return;
   }
 
@@ -8391,7 +8461,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     doQ(0, t, kSD, acc0, peaks0, thresh0, bFold0, keysTag, firstTag, lastTag);
     doQ(1, t, kSD, acc1, peaks1, thresh1, bFold1, keysTag, firstTag, lastTag);
     if (hasQ2) doQ(2, t, kSD, acc2, peaks2, thresh2, bFold2, keysTag, firstTag, lastTag);
-    if (lane == 0) barArrive(kvEmpty + cks);
+    if (lane == 0) arrKvEmpty(cks);
     if (++cks == NKV) { cks = 0; ckph ^= 1u; }
   };
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
@@ -8413,6 +8483,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     barWait(g2Full, 0);
     writeOut(wg, qt2 * BQ, reinterpret_cast<const half*>(smem + wg * KV_B), acc2, peaks2);
   }
+  if (cl2) clSync();
 #endif
 }
 
@@ -8429,7 +8500,7 @@ struct Lay5s3q {
   static constexpr int Q_OFF = KV_OFF + NKV * KV_SLOT;               // 139,264 B (136 KiB)
   static constexpr int QONLY = 9 * QCHUNK;                           // 92,160 B (90 KiB = 3 Qs x 3 SW32 chunks)
   static constexpr int BARS = Q_OFF + QONLY;                         // 231,424 B (226 KiB)
-  static constexpr int BYTES = BARS + (2 * NB + 2 * NKV + 4) * 8 + 896; // 232,432 B <= 232,448 B!
+  static constexpr int BYTES = BARS + (2 * NB + 3 * NKV + 4) * 8;    // 231,560 B <= 232,448 B (1024-aligned smem, +kvReady[NKV])
   static constexpr int THREADS = 6 * 128;                            // 768 thr (5x88 + 1x40 = 61,440)
 };
 static_assert(Lay5s3q::BYTES <= 232448, "Lay5s3q #354 smem");
@@ -8444,8 +8515,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   using L = Lay5s3q;
   constexpr int NB = L::NB, NKV = L::NKV;
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s3qK LAST_W");
-  extern __shared__ __align__(128) uint8_t smem_raw_5s3q[];
-  uint8_t* smem = smem_raw_5s3q + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw_5s3q) & 1023u)) & 1023u);
+  extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* bFull   = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* bEmpty  = bFull + NB;
   uint64_t* kvFull  = bEmpty + NB;
@@ -8454,6 +8524,33 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   uint64_t* g0Full  = qFull + 1;
   uint64_t* g1Full  = g0Full + 1;
   uint64_t* g2Full  = g1Full + 1;
+  uint64_t* kvReady = g2Full + 1;
+  const bool cl2 = (p.packFirst != 0);
+  uint32_t crank = 0u;
+  if (cl2) asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(crank));
+  const uint32_t peer = crank ^ 1u;
+  auto clSync = [&]() __attribute__((always_inline)) {
+    asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+  };
+  auto barArrCl = [&](uint64_t* localBar, uint32_t peerRank) __attribute__((always_inline)) {
+    uint32_t peerAddr;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(peerAddr) : "r"(su(localBar)), "r"(peerRank));
+    asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];\n" :: "r"(peerAddr) : "memory");
+  };
+  auto barWaitCl = [&](uint64_t* b, uint32_t ph) __attribute__((always_inline)) {
+    uint32_t ok = 0;
+    while (!ok)
+      asm volatile("{\n .reg .pred pr;\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 pr, [%1], %2;\n selp.u32 %0, 1, 0, pr;\n}\n"
+                   : "=r"(ok) : "r"(su(b)), "r"(ph) : "memory");
+  };
+  auto tma3Mc = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint16_t mask) __attribute__((always_inline)) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+                 :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2), "h"(mask) : "memory");
+  };
+  auto arrKvEmpty = [&](int s) __attribute__((always_inline)) {
+    if (!cl2) barArrive(kvEmpty + s);
+    else { barArrive(kvEmpty + s); barArrCl(kvEmpty + s, peer); }
+  };
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   const int nPair = (3 - (QT % 3)) % 3, nTri = (QT - 2 * nPair) / 3, perH = nTri + nPair;
@@ -8471,11 +8568,16 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   }
   if (tid == 0) {
     for (int s = 0; s < NB; ++s) { barInit(bFull + s, 1); barInit(bEmpty + s, 20); }
-    for (int s = 0; s < NKV; ++s) { barInit(kvFull + s, 1); barInit(kvEmpty + s, 20); }
+    for (int s = 0; s < NKV; ++s) {
+      barInit(kvFull + s, 1);
+      barInit(kvEmpty + s, cl2 ? 40 : 20);
+      if (cl2) barInit(kvReady + s, 1);
+    }
     barInit(qFull, 1); barInit(g0Full, 1); barInit(g1Full, 1); barInit(g2Full, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  if (cl2) clSync();
   const int itemPre = (int)blockIdx.x;
   const bool bPre0 = p.biasPre && itemPre < p.items;
   if (bPre0 && tid == 640) {
@@ -8530,9 +8632,19 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
 
       for (int t = 0; t < tiles; ++t) {
         // K(t) — single {48,64,5} SW128 box (30 KiB in 40 KiB slot)!
-        if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
+        if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u); }
         barExpect(kvFull + ks, L::KV_TX);
-        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, Wd + h * D, t * BK, 0);
+        if (cl2) {
+          const uint32_t owner = (uint32_t)(ks & 1);
+          if (crank == owner) {
+            barWaitCl(kvReady + ks, kph);
+            tma3Mc(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, Wd + h * D, t * BK, 0, 3u);
+          } else {
+            barArrCl(kvReady + ks, owner);
+          }
+        } else {
+          tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, Wd + h * D, t * BK, 0);
+        }
         advK();
         // B0(t)
         {
@@ -8555,9 +8667,19 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
           ++bu;
         }
         // V(t) — issued BEFORE B2(t) so consumer Q0 can release B0(t) and wait V(t) cleanly (NB=2 acyclic DAG!)
-        if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
+        if (ku >= (uint32_t)NKV) { if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u); }
         barExpect(kvFull + ks, L::KV_TX);
-        tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, 2 * Wd + h * D, t * BK, 0);
+        if (cl2) {
+          const uint32_t owner = (uint32_t)(ks & 1);
+          if (crank == owner) {
+            barWaitCl(kvReady + ks, kph);
+            tma3Mc(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, 2 * Wd + h * D, t * BK, 0, 3u);
+          } else {
+            barArrCl(kvReady + ks, owner);
+          }
+        } else {
+          tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mq32, kvFull + ks, 2 * Wd + h * D, t * BK, 0);
+        }
         advK();
         // B2(t) (if hasQ2)
         if (hasQ2) {
@@ -8568,9 +8690,9 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
           ++bu;
         }
       }
-      // GTMA: 3x {48,64,5} SW_NONE 30 KiB boxes into 3 dead 40 KiB KV slots!
+      // GTMA: 3x {48,64,5} SW_NONE 30 KiB boxes into 3 dead 40 KiB KV slots (strictly local!)
       auto ldG = [&](int qt, uint64_t* gBar) __attribute__((always_inline)) {
-        barWait(kvEmpty + ks, kph ^ 1u);
+        if (cl2) barWaitCl(kvEmpty + ks, kph ^ 1u); else barWait(kvEmpty + ks, kph ^ 1u);
         barExpect(gBar, L::KV_TX);
         tma3(su(smem) + L::KV_OFF + (uint32_t)ks * L::KV_SLOT, &p.mg, gBar, 3 * Wd + h * D, qt * BQ, 0);
         advK();
@@ -8579,6 +8701,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
       ldG(qt1, g1Full);
       if (hasQ2) ldG(qt2, g2Full);
     }
+    if (cl2) clSync();
     return;
   }
 
@@ -8671,7 +8794,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     // (no proxy fence here: the bias rows are accumulator inputs of the QK wgmma this warp has just waited for, so every load is done)
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
-    if (ksRel >= 0 && lane == 0) barArrive(kvEmpty + ksRel);
+    if (ksRel >= 0 && lane == 0) arrKvEmpty(ksRel);
     // S192 + single m64n56k16 with untouched SW128 ONES holes!
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
@@ -8743,7 +8866,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     doQ(0, t, qt0 * BQ, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, ovfBad, keysTag, firstTag, lastTag);
     doQ(1, t, qt1 * BQ, kSD, vSD, hasQ2 ? -1 : kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, ovfBad, keysTag, firstTag, lastTag);
     if (hasQ2) doQ(2, t, qt2 * BQ, kSD, vSD, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, ovfBad, keysTag, firstTag, lastTag);
-    if (lane == 0) barArrive(kvEmpty + vSlot);
+    if (lane == 0) arrKvEmpty(vSlot);
   };
   doStep(0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
@@ -8826,6 +8949,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     barWait(g2Full, 0);
     writeOut(qt2 * BQ, reinterpret_cast<const half*>(smem + L::KV_OFF + (uint32_t)gs2 * L::KV_SLOT + wg * KV_B), acc2, peaks2, ovfBad);
   }
+  if (cl2) clSync();
 #endif
 }
 
@@ -9866,6 +9990,46 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         auto kernel = tok90_5s3q_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(w4Tag)::value, Q8>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT<Q8>::BYTES)); ready = true; }
+        static const bool tokCl2 = getenv("AF3_TOK_CL2") ? (atoi(getenv("AF3_TOK_CL2")) != 0) : false;
+        pv.packFirst = 0;
+        if (tokCl2 && perH == 8 && (pv.items & 1) == 0 && pv.items >= 2) {
+          static LF_TLS int cl2Ok = -1;
+          static LF_TLS int cl2Dev = -1;
+          int dev = 0;
+          CK(cudaGetDevice(&dev));
+          if (cl2Ok < 0 || cl2Dev != dev) {
+            cl2Dev = dev; cl2Ok = 0;
+            int clSup = 0;
+            CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
+            if (clSup) {
+              cudaLaunchConfig_t ocfg{};
+              ocfg.gridDim = dim3((unsigned)pv.items); ocfg.blockDim = dim3(Lay5s3qVT<Q8>::THREADS);
+              ocfg.dynamicSmemBytes = (size_t)Lay5s3qVT<Q8>::BYTES; ocfg.stream = STREAM;
+              cudaLaunchAttribute oa[1]{};
+              oa[0].id = cudaLaunchAttributeClusterDimension;
+              oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+              ocfg.attrs = oa; ocfg.numAttrs = 1;
+              int active = 0;
+              if (cudaOccupancyMaxActiveClusters(&active, kernel, &ocfg) == cudaSuccess && active >= pv.items / 2) cl2Ok = 1;
+            }
+          }
+          if (cl2Ok == 1) {
+            pv.packFirst = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3((unsigned)pv.items); cfg.blockDim = dim3(Lay5s3qVT<Q8>::THREADS);
+            cfg.dynamicSmemBytes = (size_t)Lay5s3qVT<Q8>::BYTES; cfg.stream = STREAM;
+            cudaLaunchAttribute at[2]{};
+            at[0].id = cudaLaunchAttributeClusterDimension;
+            at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+            at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            at[1].val.programmaticStreamSerializationAllowed = 1;
+            cfg.attrs = at;
+            cfg.numAttrs = pdlNow() ? 2 : 1;
+            CK(cudaLaunchKernelEx(&cfg, kernel, pv));
+            pv.packFirst = 0;
+            return;
+          }
+        }
         pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s3qVT<Q8>::THREADS), (size_t)Lay5s3qVT<Q8>::BYTES, pv);
       };
       auto disp5s3 = [&](auto e8Tag, auto w4Tag, auto qk8Tag, auto offTag) {
@@ -10053,6 +10217,46 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     auto kernel = tok90_5s3qK<false, 64, true, 2>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3q::BYTES)); ready = true; }
+    static const bool tokCl2 = getenv("AF3_TOK_CL2") ? (atoi(getenv("AF3_TOK_CL2")) != 0) : false;
+    p.packFirst = 0;
+    if (tokCl2 && perH == 8 && (p.items & 1) == 0 && p.items >= 2) {
+      static LF_TLS int cl2Ok = -1;
+      static LF_TLS int cl2Dev = -1;
+      int dev = 0;
+      CK(cudaGetDevice(&dev));
+      if (cl2Ok < 0 || cl2Dev != dev) {
+        cl2Dev = dev; cl2Ok = 0;
+        int clSup = 0;
+        CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
+        if (clSup) {
+          cudaLaunchConfig_t ocfg{};
+          ocfg.gridDim = dim3((unsigned)p.items); ocfg.blockDim = dim3(Lay5s3q::THREADS);
+          ocfg.dynamicSmemBytes = (size_t)Lay5s3q::BYTES; ocfg.stream = STREAM;
+          cudaLaunchAttribute oa[1]{};
+          oa[0].id = cudaLaunchAttributeClusterDimension;
+          oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+          ocfg.attrs = oa; ocfg.numAttrs = 1;
+          int active = 0;
+          if (cudaOccupancyMaxActiveClusters(&active, kernel, &ocfg) == cudaSuccess && active >= p.items / 2) cl2Ok = 1;
+        }
+      }
+      if (cl2Ok == 1) {
+        p.packFirst = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3((unsigned)p.items); cfg.blockDim = dim3(Lay5s3q::THREADS);
+        cfg.dynamicSmemBytes = (size_t)Lay5s3q::BYTES; cfg.stream = STREAM;
+        cudaLaunchAttribute at[2]{};
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[1].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = at;
+        cfg.numAttrs = pdlNow() ? 2 : 1;
+        CK(cudaLaunchKernelEx(&cfg, kernel, p));
+        p.packFirst = 0;
+        return;
+      }
+    }
     pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s3q::THREADS), (size_t)Lay5s3q::BYTES, p);
     return;
   }
