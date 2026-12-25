@@ -4441,9 +4441,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                     const auto now = std::make_tuple(SCRATCH_RELEASES + 1, g8Bytes, n);
                     if (was != now) { CK(cudaMemsetAsync(g8, 0, g8Bytes, STREAM)); was = now; }
                   }
-                  mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 0, x8, (int)rows, w8.w, 4 * Wd, 0, w8.a, Wd, o16, (int)grows,
-                                                              4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha, 2 * Wd / 192, 3 * Wd / 192,
-                                                              qk8, W(qBiasKey), QK8_S, g8);
+                  mixed = dgemm90::launchMixWRes144(x8, (int)rows, w8.w, 4 * Wd, w8.a, Wd, (int)grows, C, wv, vt, n, NS, heads, vtAlpha,
+                                                    qk8, W(qBiasKey), QK8_S, g8);
+                  if (!mixed)
+                    mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 0, x8, (int)rows, w8.w, 4 * Wd, 0, w8.a, Wd, o16, (int)grows,
+                                                                4 * Wd, C, liveRows, wv, vt, n, NS, heads, vtAlpha, 2 * Wd / 192, 3 * Wd / 192,
+                                                                qk8, W(qBiasKey), QK8_S, g8);
                 }
                 else if (q8Mode == 3)
                   mixed = dgemm90::launchMixTile192Persist<4>(at(x, C), wkm16, 2 * Wd, x8, (int)rows, wg8, Wd, 3 * Wd, w8.a + 3, Wd, o16, (int)grows,
