@@ -8,6 +8,386 @@
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
 
+// Opt-in B1-Hybrid (separate opt-in research track; default OFF: AF3_B1_REUSE=0):
+// Per-sample independent SE(3)-conjugated anchor-frame TokenDiT dec.proj reuse inside
+// bodyGraph via size=1 CUDA 12.4+/13.0 cudaGraphCondTypeIf.
+// Zero cross-sample refresh coupling (S=1 vs S=5 Sample k decisions are 100% independent).
+namespace b1Hybrid {
+
+struct Cfg {
+  bool on = false;
+  int kMax = 3;
+  float epsX = 0.015f;
+  float epsC = 0.05f;
+  bool log = false;
+};
+
+inline Cfg readCfg() {
+  Cfg c{};
+  if (const char* e = getenv("AF3_B1_REUSE")) c.on = (atoi(e) > 0);
+  if (const char* e = getenv("AF3_B1_KMAX"))  c.kMax = std::max(0, atoi(e));
+  if (const char* e = getenv("AF3_B1_EPS_X")) {
+    const float v = (float)atof(e);
+    if (std::isfinite(v) && v >= 0.f) c.epsX = v;
+  }
+  if (const char* e = getenv("AF3_B1_EPS_C")) {
+    const float v = (float)atof(e);
+    if (std::isfinite(v) && v >= 0.f) c.epsC = v;
+  }
+  if (const char* e = getenv("AF3_B1_LOG")) c.log = (atoi(e) > 0);
+  return c;
+}
+
+struct State {
+  int hasAnchor[16];
+  int anchorStep[16];
+  int kStreak[16];
+  int isHit[16];
+  int nHits[16];
+  int nRefreshes[16];
+  int firstAnchorStep[16];
+  int lastStepHit[16];
+  unsigned long long hitMask[16][4];
+  int nPostChurn;
+  int nAllHitSteps;
+  int nPartialSteps;
+  int nFullMissSteps;
+  int nNonfiniteClears;
+};
+
+struct Ctx {
+  bool active = false;
+  State* dState = nullptr;
+  float* dProjCand = nullptr;
+#if CUDART_VERSION >= 12040
+  cudaGraphConditionalHandle condFullH{};
+#else
+  unsigned long long condFullH = 0ull;
+#endif
+};
+
+inline Ctx& ctx() {
+  static LF_TLS Ctx c;
+  return c;
+}
+
+struct StreamSwap {
+  cudaStream_t oldS;
+  cublasHandle_t oldH;
+  StreamSwap(cudaStream_t ns, cublasHandle_t nh) : oldS(STREAM), oldH(H) { STREAM = ns; H = nh; }
+  ~StreamSwap() { STREAM = oldS; H = oldH; }
+};
+
+// 1-CTA per-sample independent SE(3) composition + live-atom deltaX_k + preSingle deltaC_k gate.
+// Sets condFullH = 0u iff ALL samples k in [0, ns) hit; otherwise 1u (partial-hit steps only commit !isHit[k]).
+template <class StepT, int TAG = 0>
+__global__ void __launch_bounds__(256, 1)
+b1GateStepK(const float* __restrict__ noisy,
+            const float* __restrict__ noisyAnc,
+            const float* __restrict__ mask,
+            const float* __restrict__ dC,
+            const float* __restrict__ rotBase,
+            const float* __restrict__ preSingleBase,
+            const StepT* __restrict__ stepTab,
+            const int* __restrict__ dStepIdx,
+            const unsigned* __restrict__ pvOvf,
+            State* __restrict__ st,
+            double* __restrict__ RAs64,
+            double* __restrict__ bAs64,
+            float* __restrict__ RAs32,
+            float* __restrict__ bAs32,
+            int ns, size_t atoms, double liveDenom, size_t nSingle4,
+            int steps, int kMax, float epsX, float epsC,
+#if CUDART_VERSION >= 12040
+            cudaGraphConditionalHandle condFullH
+#else
+            unsigned long long condFullH
+#endif
+) {
+  const int tid = threadIdx.x;
+  const int s = dStepIdx[0];
+  const float injected = stepTab[s].injected;
+
+  if (injected != 0.f) {
+    if (tid < ns) {
+      st->hasAnchor[tid] = 0;
+      st->anchorStep[tid] = -1;
+      st->kStreak[tid] = 0;
+      st->isHit[tid] = 0;
+    }
+    if (tid == 0) {
+#if CUDART_VERSION >= 12040
+      cudaGraphSetConditional(condFullH, 1u);
+#endif
+    }
+    return;
+  }
+
+  __shared__ double sRCand[16][9];
+  __shared__ double sBCand[16][3];
+  __shared__ double sRed[8];
+  __shared__ double sRed2[8];
+  __shared__ int sHitK[16];
+  __shared__ double sCachedDcVal;
+  __shared__ int sCachedDcAnc;
+
+  const bool pvBad = (pvOvf != nullptr) && (*pvOvf != 0u);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const double absCoef = fabs((double)stepTab[s].coef);
+
+  if (tid == 0) {
+    sCachedDcAnc = -1;
+    sCachedDcVal = 0.0;
+  }
+  if (tid < ns) sHitK[tid] = 0;
+  __syncthreads();
+
+  for (int k = 0; k < ns; ++k) {
+    const int hasAnc = st->hasAnchor[k];
+    const int ancStep = st->anchorStep[k];
+    const int kStreak = st->kStreak[k];
+    if (pvBad || hasAnc != 1 || ancStep < 0 || ancStep >= steps || kStreak >= kMax || s >= steps - 1) {
+      continue;
+    }
+    if (tid == 0) {
+      const float* r = rotBase + ((size_t)s * (size_t)ns + (size_t)k) * 12;
+      const double Rs[3][3] = {
+        { (double)__ldg(r + 0), (double)__ldg(r + 3), (double)__ldg(r + 6) },
+        { (double)__ldg(r + 1), (double)__ldg(r + 4), (double)__ldg(r + 7) },
+        { (double)__ldg(r + 2), (double)__ldg(r + 5), (double)__ldg(r + 8) }
+      };
+      const double ts[3] = { (double)__ldg(r + 9), (double)__ldg(r + 10), (double)__ldg(r + 11) };
+      const double cs[3] = { (double)__ldg(dC + k * 3), (double)__ldg(dC + k * 3 + 1), (double)__ldg(dC + k * 3 + 2) };
+      const double* Rold = RAs64 + k * 9;
+      const double* bold = bAs64 + k * 3;
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        double sb = ts[i];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) sb += Rs[i][j] * (bold[j] - cs[j]);
+        sBCand[k][i] = sb;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          double sr = 0.0;
+#pragma unroll
+          for (int m = 0; m < 3; ++m) sr += Rs[i][m] * Rold[m * 3 + j];
+          sRCand[k][i * 3 + j] = sr;
+        }
+      }
+    }
+    __syncthreads();
+
+    const float* nsPtr = noisy + (size_t)k * atoms * 3;
+    const float* naPtr = noisyAnc + (size_t)k * atoms * 3;
+    const double r0 = sRCand[k][0], r1 = sRCand[k][1], r2 = sRCand[k][2];
+    const double r3 = sRCand[k][3], r4 = sRCand[k][4], r5 = sRCand[k][5];
+    const double r6 = sRCand[k][6], r7 = sRCand[k][7], r8 = sRCand[k][8];
+    const double b0 = sBCand[k][0], b1 = sBCand[k][1], b2 = sBCand[k][2];
+    double locSq = 0.0;
+    for (size_t i = (size_t)tid; i < atoms; i += 256u) {
+      if (__ldg(mask + i) == 0.f) continue;
+      const size_t p = i * 3;
+      const double q0 = (double)__ldg(nsPtr + p)     - b0;
+      const double q1 = (double)__ldg(nsPtr + p + 1) - b1;
+      const double q2 = (double)__ldg(nsPtr + p + 2) - b2;
+      const double a0 = r0 * q0 + r3 * q1 + r6 * q2;
+      const double a1 = r1 * q0 + r4 * q1 + r7 * q2;
+      const double a2 = r2 * q0 + r5 * q1 + r8 * q2;
+      const double d0 = a0 - (double)__ldg(naPtr + p);
+      const double d1 = a1 - (double)__ldg(naPtr + p + 1);
+      const double d2 = a2 - (double)__ldg(naPtr + p + 2);
+      locSq += d0 * d0 + d1 * d1 + d2 * d2;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) locSq += __shfl_xor_sync(0xffffffffu, locSq, o);
+    if (lane == 0) sRed[warp] = locSq;
+    __syncthreads();
+
+    double rmsK = 0.0;
+    if (warp == 0) {
+      double sum = (lane < 8) ? sRed[lane] : 0.0;
+#pragma unroll
+      for (int o = 4; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+      if (lane == 0) rmsK = sqrt(sum / liveDenom);
+    }
+
+    // Reuse preSingle deltaC when consecutive samples share the exact same anchorStep (purely algebraic memoization).
+    if (sCachedDcAnc != ancStep) {
+      const float4* curS4 = reinterpret_cast<const float4*>(preSingleBase) + (size_t)s * nSingle4;
+      const float4* ancS4 = reinterpret_cast<const float4*>(preSingleBase) + (size_t)ancStep * nSingle4;
+      double locNum = 0.0, locDen = 0.0;
+      for (size_t i = (size_t)tid; i < nSingle4; i += 256u) {
+        const float4 cv = __ldg(curS4 + i);
+        const float4 av = __ldg(ancS4 + i);
+        const double d0 = (double)cv.x - (double)av.x;
+        const double d1 = (double)cv.y - (double)av.y;
+        const double d2 = (double)cv.z - (double)av.z;
+        const double d3 = (double)cv.w - (double)av.w;
+        locNum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+        locDen += (double)av.x * (double)av.x + (double)av.y * (double)av.y +
+                  (double)av.z * (double)av.z + (double)av.w * (double)av.w;
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        locNum += __shfl_xor_sync(0xffffffffu, locNum, o);
+        locDen += __shfl_xor_sync(0xffffffffu, locDen, o);
+      }
+      if (lane == 0) { sRed[warp] = locNum; sRed2[warp] = locDen; }
+      __syncthreads();
+      if (warp == 0) {
+        double sumNum = (lane < 8) ? sRed[lane] : 0.0;
+        double sumDen = (lane < 8) ? sRed2[lane] : 0.0;
+#pragma unroll
+        for (int o = 4; o; o >>= 1) {
+          sumNum += __shfl_xor_sync(0xffffffffu, sumNum, o);
+          sumDen += __shfl_xor_sync(0xffffffffu, sumDen, o);
+        }
+        if (lane == 0) {
+          sCachedDcVal = (sumDen > 0.0) ? sqrt(sumNum / sumDen) : 0.0;
+          sCachedDcAnc = ancStep;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      const double deltaXK = absCoef * rmsK;
+      const double deltaCK = sCachedDcVal;
+      // Strict IEEE-754 non-inverted per-sample predicate: NaN/Inf always refreshes sample k.
+      const bool hitK = isfinite(rmsK) && isfinite(deltaXK) && isfinite(deltaCK) &&
+                        (deltaXK < (double)epsX) && (deltaCK < (double)epsC);
+      sHitK[k] = hitK ? 1 : 0;
+    }
+    __syncthreads();
+  }
+
+  const bool isFirstPost = (st->nPostChurn == 0);
+  if (tid < ns) {
+    double* r64 = RAs64 + tid * 9;
+    double* b64 = bAs64 + tid * 3;
+    float* r32 = RAs32 + tid * 9;
+    float* b32 = bAs32 + tid * 3;
+    if (sHitK[tid]) {
+#pragma unroll
+      for (int i = 0; i < 9; ++i) { const double v = sRCand[tid][i]; r64[i] = v; r32[i] = (float)v; }
+#pragma unroll
+      for (int i = 0; i < 3; ++i) { const double v = sBCand[tid][i]; b64[i] = v; b32[i] = (float)v; }
+      st->kStreak[tid] += 1;
+      st->isHit[tid] = 1;
+      st->nHits[tid] += 1;
+      if (s >= 0 && s < 256) st->hitMask[tid][s >> 6] |= (1ull << (s & 63));
+      if (s == steps - 1) st->lastStepHit[tid] = 1;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 9; ++i) { const double v = (i == 0 || i == 4 || i == 8) ? 1.0 : 0.0; r64[i] = v; r32[i] = (float)v; }
+#pragma unroll
+      for (int i = 0; i < 3; ++i) { b64[i] = 0.0; b32[i] = 0.f; }
+      if (isFirstPost) st->firstAnchorStep[tid] = s;
+      if (s == steps - 1) st->lastStepHit[tid] = 0;
+      st->hasAnchor[tid] = 1;
+      st->anchorStep[tid] = s;
+      st->kStreak[tid] = 0;
+      st->isHit[tid] = 0;
+      st->nRefreshes[tid] += 1;
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int hitsNow = 0;
+    for (int k = 0; k < ns; ++k) hitsNow += sHitK[k];
+    st->nPostChurn += 1;
+    if (hitsNow == ns) {
+      st->nAllHitSteps += 1;
+#if CUDART_VERSION >= 12040
+      cudaGraphSetConditional(condFullH, 0u);
+#endif
+    } else {
+      if (hitsNow > 0) st->nPartialSteps += 1;
+      else st->nFullMissSteps += 1;
+#if CUDART_VERSION >= 12040
+      cudaGraphSetConditional(condFullH, 1u);
+#endif
+    }
+  }
+}
+
+// Per-sample coordinate prep after b1GateStepK:
+//   - Churn steps (injected != 0): immediate return (<1 us).
+//   - Sample k HIT (isHit[k] == 1): overwrites dnScaled[k] = inS * R_{a->s}^T (nS - b_{a->s}) * am.
+//   - Sample k MISS/anchor (isHit[k] == 0): copies dNoisy[k] -> dNoisyAnc[k] (leaves dnScaled[k] untouched).
+template <class StepT, int TAG = 0>
+__global__ void __launch_bounds__(256, 4)
+b1CoordPrepK(const float* __restrict__ noisy,
+             float* __restrict__ noisyAnc,
+             float* __restrict__ dnScaled,
+             const float* __restrict__ mask,
+             const float* __restrict__ predMask,
+             const float* __restrict__ srcLevels,
+             const StepT* __restrict__ stepTab,
+             const int* __restrict__ dStepIdx,
+             const State* __restrict__ st,
+             const float* __restrict__ RAs32,
+             const float* __restrict__ bAs32,
+             size_t atoms, int ns) {
+  const int s = dStepIdx[0];
+  if (stepTab[s].injected != 0.f) return;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = atoms * (size_t)ns;
+  if (idx >= total) return;
+  const size_t k = idx / atoms;
+  const size_t p = idx * 3;
+  if (!st->isHit[k]) {
+    noisyAnc[p]     = __ldg(noisy + p);
+    noisyAnc[p + 1] = __ldg(noisy + p + 1);
+    noisyAnc[p + 2] = __ldg(noisy + p + 2);
+    return;
+  }
+  const size_t i = idx - k * atoms;
+  if (__ldg(mask + i) == 0.f) {
+    dnScaled[p] = 0.f; dnScaled[p + 1] = 0.f; dnScaled[p + 2] = 0.f;
+    return;
+  }
+  const float* R = RAs32 + k * 9;
+  const float* b = bAs32 + k * 3;
+  const float q0 = __ldg(noisy + p)     - __ldg(b + 0);
+  const float q1 = __ldg(noisy + p + 1) - __ldg(b + 1);
+  const float q2 = __ldg(noisy + p + 2) - __ldg(b + 2);
+  const float nA0 = __ldg(R + 0) * q0 + __ldg(R + 3) * q1 + __ldg(R + 6) * q2;
+  const float nA1 = __ldg(R + 1) * q0 + __ldg(R + 4) * q1 + __ldg(R + 7) * q2;
+  const float nA2 = __ldg(R + 2) * q0 + __ldg(R + 5) * q1 + __ldg(R + 8) * q2;
+  const float sv = srcLevels[s];
+  const float sc = rsqrtf(sv * sv + 256.f) * __ldg(predMask + i);
+  dnScaled[p]     = nA0 * sc;
+  dnScaled[p + 1] = nA1 * sc;
+  dnScaled[p + 2] = nA2 * sc;
+}
+
+// Runs inside fullGraph right after projectTokenFeaturesForBroadcast writes projCand:
+// Commits ONLY !st->isHit[k] sample slices into persistent dec.proj (preserving hit samples' anchors
+// on partial-hit steps) and clears st->hasAnchor[k] = 0 if any committed float is non-finite.
+template <int TAG = 0>
+__global__ void __launch_bounds__(256, 8)
+b1CommitProjK(const float4* __restrict__ projCand4,
+              float4* __restrict__ projDst4,
+              State* __restrict__ st,
+              size_t sampleQuads, int ns) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = sampleQuads * (size_t)ns;
+  if (idx >= total) return;
+  const size_t k = idx / sampleQuads;
+  if (st->isHit[k]) return;
+  const float4 v = __ldg(projCand4 + idx);
+  projDst4[idx] = v;
+  if (!(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w))) {
+    atomicExch(&st->hasAnchor[k], 0);
+    atomicAdd(&st->nNonfiniteClears, 1);
+  }
+}
+
+}  // namespace b1Hybrid
+
 constexpr float SIGMA_DATA = 16.f;
 
 // features2d = [trunk pair (Cz) | relative one-hot (139)] per pair; one-hot built in place
@@ -5289,15 +5669,18 @@ struct DecFuseLnInfo {
 };
 inline LF_TLS DecFuseLnInfo DEC_FUSE_LN{};
 
-inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, const half* tokenActH = nullptr) {
+inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d,
+                          const half* tokenActH = nullptr, bool skipProj = false) {
   const std::string Dd = "diffusion.decoder";
   AtomShape sh = atomShape();
   int C = d.C;
   size_t atoms = (size_t)sh.tokens * sh.dense, q1 = (size_t)sh.subsets * sh.queries, qRows = q1 * NS;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2t = gatherOf("batch.queriesToTokenAtoms");
   float* proj = scratch<float>("dec.proj", (size_t)sh.tokens * NS * C);
-  if (tokenActH) linear<half, float>(tokenActH, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
-  else linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+  if (!skipProj) {
+    if (tokenActH) linear<half, float>(tokenActH, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+    else linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+  }
   // broadcast to token atoms, gather to queries, add the skip and mask: one pass, nothing between
   float* act = scratch<float>("dec.act", qRows * C);
   // (the diffusion's tokens split: this rank's subsets and their halo only - ATOM_S0/S1)
@@ -6662,8 +7045,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // (...and on a Hopper card: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2
   // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
   static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
+  const bool b1Cap = b1Hybrid::ctx().active;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
-  const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && !b1Cap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
@@ -6684,50 +7068,130 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   ENC_AGG_LN = (ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
                 DT_LN_PLAN.scale == DT_PRE_GN) ? aggLnLaunch : nullptr;
   ENC_AGG_PROJ = (DIFF_HALF && !needTap) ? aggProjLaunch : nullptr;
-  encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
-  ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
-  if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
-  ATOM_S0 = ATOM_S1 = 0;
-  size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
-  float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
-  if (needTap) {
-    dtap("encoder.tokenAct", f.enc.tokenAct, rp);
-    copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
-  }
-  dtap("transformer.act", act, rp);
-  const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
-  DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
-  if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
-  else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
-  DT_DEFER_LAST = false;
-  DT_PHASE = 0; DT_FORK = false;
-  stage("d.transformer");
-  dtap("transformer.out", act, rows * perToken);
-  float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
-  half* actH = nullptr;
-  if (dec16) {
-    actH = scratch<half>("dn.actH", rows * perToken);
-    const DtLastRes lr = DT_LAST_RES;
-    if (lr.pending) {
-      if (lr.act16) {
-        auto kln = lr.actF16 ? addLnHalf768K<true, true, true> : addLnHalf768K<true, true, false>;
-        kln<<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.act16), lr.y, lr.g, lr.ld, lr.period, rows,
+  float* upd = nullptr;
+#if CUDART_VERSION >= 12040
+  if (b1Cap && capturingNow()) {
+    // B1-Hybrid: run Atom Encoder Blocks 0..2 unconditionally, then splice size=1 condFullH
+    // covering encoderAggrTail + diffusionTransformer<half> + addLnHalf768K + projectTokenFeaturesForBroadcast
+    // + b1CheckProjFiniteK, leaving atomDecoder (skipProj=true) unconditional.
+    EncAggrState encDefer{};
+    encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj, &encDefer);
+    stage("d.encoder");
+    cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
+    unsigned long long capId = 0;
+    cudaGraph_t capGraph = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    size_t numDeps = 0;
+#if CUDART_VERSION >= 13000
+    const cudaGraphEdgeData* edgeData = nullptr;
+    CK(cudaStreamGetCaptureInfo(STREAM, &capSt, &capId, &capGraph, &deps, &edgeData, &numDeps));
+#else
+    CK(cudaStreamGetCaptureInfo_v2(STREAM, &capSt, &capId, &capGraph, &deps, &numDeps));
+#endif
+    cudaGraphNodeParams npFull{};
+    npFull.type = cudaGraphNodeTypeConditional;
+    npFull.conditional.handle = b1Hybrid::ctx().condFullH;
+    npFull.conditional.type = cudaGraphCondTypeIf;
+    npFull.conditional.size = 1;
+    cudaGraphNode_t condNode = nullptr;
+#if CUDART_VERSION >= 13000
+    CK(cudaGraphAddNode(&condNode, capGraph, deps, edgeData, numDeps, &npFull));
+    CK(cudaStreamUpdateCaptureDependencies(STREAM, &condNode, nullptr, 1, cudaStreamSetCaptureDependencies));
+#else
+    CK(cudaGraphAddNode(&condNode, capGraph, deps, numDeps, &npFull));
+    CK(cudaStreamUpdateCaptureDependencies(STREAM, &condNode, 1, cudaStreamSetCaptureDependencies));
+#endif
+    cudaGraph_t fullGraph = npFull.conditional.phGraph_out[0];
+    SideStream& side = sideStream();
+    {
+      b1Hybrid::StreamSwap guard(side.s, side.h);
+      CK(cudaStreamBeginCaptureToGraph(STREAM, fullGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      encoderAggrTail(encDefer, f.enc);
+      ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
+      const size_t rows = (size_t)n * NS;
+      float* act = f.enc.tokenAct;
+      DT_LAST_RES = {}; DT_DEFER_LAST = true;
+      diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+      DT_DEFER_LAST = false; DT_PHASE = 0; DT_FORK = false;
+      half* actH = scratch<half>("dn.actH", rows * perToken);
+      const DtLastRes lr = DT_LAST_RES;
+      if (lr.pending) {
+        if (lr.act16) {
+          auto kln = lr.actF16 ? addLnHalf768K<true, true, true> : addLnHalf768K<true, true, false>;
+          kln<<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(
+              reinterpret_cast<const float*>(lr.act16), lr.y, lr.g, lr.ld, lr.period, rows,
+              W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        } else {
+          addLnHalf768K<true, false><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(
+              act, lr.y, lr.g, lr.ld, lr.period, rows,
+              W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        }
+      } else {
+        addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(
+            act, nullptr, nullptr, 0, 1, rows,
             W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
       }
-      else addLnHalf768K<true, false><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
-          W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+      DT_LAST_RES = {};
+      float* proj = scratch<float>("dec.proj", rows * (size_t)f.dec.C);
+      float* projCand = b1Hybrid::ctx().dProjCand;
+      linear<half, float>(actH, projCand, rows, f.dec.perToken, f.dec.C, "diffusion.decoder.projectTokenFeaturesForBroadcast");
+      const size_t sampleQuads = ((size_t)n * (size_t)f.dec.C) >> 2;
+      b1Hybrid::b1CommitProjK<0><<<blocks(sampleQuads * (size_t)NS), 256, 0, STREAM>>>(
+          reinterpret_cast<const float4*>(projCand), reinterpret_cast<float4*>(proj),
+          b1Hybrid::ctx().dState, sampleQuads, NS);
+      CK(cudaStreamEndCapture(STREAM, &fullGraph));
     }
-    else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
-        W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
-    DT_LAST_RES = {};
+    ATOM_S0 = ATOM_S1 = 0;
+    upd = atomDecoder(nullptr, f.enc, f.dec, nullptr, true);
+    ATOM_S0 = ATOM_S1 = 0;
   } else
-  layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
-  if (tok) {
-    const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
-    ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
+#endif
+  {
+    encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+    ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
+    if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
+    ATOM_S0 = ATOM_S1 = 0;
+    size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
+    float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
+    if (needTap) {
+      dtap("encoder.tokenAct", f.enc.tokenAct, rp);
+      copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
+    }
+    dtap("transformer.act", act, rp);
+    const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
+    DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
+    if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+    else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+    DT_DEFER_LAST = false;
+    DT_PHASE = 0; DT_FORK = false;
+    stage("d.transformer");
+    dtap("transformer.out", act, rows * perToken);
+    float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
+    half* actH = nullptr;
+    if (dec16) {
+      actH = scratch<half>("dn.actH", rows * perToken);
+      const DtLastRes lr = DT_LAST_RES;
+      if (lr.pending) {
+        if (lr.act16) {
+          auto kln = lr.actF16 ? addLnHalf768K<true, true, true> : addLnHalf768K<true, true, false>;
+          kln<<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.act16), lr.y, lr.g, lr.ld, lr.period, rows,
+              W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        }
+        else addLnHalf768K<true, false><<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+            W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+      }
+      else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
+          W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+      DT_LAST_RES = {};
+    } else
+    layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
+    if (tok) {
+      const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
+      ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
+    }
+    upd = atomDecoder(actn, f.enc, f.dec, actH);
+    ATOM_S0 = ATOM_S1 = 0;
   }
-  float* upd = atomDecoder(actn, f.enc, f.dec, actH);
-  ATOM_S0 = ATOM_S1 = 0;
   if (tok) {                     // every rank's tokens' atoms' updates
     mg::Shared& uS = mg::shared("sh.dn.upd", atoms * 3 * 4);
     int tlo, thi; sh::rowsOf(n, mg::RANK, tlo, thi); thi = std::min(thi, n);

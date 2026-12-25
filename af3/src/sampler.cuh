@@ -315,7 +315,7 @@ eulerCentroidStepK(float* __restrict__ x, const float* __restrict__ noisy, const
 //   - Pre-PDL: loads step-invariant lnScale/lnOffset/Wp + compacts active (q2tMask!=0) slots in SMEM (~42/128 active).
 //   - Post-PDL: 8 warps process ONLY active slots (~5 iters/warp, 128B coalesced float4 loads of act) -> sU[128][3],
 //     then warps 0..3 execute Euler update + centroid at 1 thread/slot (0 loops), followed by warp-parallel __ldcg reduction.
-template <bool BRIDGE = false>
+template <bool BRIDGE = false, bool B1_ON = false>
 __global__ void __launch_bounds__(256, 4)
 eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
                  const float* __restrict__ act, const float* __restrict__ qMask,
@@ -327,10 +327,13 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
                  int* __restrict__ dStepIdx, int* __restrict__ dDone, int* __restrict__ dDoneSample,
                  int steps, size_t atoms, size_t q1,
 #if CUDART_VERSION >= 12040
-                 cudaGraphConditionalHandle condH
+                 cudaGraphConditionalHandle condH,
 #else
-                 unsigned long long condH
+                 unsigned long long condH,
 #endif
+                 const int* __restrict__ b1IsHit = nullptr,
+                 const float* __restrict__ b1RAs32 = nullptr,
+                 const float* __restrict__ b1bAs32 = nullptr
 ) {
   __shared__ uint8_t sActSlot[128];
   __shared__ int sActQi[128];
@@ -339,6 +342,9 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
   __shared__ int sNAct;
   __shared__ float sRed[4][4];
   __shared__ int sIsLast;
+  __shared__ float sB1R[9];
+  __shared__ float sB1B[3];
+  __shared__ int sB1Hit;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int c0 = lane * 4;
@@ -399,6 +405,12 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
 
   PDL_WAIT();
 
+  if constexpr (B1_ON) {
+    if (tid == 0) sB1Hit = (b1IsHit != nullptr) ? b1IsHit[k] : 0;
+    if (tid < 9) sB1R[tid] = (b1RAs32 != nullptr) ? __ldg(b1RAs32 + (size_t)k * 9 + tid) : 0.f;
+    if (tid >= 9 && tid < 12) sB1B[tid - 9] = (b1bAs32 != nullptr) ? __ldg(b1bAs32 + (size_t)k * 3 + (tid - 9)) : 0.f;
+  }
+
   const int nAct = sNAct;
   for (int a = warp; a < nAct; a += 8) {
     const int qi = sActQi[a];
@@ -441,9 +453,26 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
       const float u0 = sU[tid][0], u1 = sU[tid][1], u2 = sU[tid][2];
       const float am = __ldg(predMask + i);
       const float n0 = __ldg(nsPtr + i * 3), n1 = __ldg(nsPtr + i * 3 + 1), n2 = __ldg(nsPtr + i * 3 + 2);
-      const float d0 = (skip * n0 + outS * u0) * am;
-      const float d1 = (skip * n1 + outS * u1) * am;
-      const float d2 = (skip * n2 + outS * u2) * am;
+      float d0, d1, d2;
+      if constexpr (B1_ON) {
+        if (sB1Hit) {
+          const float ru0 = fmaf(sB1R[0], u0, fmaf(sB1R[1], u1, sB1R[2] * u2));
+          const float ru1 = fmaf(sB1R[3], u0, fmaf(sB1R[4], u1, sB1R[5] * u2));
+          const float ru2 = fmaf(sB1R[6], u0, fmaf(sB1R[7], u1, sB1R[8] * u2));
+          const float oms = 1.f - skip;
+          d0 = fmaf(skip, n0, fmaf(outS, ru0, oms * sB1B[0])) * am;
+          d1 = fmaf(skip, n1, fmaf(outS, ru1, oms * sB1B[1])) * am;
+          d2 = fmaf(skip, n2, fmaf(outS, ru2, oms * sB1B[2])) * am;
+        } else {
+          d0 = (skip * n0 + outS * u0) * am;
+          d1 = (skip * n1 + outS * u1) * am;
+          d2 = (skip * n2 + outS * u2) * am;
+        }
+      } else {
+        d0 = (skip * n0 + outS * u0) * am;
+        d1 = (skip * n1 + outS * u1) * am;
+        d2 = (skip * n2 + outS * u2) * am;
+      }
       const float x0 = n0 + scale * (n0 - d0);
       const float x1 = n1 + scale * (n1 - d1);
       const float x2 = n2 + scale * (n2 - d2);
@@ -597,7 +626,7 @@ eulerConvertDenoiseStepK(float* __restrict__ x, const float* __restrict__ noisy,
 // Fused augmentNoiseK + stepPreCopyK (+ optional scalePositionsK) reading the current step index from device memory.
 __global__ void __launch_bounds__(256)
 augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
-                       const float* __restrict__ c, const float* __restrict__ rotBase,
+                       float* __restrict__ c, const float* __restrict__ rotBase,
                        const uint64_t* __restrict__ seeds, const StepScalar* __restrict__ stepTab,
                        int* __restrict__ dStepIdx, int ns, size_t atoms,
                        unsigned augPerSample, unsigned augBlocks,
@@ -640,6 +669,9 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
       if (threadIdx.x == 0) {
         const float invC = 1.f / (s3 + 1e-6f);
         sC[0] = s0 * invC; sC[1] = s1 * invC; sC[2] = s2 * invC;
+        if (blockIdx.x == (unsigned)(k * augPerSample)) {
+          c[k * 3] = sC[0]; c[k * 3 + 1] = sC[1]; c[k * 3 + 2] = sC[2];
+        }
       }
     }
   } else if (threadIdx.x == 0) {
@@ -1099,12 +1131,61 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // run first through a one-step loop that is launched before the long body is captured, so the capture of the long
       // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
+      const b1Hybrid::Cfg b1Cfg = b1Hybrid::readCfg();
+      static const bool stepFuseOuter = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
+      static const bool diffBndOuter = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
+      const Gather q2tOuter = gatherOf("batch.queriesToTokenAtoms");
+      const bool fuseStepOuter = stepFuseOuter && !splitTokens() && !STAGES && noiseParams != nullptr &&
+                                 !M.has("oracle.stages.stages.decoder.update") &&
+                                 !M.has("oracle.stages.stages.encoder.tokenAct") &&
+                                 !M.has("oracle.stages.stages.transformer.out") &&
+                                 (size_t)q2tOuter.count == atoms;
+      const bool b1Usable = b1Cfg.on && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            DIFF_HALF && ATOM_HALF && dec16On() && dfOpt->usePre && dfOpt->preG &&
+                            !splitTokens() && sh::DLO < 0 && mg::WORLD == 1 && fuseStepOuter && diffBndOuter &&
+                            !M.flag("diffusion.transformer.noResidual") && !ADA_RAW &&
+                            !M.flag("diffusion.decoder.blocks.0.diffusionNoResidual") && !dfOpt->dec.blocks.empty() &&
+                            dfOpt->dec.C == 128 && (int)M.meta("diffusion.perTokenChannels") == 768 &&
+                            ns >= 1 && ns <= 16;
+      size_t b1LiveAtoms = 0;
+      b1Hybrid::State* dB1State = nullptr;
+      double *dB1R64 = nullptr, *dB1b64 = nullptr;
+      float *dB1R32 = nullptr, *dB1b32 = nullptr, *dB1NoisyAnc = nullptr, *dB1ProjCand = nullptr;
+      if (b1Usable) {
+        sideStream();   // ensure side stream & cuBLAS handle exist before bodyGraph capture
+        for (size_t i = 0; i < atoms; ++i) if (mask[i] != 0.f) ++b1LiveAtoms;
+        dB1State = scratch<b1Hybrid::State>("b1.state", 1);
+        dB1R64 = scratch<double>("b1.RAs64", (size_t)ns * 9);
+        dB1b64 = scratch<double>("b1.bAs64", (size_t)ns * 3);
+        dB1R32 = scratch<float>("b1.RAs32", (size_t)ns * 9);
+        dB1b32 = scratch<float>("b1.bAs32", (size_t)ns * 3);
+        dB1NoisyAnc = scratch<float>("b1.noisyAnc", all3);
+        dB1ProjCand = scratch<float>("b1.decProjCand", fn * (size_t)ns * (size_t)dfOpt->dec.C);
+        CK(cudaMemsetAsync(dB1State, 0, sizeof(b1Hybrid::State), STREAM));
+        std::vector<double> hR64((size_t)ns * 9, 0.0), hb64((size_t)ns * 3, 0.0);
+        std::vector<float> hR32((size_t)ns * 9, 0.f), hb32((size_t)ns * 3, 0.f);
+        for (int k = 0; k < ns; ++k) {
+          hR64[k * 9 + 0] = hR64[k * 9 + 4] = hR64[k * 9 + 8] = 1.0;
+          hR32[k * 9 + 0] = hR32[k * 9 + 4] = hR32[k * 9 + 8] = 1.f;
+        }
+        CK(cudaMemcpyAsync(dB1R64, hR64.data(), hR64.size() * sizeof(double), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(dB1b64, hb64.data(), hb64.size() * sizeof(double), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(dB1R32, hR32.data(), hR32.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(dB1b32, hb32.data(), hb32.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      }
+      const double b1LiveDenom = (double)std::max<size_t>(b1LiveAtoms, 1);
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
       cudaGraph_t outer = nullptr;
       CK(cudaGraphCreate(&outer, 0));
       cudaGraphConditionalHandle condH{};
       CK(cudaGraphConditionalHandleCreate(&condH, outer, 1, cudaGraphCondAssignDefault));
+      std::vector<cudaGraphConditionalHandle> condFullHs;
+      if (b1Usable) {
+        condFullHs.resize((size_t)bodySteps);
+        for (int bs = 0; bs < bodySteps; ++bs)
+          CK(cudaGraphConditionalHandleCreate(&condFullHs[(size_t)bs], outer, 1, cudaGraphCondAssignDefault));
+      }
       cudaGraphNodeParams np{};
       np.type = cudaGraphNodeTypeConditional;
       np.conditional.handle = condH;
@@ -1161,21 +1242,53 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
       if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }
+      if (b1Usable) {
+        b1Hybrid::b1GateStepK<StepScalar, 0><<<1, 256, 0, STREAM>>>(
+            dNoisy, dB1NoisyAnc, dMask, dC, dRot, dfOpt->preSingle, dStepTab, dLoopState, fl90::pvOvfPtr(),
+            dB1State, dB1R64, dB1b64, dB1R32, dB1b32,
+            ns, atoms, b1LiveDenom, nS4, steps, b1Cfg.kMax, b1Cfg.epsX, b1Cfg.epsC,
+            condFullHs[(size_t)bodyStep]);
+        b1Hybrid::b1CoordPrepK<StepScalar, 0><<<blocks(atoms * (size_t)ns), 256, 0, STREAM>>>(
+            dNoisy, dB1NoisyAnc, dnScaled, dMask, predMask, dLevels, dStepTab, dLoopState,
+            dB1State, dB1R32, dB1b32, atoms, ns);
+        b1Hybrid::ctx() = { true, dB1State, dB1ProjCand, condFullHs[(size_t)bodyStep] };
+      }
       const float* dOut = denoiseCore(*dfOpt, dNoisy, tHats[1]);
+      if (b1Usable) b1Hybrid::ctx() = {};
       DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false;
       const DecFuseLnInfo fuseLn = DEC_FUSE_LN;
       DEC_FUSE_LN = DecFuseLnInfo{};
+      if (b1Usable && !(fuseStep && fuseLn.fused)) {
+        fprintf(stderr, "b1_hybrid: internal invariant violation: fuseLn.fused is false\n");
+        lfExit(1);
+      }
       if (fuseStep && fuseLn.fused) {
-        if (bridgeOn) {
-          pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+        if (b1Usable) {
+          if (bridgeOn) {
+            pdlLaunch(eulerMaskLnStepK<true, true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+                dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+                q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
+                noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH,
+                &dB1State->isHit[0], dB1R32, dB1b32);
+          } else {
+            pdlLaunch(eulerMaskLnStepK<false, true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+                dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
+                q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
+                noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH,
+                &dB1State->isHit[0], dB1R32, dB1b32);
+          }
+        } else if (bridgeOn) {
+          pdlLaunch(eulerMaskLnStepK<true, false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
               q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH,
+              (const int*)nullptr, (const float*)nullptr, (const float*)nullptr);
         } else {
-          pdlLaunch(eulerMaskLnStepK<false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
+          pdlLaunch(eulerMaskLnStepK<false, false>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
               dX, dNoisy, dOut, fuseLn.qMask, fuseLn.lnScale, fuseLn.lnOffset, fuseLn.Wp,
               q2t.idx, q2t.mask, predMask, dMask, dC, dPartial,
-              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH);
+              noiseParams, dStepTab, dLoopState, dLoopState + 1, dLoopState + 4, stopAt, atoms, q1, condH,
+              (const int*)nullptr, (const float*)nullptr, (const float*)nullptr);
         }
       } else if (fuseStep) {
         eulerConvertDenoiseStepK<<<ns, 1024, 0, STREAM>>>(
@@ -1201,6 +1314,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
       std::vector<float> positions = download(dX, all3);
+      if (b1Usable && b1Cfg.log) {
+        b1Hybrid::State hs{};
+        CK(cudaMemcpy(&hs, dB1State, sizeof(hs), cudaMemcpyDeviceToHost));
+        fprintf(stderr, "[b1_hybrid] n=%d atoms=%zu live=%zu ns=%d steps=%d kMax=%d epsX=%.4f epsC=%.4f postChurn=%d allHit=%d partial=%d fullMiss=%d nfClears=%d s0(hits=%d ref=%d firstAnc=%d lastHit=%d mask=%016llx_%016llx_%016llx_%016llx)\n",
+                dfOpt->n, atoms, b1LiveAtoms, ns, steps, b1Cfg.kMax, b1Cfg.epsX, b1Cfg.epsC,
+                hs.nPostChurn, hs.nAllHitSteps, hs.nPartialSteps, hs.nFullMissSteps, hs.nNonfiniteClears,
+                hs.nHits[0], hs.nRefreshes[0], hs.firstAnchorStep[0], hs.lastStepHit[0],
+                hs.hitMask[0][3], hs.hitMask[0][2], hs.hitMask[0][1], hs.hitMask[0][0]);
+      }
       // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
       if (headExec) CK(cudaGraphExecDestroy(headExec));
       return positions;

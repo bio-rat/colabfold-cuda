@@ -2807,9 +2807,82 @@ inline const Chirality& chirality(size_t atoms) {           // the inverted inde
   }
   return c;
 }
+// Deferred encoder aggregation tail so B1-Hybrid can place projectAtomFeaturesForAggr + aggregateGather
+// inside condFullH while keeping Atom Blocks 0..2 (producing o.skip / o.skip16) outside condFullH.
+struct EncAggrState {
+  std::string E;
+  AtomShape sh{};
+  Gather q2t{};
+  float* act = nullptr;
+  half* act16 = nullptr;
+  const float* snProj = nullptr;
+  size_t q1 = 0, qRows = 0;
+  int C = 0;
+  bool useAggr16 = false;
+  bool didAct16 = false;
+};
+
+inline void encoderAggrTail(const EncAggrState& ag, EncoderOut& o) {
+  const std::string& E = ag.E;
+  const AtomShape& sh = ag.sh;
+  const Gather& q2t = ag.q2t;
+  float* act = ag.act;
+  half* act16 = ag.act16;
+  const float* snProj = ag.snProj;
+  const size_t q1 = ag.q1, qRows = ag.qRows;
+  const int C = ag.C;
+  if (ag.useAggr16) {
+    half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
+    if (!ag.didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
+    if (!(ENC_AGG_PROJ && ENC_AGG_PROJ(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr")))
+      linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+    const size_t rows = (size_t)sh.tokens * NS;
+    o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
+    static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
+    static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
+    if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
+      const dim3 gridAg((unsigned)sh.tokens, (unsigned)NS);
+      __nv_bfloat16* out16 = nullptr;
+      if (ENC_ACT16_ARM) { out16 = scratch<__nv_bfloat16>("dt.act16", rows * o.perToken); ENC_ACT16 = out16; ENC_ACT16_N = rows * o.perToken; ENC_ACT16_IS_F16 = ENC_ACT16_F16_ARM; }
+      if (diffBndOn && ENC_AGG_LN && ENC_AGG_LN(gridAg, dim3((unsigned)(o.perToken >> 3)), projected, q2t.idx, q2t.mask,
+            Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16)) {
+      } else if (diffBndOn) {
+        auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
+        pdlLaunch(ka, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
+          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
+      } else {
+        auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
+        ka<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
+      }
+    } else {
+      aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+        Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+    }
+    return;
+  }
+  float* projected = scratch<float>("enc.aggr", qRows * o.perToken);
+  {
+    const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
+    const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, R = part ? (size_t)(ATOM_S1 - ATOM_S0) * sh.queries : qRows;
+    linear<float, float>(act + r0 * C, projected + r0 * o.perToken, R, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+  }
+  size_t rows = (size_t)sh.tokens * NS;
+  o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
+  if ((o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024) {
+    aggregateGatherK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
+  } else {
+    size_t aggrWork = (o.perToken & 3) == 0 ? rows * (o.perToken >> 2) : rows * o.perToken;
+    aggregateGatherK<<<blocks(aggrWork), 256, 0, STREAM>>>(projected, q2t.idx, q2t.mask,
+      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
+  }
+}
+
 // The encoder's per-step part: the activation from (scaled) positions, the blocks, the
 // per-token aggregation. Fills o.skip and o.tokenAct.
-inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr) {
+inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr,
+                        EncAggrState* deferAggr = nullptr) {
   AtomShape sh = atomShape();
   int C = o.C;
   size_t atoms = (size_t)sh.tokens * sh.dense, q1 = (size_t)sh.subsets * sh.queries, qRows = q1 * NS;
@@ -2945,54 +3018,9 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   }
   o.skip = didSkipAct32 ? nullptr : act;
   o.skip16 = (didAct16 && wantSkip16) ? act16 : nullptr;
-  if (useAggr16) {
-    half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
-    if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
-    if (!(ENC_AGG_PROJ && ENC_AGG_PROJ(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr")))
-      linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
-    const size_t rows = (size_t)sh.tokens * NS;
-    o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
-    static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
-    static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
-    if (stepFuse && (o.perToken & 7) == 0 && sh.dense <= 32 && (o.perToken >> 3) >= 32 && (o.perToken >> 3) <= 1024) {
-      const dim3 gridAg((unsigned)sh.tokens, (unsigned)NS);
-      __nv_bfloat16* out16 = nullptr;
-      if (ENC_ACT16_ARM) { out16 = scratch<__nv_bfloat16>("dt.act16", rows * o.perToken); ENC_ACT16 = out16; ENC_ACT16_N = rows * o.perToken; ENC_ACT16_IS_F16 = ENC_ACT16_F16_ARM; }
-      if (diffBndOn && ENC_AGG_LN && ENC_AGG_LN(gridAg, dim3((unsigned)(o.perToken >> 3)), projected, q2t.idx, q2t.mask,
-            Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16)) {
-      } else if (diffBndOn) {
-        auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
-        pdlLaunch(ka, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
-          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
-      } else {
-        auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
-        ka<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
-      }
-    } else {
-      aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-        Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
-    }
-    return;
-  }
-  float* projected = scratch<float>("enc.aggr", qRows * o.perToken);
-  {
-    const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
-    const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, R = part ? (size_t)(ATOM_S1 - ATOM_S0) * sh.queries : qRows;
-    linear<float, float>(act + r0 * C, projected + r0 * o.perToken, R, C, o.perToken, E + ".projectAtomFeaturesForAggr");
-  }
-  // the gather back to token atoms fused into the mean: the gathered tensor was atoms x 768 floats
-  // a sample, written and read again every step (96 MB at 261 tokens and five samples)
-  size_t rows = (size_t)sh.tokens * NS;
-  o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
-  if ((o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024) {
-    aggregateGatherK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
-  } else {
-    size_t aggrWork = (o.perToken & 3) == 0 ? rows * (o.perToken >> 2) : rows * o.perToken;
-    aggregateGatherK<<<blocks(aggrWork), 256, 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
-  }
+  EncAggrState ag{ E, sh, q2t, act, act16, snProj, q1, qRows, C, useAggr16, didAct16 };
+  if (deferAggr) { *deferAggr = ag; return; }
+  encoderAggrTail(ag, o);
 }
 inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix, const float* trunkSingle,
                               const float* trunkPair, const float* atomPositions) {
