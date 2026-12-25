@@ -2760,11 +2760,206 @@ adaLnNoResW32K(const half* __restrict__ act, const half* __restrict__ scale, con
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+template <int CHUNK, bool X8MIX>
+__device__ __forceinline__ void adalnE8Lb12EmitChunk(uint8_t* dstBase, uint4 a, uint32_t scBase, uint32_t invE8) {
+  constexpr int SC_OFF = CHUNK * 512;
+  constexpr int SH_OFF = SC_OFF + 1536;
+  constexpr int DST_OFF = CHUNK * 256;
+  if constexpr (X8MIX) {
+    asm volatile(
+      "{\n"
+      "  .reg .b32 c0, c1, c2, c3, h0, h1, h2, h3, iv;\n"
+      "  prmt.b32 iv, %5, %5, 0x1010;\n"
+      "  ld.shared.v4.b32 {c0,c1,c2,c3}, [%4+%6];\n"
+      "  ld.shared.v4.b32 {h0,h1,h2,h3}, [%4+%7];\n"
+      "  mul.rn.f16x2 c0, c0, iv; fma.rn.f16x2 %0, c0, %0, h0;\n"
+      "  mul.rn.f16x2 c1, c1, iv; fma.rn.f16x2 %1, c1, %1, h1;\n"
+      "  mul.rn.f16x2 c2, c2, iv; fma.rn.f16x2 %2, c2, %2, h2;\n"
+      "  mul.rn.f16x2 c3, c3, iv; fma.rn.f16x2 %3, c3, %3, h3;\n"
+      "}\n"
+      : "+r"(a.x), "+r"(a.y), "+r"(a.z), "+r"(a.w)
+      : "r"(scBase), "r"(invE8), "n"(SC_OFF), "n"(SH_OFF) : "memory");
+    asm volatile(
+      "{\n"
+      "  .reg .b32 s0, d0, s1, d1, t, w;\n"
+      "  add.rn.f16x2 s0, %0, %1; sub.rn.f16x2 d0, %0, %1;\n"
+      "  add.rn.f16x2 s1, %2, %3; sub.rn.f16x2 d1, %2, %3;\n"
+      "  add.rn.f16x2 %0, s0, s1; sub.rn.f16x2 %1, s0, s1;\n"
+      "  add.rn.f16x2 %2, d0, d1; sub.rn.f16x2 %3, d0, d1;\n"
+      "  prmt.b32 w, %0, %0, 0x1032; add.rn.f16x2 t, %0, w; sub.rn.f16x2 w, %0, w; prmt.b32 %0, t, w, 0x5410;\n"
+      "  prmt.b32 w, %1, %1, 0x1032; add.rn.f16x2 t, %1, w; sub.rn.f16x2 w, %1, w; prmt.b32 %1, t, w, 0x5410;\n"
+      "  prmt.b32 w, %2, %2, 0x1032; add.rn.f16x2 t, %2, w; sub.rn.f16x2 w, %2, w; prmt.b32 %2, t, w, 0x5410;\n"
+      "  prmt.b32 w, %3, %3, 0x1032; add.rn.f16x2 t, %3, w; sub.rn.f16x2 w, %3, w; prmt.b32 %3, t, w, 0x5410;\n"
+      "}\n"
+      : "+r"(a.x), "+r"(a.y), "+r"(a.z), "+r"(a.w) :: "memory");
+    asm volatile(
+      "{\n"
+      "  .reg .b32 e8v, p0, p1;\n"
+      "  .reg .b16 e0, e1;\n"
+      "  prmt.b32 e8v, %4, %4, 0x3232;\n"
+      "  mul.rn.f16x2 %0, %0, e8v; mul.rn.f16x2 %1, %1, e8v;\n"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 e0, %0; cvt.rn.satfinite.e4m3x2.f16x2 e1, %1;\n"
+      "  mov.b32 p0, {e0, e1};\n"
+      "  mul.rn.f16x2 %2, %2, e8v; mul.rn.f16x2 %3, %3, e8v;\n"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 e0, %2; cvt.rn.satfinite.e4m3x2.f16x2 e1, %3;\n"
+      "  mov.b32 p1, {e0, e1};\n"
+      "  st.global.v2.b32 [%5+%6], {p0, p1};\n"
+      "}\n"
+      : "+r"(a.x), "+r"(a.y), "+r"(a.z), "+r"(a.w)
+      : "r"(invE8), "l"(dstBase), "n"(DST_OFF) : "memory");
+  } else {
+    asm volatile(
+      "{\n"
+      "  .reg .b32 c0, c1, c2, c3, h0, h1, h2, h3, iv, e8v, p0, p1;\n"
+      "  .reg .b16 e0, e1;\n"
+      "  ld.shared.v4.b32 {c0,c1,c2,c3}, [%4+%7];\n"
+      "  ld.shared.v4.b32 {h0,h1,h2,h3}, [%4+%8];\n"
+      "  prmt.b32 iv,  %5, %5, 0x1010;\n"
+      "  prmt.b32 e8v, %5, %5, 0x3232;\n"
+      "  mul.rn.f16x2 c0, c0, iv; fma.rn.f16x2 c0, c0, %0, h0; mul.rn.f16x2 c0, c0, e8v;\n"
+      "  mul.rn.f16x2 c1, c1, iv; fma.rn.f16x2 c1, c1, %1, h1; mul.rn.f16x2 c1, c1, e8v;\n"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 e0, c0; cvt.rn.satfinite.e4m3x2.f16x2 e1, c1; mov.b32 p0, {e0, e1};\n"
+      "  mul.rn.f16x2 c2, c2, iv; fma.rn.f16x2 c2, c2, %2, h2; mul.rn.f16x2 c2, c2, e8v;\n"
+      "  mul.rn.f16x2 c3, c3, iv; fma.rn.f16x2 c3, c3, %3, h3; mul.rn.f16x2 c3, c3, e8v;\n"
+      "  cvt.rn.satfinite.e4m3x2.f16x2 e0, c2; cvt.rn.satfinite.e4m3x2.f16x2 e1, c3; mov.b32 p1, {e0, e1};\n"
+      "  st.global.v2.b32 [%6+%9], {p0, p1};\n"
+      "}\n"
+      : : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w),
+          "r"(scBase), "r"(invE8), "l"(dstBase),
+          "n"(SC_OFF), "n"(SH_OFF), "n"(DST_OFF) : "memory");
+  }
+}
+#endif
+
+// 1-wave Hopper E8 AdaLN (both X8MIX=true pre-QKVG and X8MIX=false pre-upSwiglu): REG:32 STACK:0 SHARED:4096 -> 12 CTAs/SM (1,584 >= 1,400) under MaxShared.
+// Packs (inv, |e8|) into one 32-bit half2 reg + in-place subMean + post-subMean index recompute & memory-ordered PTX chunks -> 100% bit-exact with adaLnNoResW32K<true,true,8>.
+template <int LB = 12, bool X8MIX = true>
+__global__ void __launch_bounds__(160, LB)
+adaLnNoResE8Lb12K(const half* __restrict__ act, const half* __restrict__ scale, const half* __restrict__ shift,
+                  int lds, half* __restrict__ out, int period, float e8, uint64_t aProp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  uint64_t aPol = 0;
+  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+  { const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
+    scale += dtOff.x; shift += dtOff.x; }
+  const __half2 h05 = __float2half2_rn(0.5f);
+  auto sigmU32 = [&](uint32_t raw) __attribute__((always_inline)) -> uint32_t {
+    __half2 hx = __hmul2(*reinterpret_cast<const __half2*>(&raw), h05);
+    uint32_t t;
+    asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(*reinterpret_cast<const uint32_t*>(&hx)));
+    __half2 r = __hfma2(h05, *reinterpret_cast<const __half2*>(&t), h05);
+    return *reinterpret_cast<const uint32_t*>(&r);
+  };
+  auto sigmU4 = [&](uint4 u) __attribute__((always_inline)) -> uint4 {
+    return make_uint4(sigmU32(u.x), sigmU32(u.y), sigmU32(u.z), sigmU32(u.w));
+  };
+  __shared__ uint4 sCond[2][3][32];
+  {
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c0 = lane * 8u;
+    const size_t token = (size_t)blockIdx.x;
+    if (warp == 0) {
+      sCond[0][0][lane] = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0)));
+      sCond[0][1][lane] = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 256)));
+      sCond[0][2][lane] = sigmU4(__ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + 512)));
+    } else if (warp == 1) {
+      sCond[1][0][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0));
+      sCond[1][1][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 256));
+      sCond[1][2][lane] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + 512));
+    }
+  }
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  auto ldAct = [&](const half* p16) __attribute__((always_inline)) -> uint4 {
+    uint4 u;
+    asm volatile("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;\n"
+                 : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(p16), "l"(aPol) : "memory");
+    return u;
+  };
+  uint4 a0, a1, a2;
+  {
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c0 = lane * 8u;
+    const unsigned base = (warp * (unsigned)period + (unsigned)blockIdx.x) * 768u + c0;
+    a0 = ldAct(act + base);
+    a1 = ldAct(act + base + 256);
+    a2 = ldAct(act + base + 512);
+  }
+  float s = 0.f, ss = 0.f;
+  auto accU4ExactLA = [&](uint4 a) __attribute__((always_inline)) -> void {
+    float accS, ss01, ss23;
+    {
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&a.y));
+      const float s1 = f1.x + f1.y, ss1 = fmaf(f1.x, f1.x, f1.y * f1.y);
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&a.x));
+      accS = (f0.x + f0.y) + s1;
+      ss01 = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, ss1));
+    }
+    {
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&a.z));
+      accS += (f2.x + f2.y);
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&a.w));
+      accS += (f3.x + f3.y);
+      const float ss3 = fmaf(f3.x, f3.x, f3.y * f3.y);
+      ss23 = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, ss3));
+    }
+    s  += accS;
+    ss += (ss01 + ss23);
+  };
+  accU4ExactLA(a0); accU4ExactLA(a1); accU4ExactLA(a2);
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) {
+    s  += __shfl_xor_sync(~0u, s, o);
+    ss += __shfl_xor_sync(~0u, ss, o);
+  }
+  const float mean = s * (1.f / 768.f);
+  const float inv = rsqrtf(fmaxf(ss * (1.f / 768.f) - mean * mean, 0.f) + 1e-5f * (1.f / 4096.f));
+  const __half2 meanH = __float2half2_rn(mean);
+  const uint32_t meanU = *reinterpret_cast<const uint32_t*>(&meanH);
+  asm volatile(
+    "sub.rn.f16x2 %0,  %0,  %12; sub.rn.f16x2 %1,  %1,  %12; sub.rn.f16x2 %2,  %2,  %12; sub.rn.f16x2 %3,  %3,  %12;\n"
+    "sub.rn.f16x2 %4,  %4,  %12; sub.rn.f16x2 %5,  %5,  %12; sub.rn.f16x2 %6,  %6,  %12; sub.rn.f16x2 %7,  %7,  %12;\n"
+    "sub.rn.f16x2 %8,  %8,  %12; sub.rn.f16x2 %9,  %9,  %12; sub.rn.f16x2 %10, %10, %12; sub.rn.f16x2 %11, %11, %12;\n"
+    : "+r"(a0.x), "+r"(a0.y), "+r"(a0.z), "+r"(a0.w),
+      "+r"(a1.x), "+r"(a1.y), "+r"(a1.z), "+r"(a1.w),
+      "+r"(a2.x), "+r"(a2.y), "+r"(a2.z), "+r"(a2.w)
+    : "r"(meanU) : "memory");
+  uint8_t* dst;
+  uint32_t sc0;
+  const uint32_t sCondBase = static_cast<uint32_t>(__cvta_generic_to_shared(&sCond[0][0][0]));
+  asm volatile(
+    "{\n"
+    "  .reg .u32 t, w, ln, c0, row, b;\n"
+    "  mov.u32 t, %%tid.x;\n"
+    "  shr.u32 w, t, 5;\n"
+    "  and.b32 ln, t, 31;\n"
+    "  shl.b32 c0, ln, 3;\n"
+    "  mov.u32 row, %%ctaid.x;\n"
+    "  mad.lo.u32 row, w, %3, row;\n"
+    "  mad.lo.u32 b, row, 768, c0;\n"
+    "  cvt.u64.u32 %0, b;\n"
+    "  add.u64 %0, %2, %0;\n"
+    "  shl.b32 ln, ln, 4;\n"
+    "  add.u32 %1, %4, ln;\n"
+    "}\n"
+    : "=l"(dst), "=r"(sc0)
+    : "l"(out), "r"(period), "r"(sCondBase) : "memory");
+  float absE8;
+  asm volatile("abs.f32 %0, %1;\n" : "=f"(absE8) : "f"(e8));
+  const __half2 invE8H = __floats2half2_rn(inv, absE8);
+  const uint32_t invE8U = *reinterpret_cast<const uint32_t*>(&invE8H);
+  adalnE8Lb12EmitChunk<0, X8MIX>(dst, a0, sc0, invE8U);
+  adalnE8Lb12EmitChunk<1, X8MIX>(dst, a1, sc0, invE8U);
+  adalnE8Lb12EmitChunk<2, X8MIX>(dst, a2, sc0, invE8U);
+#endif
+}
+
 template <bool E8>
 inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, const half* shift,
                              int lds, half* out, int period, float e8, uint64_t aProp) {
   static const int shEnv = getenv("AF3_FUSE_SHCOND") ? atoi(getenv("AF3_FUSE_SHCOND")) : 1;
   static const int lb11Env = getenv("AF3_FUSE_LB11") ? atoi(getenv("AF3_FUSE_LB11")) : 1;
+  static const int lb12E8Env = getenv("AF3_FUSE_LB12_E8") ? atoi(getenv("AF3_FUSE_LB12_E8")) : 1;
   const int sm = tri90::smCount();
   const int w7 = (period + 7 * sm - 1) / (7 * sm);
   const int w8 = (period + 8 * sm - 1) / (8 * sm);
@@ -2782,6 +2977,25 @@ inline void launchAdaLnNoRes(bool usePdl, const half* act, const half* scale, co
         else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8, aProp);
         return;
       }
+    }
+  } else if (lb12E8Env > 0 && hopperKernels()) {
+    const int w12 = (period + 12 * sm - 1) / (12 * sm);
+    if (lb12E8Env >= 2 || (shEnv >= 1 && w12 < w8)) {
+      const float e8s = adalnE8Mix(e8);
+      if (e8s < 0.f) {
+        auto ks = adaLnNoResE8Lb12K<12, true>;
+        static LF_TLS bool cSet12E8T = false;
+        if (!cSet12E8T) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet12E8T = true; }
+        if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8s, aProp);
+        else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8s, aProp);
+      } else {
+        auto ks = adaLnNoResE8Lb12K<12, false>;
+        static LF_TLS bool cSet12E8F = false;
+        if (!cSet12E8F) { cudaFuncSetAttribute(ks, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared); cSet12E8F = true; }
+        if (usePdl) pdlLaunch(ks, dim3((unsigned)period), dim3(160), 0, act, scale, shift, lds, out, period, e8s, aProp);
+        else        ks<<<(unsigned)period, 160, 0, STREAM>>>(act, scale, shift, lds, out, period, e8s, aProp);
+      }
+      return;
     }
   }
   const bool useSh = (shEnv >= 2) || (shEnv == 1 && w8 < w7);

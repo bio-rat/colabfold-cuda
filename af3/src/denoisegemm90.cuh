@@ -550,47 +550,97 @@ __device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const P& p
     dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&mx1)));
   }
 }
-// High-MLP FUSE_RES epilogue for FP8 3-WG 192-column ZeroY tile (168-reg cap).
-// Packs float acc[96] -> packed f16x2 yH0[24]+yH1[24] (48 regs) right after wgmma_wait<0>() (bit-identical),
-// eliminating C239's 16 B stack spill on <3,192,4,1536> (REG=148, STK=0; <3,192,4,768> REG=131, STK=0).
+// High-MLP FUSE_RES epilogue for FP8 3-WG 192/256-column ZeroY tiles (168-reg cap).
+// Packs float acc -> packed f16x2 yH0+yH1 right after wgmma_wait<0>() (bit-identical), halving accumulator
+// registers before global act/gate RMW. On BN=256 (168-reg cap), defers act/gate loads until after packing
+// to guarantee 0 B stack spills (REG=155..156, STK=0).
 template <int NW, int BN>
-__device__ __forceinline__ void dgFuseResFp8(const float* acc, const ZeroYP& p,
+__device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1, const ZeroYP& p,
                                              int m0, int n0, int wg, int wiw, int lane) {
-  static_assert(NW == 3 && BN == 192, "dgFuseResFp8 supports 3-WG BN=192");
+  static_assert(NW == 3 && (BN == 192 || BN == 256), "dgFuseResFp8 supports 3-WG BN=192 or 256");
   constexpr int MLP = 2, NG = BN / 32, NC = NG / MLP;
+  constexpr bool PRELOAD = (BN == 192);
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
   const float alpha = p.alpha;
   const bool ok0 = r0 < p.liveM, ok1 = r1 < p.liveM;
   uint64_t aPol = 0;
-  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
-  const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
-  half* act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
-  half* act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
-  const half* gate0 = ok0 ? gateBase + (size_t)dgFuseRowTok(r0, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
-  const half* gate1 = ok1 ? gateBase + (size_t)dgFuseRowTok(r1, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+  half* act0 = nullptr;
+  half* act1 = nullptr;
+  const half* gate0 = nullptr;
+  const half* gate1 = nullptr;
   uint4 pa[MLP], pg[MLP];
-  if (ok0) {
+  if constexpr (PRELOAD) {
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
+    const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
+    act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
+    act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
+    gate0 = ok0 ? gateBase + (size_t)dgFuseRowTok(r0, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+    gate1 = ok1 ? gateBase + (size_t)dgFuseRowTok(r1, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+    if (ok0) {
 #pragma unroll
-    for (int k = 0; k < MLP; ++k) {
-      pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
-      pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
+      for (int k = 0; k < MLP; ++k) {
+        pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
+        pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
+      }
     }
   }
   wgmma_wait<0>();
   uint32_t yH0[NG * 4];
   uint32_t yH1[NG * 4];
+  if constexpr (BN == 256) {
 #pragma unroll
-  for (int gg = 0; gg < NG; ++gg) {
-    const int b = gg * 16;
-    yH0[gg*4+0] = pack_h2(acc[b+0]  * alpha, acc[b+1]  * alpha);
-    yH0[gg*4+1] = pack_h2(acc[b+4]  * alpha, acc[b+5]  * alpha);
-    yH0[gg*4+2] = pack_h2(acc[b+8]  * alpha, acc[b+9]  * alpha);
-    yH0[gg*4+3] = pack_h2(acc[b+12] * alpha, acc[b+13] * alpha);
-    yH1[gg*4+0] = pack_h2(acc[b+2]  * alpha, acc[b+3]  * alpha);
-    yH1[gg*4+1] = pack_h2(acc[b+6]  * alpha, acc[b+7]  * alpha);
-    yH1[gg*4+2] = pack_h2(acc[b+10] * alpha, acc[b+11] * alpha);
-    yH1[gg*4+3] = pack_h2(acc[b+14] * alpha, acc[b+15] * alpha);
+    for (int gg = 0; gg < 4; ++gg) {
+      const int b = gg * 16;
+      yH0[gg*4+0] = pack_h2(acc[b+0]  * alpha, acc[b+1]  * alpha);
+      yH0[gg*4+1] = pack_h2(acc[b+4]  * alpha, acc[b+5]  * alpha);
+      yH0[gg*4+2] = pack_h2(acc[b+8]  * alpha, acc[b+9]  * alpha);
+      yH0[gg*4+3] = pack_h2(acc[b+12] * alpha, acc[b+13] * alpha);
+      yH1[gg*4+0] = pack_h2(acc[b+2]  * alpha, acc[b+3]  * alpha);
+      yH1[gg*4+1] = pack_h2(acc[b+6]  * alpha, acc[b+7]  * alpha);
+      yH1[gg*4+2] = pack_h2(acc[b+10] * alpha, acc[b+11] * alpha);
+      yH1[gg*4+3] = pack_h2(acc[b+14] * alpha, acc[b+15] * alpha);
+    }
+#pragma unroll
+    for (int gg = 0; gg < 4; ++gg) {
+      const int b = gg * 16, g2 = gg + 4;
+      yH0[g2*4+0] = pack_h2(acc1[b+0]  * alpha, acc1[b+1]  * alpha);
+      yH0[g2*4+1] = pack_h2(acc1[b+4]  * alpha, acc1[b+5]  * alpha);
+      yH0[g2*4+2] = pack_h2(acc1[b+8]  * alpha, acc1[b+9]  * alpha);
+      yH0[g2*4+3] = pack_h2(acc1[b+12] * alpha, acc1[b+13] * alpha);
+      yH1[g2*4+0] = pack_h2(acc1[b+2]  * alpha, acc1[b+3]  * alpha);
+      yH1[g2*4+1] = pack_h2(acc1[b+6]  * alpha, acc1[b+7]  * alpha);
+      yH1[g2*4+2] = pack_h2(acc1[b+10] * alpha, acc1[b+11] * alpha);
+      yH1[g2*4+3] = pack_h2(acc1[b+14] * alpha, acc1[b+15] * alpha);
+    }
+  } else {
+#pragma unroll
+    for (int gg = 0; gg < NG; ++gg) {
+      const int b = gg * 16;
+      yH0[gg*4+0] = pack_h2(acc[b+0]  * alpha, acc[b+1]  * alpha);
+      yH0[gg*4+1] = pack_h2(acc[b+4]  * alpha, acc[b+5]  * alpha);
+      yH0[gg*4+2] = pack_h2(acc[b+8]  * alpha, acc[b+9]  * alpha);
+      yH0[gg*4+3] = pack_h2(acc[b+12] * alpha, acc[b+13] * alpha);
+      yH1[gg*4+0] = pack_h2(acc[b+2]  * alpha, acc[b+3]  * alpha);
+      yH1[gg*4+1] = pack_h2(acc[b+6]  * alpha, acc[b+7]  * alpha);
+      yH1[gg*4+2] = pack_h2(acc[b+10] * alpha, acc[b+11] * alpha);
+      yH1[gg*4+3] = pack_h2(acc[b+14] * alpha, acc[b+15] * alpha);
+    }
+  }
+  if constexpr (!PRELOAD) {
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(p.aProp));
+    const half* gateBase = p.gate + (p.dtOff ? p.dtOff[1] : 0ull);
+    act0 = ok0 ? p.act + (size_t)r0 * 768 + n0 + tig * 8 : nullptr;
+    act1 = ok1 ? p.act + (size_t)r1 * 768 + n0 + tig * 8 : nullptr;
+    gate0 = ok0 ? gateBase + (size_t)dgFuseRowTok(r0, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+    gate1 = ok1 ? gateBase + (size_t)dgFuseRowTok(r1, p.period) * (unsigned)p.ldg + n0 + tig * 8 : nullptr;
+    if (ok0) {
+#pragma unroll
+      for (int k = 0; k < MLP; ++k) {
+        pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
+        pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
+      }
+    }
   }
   const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
   if (ok0) {
@@ -4991,9 +5041,9 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
   if constexpr (FUSE_RES) {
-    static_assert(!FUSE_RES || (NW == 3 && BN == 192),
-                  "fp8ZeroYTileK FUSE_RES requires 3-WG 192-column tile");
-    dgFuseResFp8<NW, BN>(acc, p, m0, n0, wg, wiw, lane);
+    static_assert(!FUSE_RES || (NW == 3 && (BN == 192 || BN == 256)),
+                  "fp8ZeroYTileK FUSE_RES requires 3-WG 192/256-column tile");
+    dgFuseResFp8<NW, BN>(acc, acc1, p, m0, n0, wg, wiw, lane);
     if constexpr (LATE) { PDL_WAIT(); }
     return;
   }
@@ -6412,13 +6462,17 @@ inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* ou
   if (((M + 191) / 192) * 8 <= sms) return false;
   if (((M + 127) / 128) * 4 <= sms) return false;
   if (((M + 127) / 128) * 3 <= sms) return false;
-  static const int mask = getenv("AF3_FUSE_ZY_MASK8") ? (int)strtol(getenv("AF3_FUSE_ZY_MASK8"), nullptr, 0) : 0x20;
+  static const int mask = getenv("AF3_FUSE_ZY_MASK8") ? (int)strtol(getenv("AF3_FUSE_ZY_MASK8"), nullptr, 0) : 0xA0;
+  static const int z8_4192 = getenv("AF3_ZY8_4X192") ? atoi(getenv("AF3_ZY8_4X192")) : -1;
   if (((M + 191) / 192) * 4 <= sms) {
     if (!(mask & 0x20)) return false;
     launchFp8ZeroYTileFuseRes<3, 192, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
     return true;
   }
-  return false;
+  if (z8_4192 > 0 && ((M + 255) / 256) * 4 <= sms) return false;
+  if (!(mask & 0x80)) return false;
+  launchFp8ZeroYTileFuseRes<3, 256, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+  return true;
 }
 inline bool runFp8OutZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, const FuseResP& fr) {
   return runFp8ZyFuseRes<768>(x8, w8Perm32, out, M, alpha, fr);
