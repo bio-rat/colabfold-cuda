@@ -6125,16 +6125,467 @@ mixWRes144K(const __grid_constant__ MixWResP p) {
 #endif
 }
 
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int SD> __device__ __forceinline__ void stepFp8_192(float (&acc)[96], uint32_t a0, uint32_t b0) {
+  wgmma_fence();
+  const uint64_t da = desc_sw128(a0), db = desc_sw128(b0);
+  wgmma_fp8_n192<SD>(acc, da,        db);
+  wgmma_fp8_n192<1> (acc, da + 2ull, db + 2ull);
+  wgmma_fp8_n192<1> (acc, da + 4ull, db + 4ull);
+  wgmma_fp8_n192<1> (acc, da + 6ull, db + 6ull);
+  wgmma_commit();
+}
+#endif
+
+// Weight-resident persistent FP8 QKV+G+VT kernel (BM=192, BW=192, ST_X=2, K=768, 16 cols, #867 K-mix transparent).
+// 144 KiB resident W (loaded once pre-PDL_WAIT) + 48 KiB ST_X=2 X ring + 32 KiB double-buffered sOut + 256 B mbars = 229,632 B.
+// Matches stock mixTile192PersistK's exact 192-row + 96-row V^T half-pair wave count (0 extra waves at L=200..1400).
+struct MixWRes192P {
+  CUtensorMap tmX8, tmW8, tmWv8;
+  CUtensorMap tmQk8_64, tmG8_64;
+  uint8_t* vt;
+  uint8_t* qk8;
+  const float* qBias;
+  uint8_t* g8;
+  float alphaBlk[4];
+  float alphaVt;
+  float qkS;
+  int M, krows, ntok, nT64, samples, nGRows, nHalfPerSmp, nHalfTot, nVtRows, vtCont, rWg, rWvt;
+};
+
+template <int BM = 192>
+__global__ void __launch_bounds__(512, 1)
+mixWRes192K(const __grid_constant__ MixWRes192P p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(BM == 192, "mixWRes192K BM=192");
+  constexpr int BW = 192, ST_X = 2;
+  constexpr int WB = 192 * 128, XB = 192 * 128; // 24 KiB, 24 KiB
+  constexpr int W_TOTAL = 6 * WB;               // 144 KiB
+  constexpr int X_TOTAL = ST_X * XB;            // 48 KiB
+  constexpr int OUT_TOTAL = 32768;              // 32 KiB (2x16 KiB qk8 double-buf; 3x8 KiB = 24 KiB g8 double-buf)
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sm + W_TOTAL;
+  uint8_t* sOut = sX + X_TOTAL;
+  uint64_t* wFull = reinterpret_cast<uint64_t*>(sOut + OUT_TOTAL);
+  uint64_t* xFull = wFull + 6;
+  uint64_t* xEmpty = xFull + ST_X;
+
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, q = lane & 3;
+  const int bid = (int)blockIdx.x;
+  const int nQ = 8 * p.rWg, nQG = 12 * p.rWg;
+  const bool isQk8 = (bid < nQ);
+  const bool isVt  = (bid >= nQG);
+  int col, rBase, rW;
+  if (isQk8) {
+    col = bid / p.rWg; rBase = bid - col * p.rWg; rW = p.rWg;
+  } else if (!isVt) {
+    const int gb = bid - nQ;
+    const int gc = gb / p.rWg;
+    col = 12 + gc; rBase = gb - gc * p.rWg; rW = p.rWg;
+  } else {
+    const int vb = bid - nQG;
+    const int vc = vb / p.rWvt;
+    col = 8 + vc; rBase = vb - vc * p.rWvt; rW = p.rWvt;
+  }
+  const int n0 = col * BW;
+  const int wRow = isVt ? ((col - 8) * BW) : n0;
+  const CUtensorMap* tmW = isVt ? &p.tmWv8 : &p.tmW8;
+  const bool vtCont = (p.vtCont & 1) != 0;
+  const int rLimit = isVt ? p.nVtRows : p.nGRows;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX8), "l"(tmW));
+#pragma unroll
+    for (int ch = 0; ch < 6; ++ch) mbar_init(wFull + ch, 1);
+#pragma unroll
+    for (int s = 0; s < ST_X; ++s) { mbar_init(xFull + s, 1); mbar_init(xEmpty + s, 3); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (tid != 384) return;
+    if (rBase < rLimit) {
+#pragma unroll
+      for (int ch = 0; ch < 6; ++ch) {
+        mbar_expect(wFull + ch, WB);
+        tma_load_2d(sW + ch * WB, tmW, wFull + ch, ch * 128, wRow);
+      }
+    }
+    PDL_WAIT(); PDL_TRIGGER();
+    // ST_X=2 over 6 K-chunks flips each slot 3 times (ODD) per rTile: track running u across persistent rTiles.
+    uint32_t u = 0u;
+    for (int rTile = rBase; rTile < rLimit; rTile += rW) {
+      int rLo, rHi;
+      if (isVt && !vtCont) {
+        const int h0 = 2 * rTile, h1 = h0 + 1;
+        const int s0 = h0 / p.nHalfPerSmp, t0 = (h0 - s0 * p.nHalfPerSmp) * 96;
+        rLo = s0 * p.ntok + t0;
+        if (h1 < p.nHalfTot) {
+          const int s1 = h1 / p.nHalfPerSmp, t1 = (h1 - s1 * p.nHalfPerSmp) * 96;
+          rHi = s1 * p.ntok + t1;
+        } else {
+          rHi = 0;
+        }
+      } else {
+        rLo = rTile * BM;
+        rHi = rLo + 96;
+      }
+#pragma unroll
+      for (int ch = 0; ch < 6; ++ch, ++u) {
+        const int s = ch & 1;
+        if (u >= 2u) mbar_wait(xEmpty + s, ((u >> 1) - 1u) & 1u);
+        mbar_expect(xFull + s, XB);
+        tma_load_2d(sX + s * XB,           &p.tmX8, xFull + s, ch * 128, rLo);
+        tma_load_2d(sX + s * XB + 96 * 128, &p.tmX8, xFull + s, ch * 128, rHi);
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  const uint32_t sW_u = smem_u32(sW) + (uint32_t)(wg * 64 * 128);
+  const uint32_t sX_u = smem_u32(sX);
+  uint8_t* sOutBase = sOut + wg * 8192;
+  auto wgSync = [&]() __attribute__((always_inline)) {
+    if (wg == 0)      asm volatile("barrier.cta.sync 1, 128;\n" ::: "memory");
+    else if (wg == 1) asm volatile("barrier.cta.sync 2, 128;\n" ::: "memory");
+    else              asm volatile("barrier.cta.sync 3, 128;\n" ::: "memory");
+  };
+  auto consSync = [&]() __attribute__((always_inline)) { asm volatile("barrier.cta.sync 4, 384;\n" ::: "memory"); };
+
+  const int base32 = wg * 64 + (wiw & ~1) * 16;
+  const int b4 = wiw & 1;
+  const int ch0 = base32 + (g >> 1) * 8 + b4 * 4;
+  const int nA = n0 + ch0 + (g & 1), nB = nA + 2;
+  const float alQk = (n0 < 768 ? p.alphaBlk[0] : p.alphaBlk[1]) * p.qkS;
+  const float qbA = (isQk8 && n0 < 768 && p.qBias) ? __fmul_rn(__ldg(p.qBias + nA), p.qkS) : 0.f;
+  const float qbB = (isQk8 && n0 < 768 && p.qBias) ? __fmul_rn(__ldg(p.qBias + nB), p.qkS) : 0.f;
+  const float ahG = 0.5f * p.alphaBlk[3];
+  const float alVt = p.alphaVt;
+  bool firstTile = true;
+  bool hasPendingStore = false;
+  uint32_t u = 0u;
+
+  for (int rTile = rBase; rTile < rLimit; rTile += rW) {
+    const int m0 = rTile * BM;
+    float acc[96];
+    if (firstTile) mbar_wait(wFull + 0, 0u);
+    mbar_wait(xFull + 0, (u >> 1) & 1u); ++u;
+    stepFp8_192<0>(acc, sW_u, sX_u);
+#pragma unroll
+    for (int ch = 1; ch < 6; ++ch, ++u) {
+      if (firstTile) mbar_wait(wFull + ch, 0u);
+      const int s = ch & 1;
+      const int prev = s ^ 1;
+      mbar_wait(xFull + s, (u >> 1) & 1u);
+      stepFp8_192<1>(acc, sW_u + (uint32_t)(ch * WB), sX_u + (uint32_t)(s * XB));
+      wgmma_wait<1>();
+      if (wiw == 0 && lane == 0) mbar_arrive(xEmpty + prev);
+    }
+    wgmma_wait<0>();
+    if (wiw == 0 && lane == 0) mbar_arrive(xEmpty + 1);
+    firstTile = false;
+
+    if (isVt) {
+      const int chn = (col - 8) * BW + wg * 64 + wiw * 16;
+      const int head = chn / 48, d8 = (chn - head * 48) >> 3;
+      if (vtCont) {
+        const size_t headStride = (size_t)p.nT64 * 3072;
+        uint8_t* vtBase = p.vt + (size_t)head * headStride + (size_t)lane * 4;
+        int smp0 = m0 / p.ntok, t0 = m0 - smp0 * p.ntok;
+#pragma unroll
+        for (int Gg = 0; Gg < 12; ++Gg) {
+          if (m0 + 16 * Gg < p.krows) {
+            const int g0 = 2 * Gg;
+            const uint32_t w0 = dg90_cvt_e4m3x2(acc[4 * g0] * alVt, acc[4 * g0 + 1] * alVt)
+                              | (dg90_cvt_e4m3x2(acc[4 * (g0 + 1)] * alVt, acc[4 * (g0 + 1) + 1] * alVt) << 16);
+            const uint32_t w1 = dg90_cvt_e4m3x2(acc[4 * g0 + 2] * alVt, acc[4 * g0 + 3] * alVt)
+                              | (dg90_cvt_e4m3x2(acc[4 * (g0 + 1) + 2] * alVt, acc[4 * (g0 + 1) + 3] * alVt) << 16);
+            uint8_t* dst = vtBase + (size_t)(smp0 * 16) * headStride + (size_t)(t0 >> 6) * 3072 + ((t0 >> 4) & 3) * 128;
+            *reinterpret_cast<uint32_t*>(dst + d8 * 512) = w0;
+            *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = w1;
+            if (t0 + 16 >= p.ntok && !(t0 & 16)) {
+              *reinterpret_cast<uint32_t*>(dst + 128 + d8 * 512) = 0u;
+              *reinterpret_cast<uint32_t*>(dst + 128 + (d8 + 1) * 512) = 0u;
+            }
+          }
+          t0 += 16;
+          if (t0 >= p.ntok) { t0 -= p.ntok; ++smp0; }
+        }
+      } else {
+        const size_t headStride = (size_t)p.nT64 * 3072;
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          const int hIdx = 2 * rTile + hf;
+          if (hIdx < p.nHalfTot) {
+            const int vtSmp = hIdx / p.nHalfPerSmp;
+            const int vtT0 = (hIdx - vtSmp * p.nHalfPerSmp) * 96;
+            uint8_t* hb = p.vt + (size_t)(vtSmp * 16 + head) * headStride + (size_t)lane * 4;
+#pragma unroll
+            for (int Gh = 0; Gh < 6; ++Gh) {
+              const int tg = vtT0 + 16 * Gh;
+              if (tg < p.ntok) {
+                const int g0 = 2 * (hf * 6 + Gh);
+                uint32_t w0 = dg90_cvt_e4m3x2(acc[4 * g0] * alVt, acc[4 * g0 + 1] * alVt)
+                            | (dg90_cvt_e4m3x2(acc[4 * (g0 + 1)] * alVt, acc[4 * (g0 + 1) + 1] * alVt) << 16);
+                uint32_t w1 = dg90_cvt_e4m3x2(acc[4 * g0 + 2] * alVt, acc[4 * g0 + 3] * alVt)
+                            | (dg90_cvt_e4m3x2(acc[4 * (g0 + 1) + 2] * alVt, acc[4 * (g0 + 1) + 3] * alVt) << 16);
+                const int ta = tg + 2 * q;
+                if (ta + 9 >= p.ntok) {
+                  const uint32_t mk = (ta < p.ntok ? 0xffu : 0u) | (ta + 1 < p.ntok ? 0xff00u : 0u)
+                                    | (ta + 8 < p.ntok ? 0xff0000u : 0u);
+                  w0 &= mk; w1 &= mk;
+                }
+                uint8_t* dst = hb + (size_t)(tg >> 6) * 3072 + ((tg >> 4) & 3) * 128;
+                *reinterpret_cast<uint32_t*>(dst + d8 * 512) = w0;
+                *reinterpret_cast<uint32_t*>(dst + (d8 + 1) * 512) = w1;
+                if (tg + 16 >= p.ntok && !(tg & 16)) {
+                  *reinterpret_cast<uint32_t*>(dst + 128 + d8 * 512) = 0u;
+                  *reinterpret_cast<uint32_t*>(dst + 128 + (d8 + 1) * 512) = 0u;
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isQk8) {
+      const int lh = ch0 / 48, d4 = ch0 - lh * 48;
+      const int slab = lh >> 1;
+      const int chunk = ((lh & 1) << 2) + (d4 >> 4);
+      const int rowOff = 2 * q + (g & 1);
+      const int wordOff = d4 & 12;
+      const uint32_t swCol = (uint32_t)(((chunk ^ rowOff) << 4) + wordOff);
+      const int colOff = (n0 >= 768 ? 1024 : 0) + (((n0 >= 768 ? (n0 - 768) : n0) / 192) * 4) * 64;
+      auto writeQk8Block = [&](int rb, uint8_t* sBlock) {
+        const int gStart = rb * 8;
+        uint8_t* sSlab = sBlock + slab * 8192;
+#pragma unroll
+        for (int gi = 0; gi < 8; ++gi) {
+          const int g0 = gStart + gi;
+          const uint32_t eA = dg90_cvt_e4m3x2(__fmaf_rn(acc[4 * g0 + 0], alQk, qbA), __fmaf_rn(acc[4 * g0 + 1], alQk, qbA));
+          const uint32_t eB = dg90_cvt_e4m3x2(__fmaf_rn(acc[4 * g0 + 2], alQk, qbB), __fmaf_rn(acc[4 * g0 + 3], alQk, qbB));
+          const uint32_t p32 = eA | (eB << 16);
+          const uint32_t p1 = __shfl_xor_sync(~0u, p32, 4);
+          const uint32_t out32 = (g & 1) ? __byte_perm(p1, p32, 0x7351) : __byte_perm(p32, p1, 0x6240);
+          *reinterpret_cast<uint32_t*>(sSlab + (8 * gi + rowOff) * 128 + swCol) = out32;
+        }
+        if (wg == 0) {
+          const int zSlab = wiw >> 1, zChunk = ((wiw & 1) << 2) + 3;
+          uint8_t* zs = sBlock + zSlab * 8192;
+          for (int r = lane; r < 64; r += 32)
+            *reinterpret_cast<uint4*>(zs + r * 128 + ((zChunk ^ (r & 7)) << 4)) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      };
+      if (hasPendingStore) {
+        if (wg == 0 && wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        consSync();
+      }
+      writeQk8Block(0, sOut);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      consSync();
+      if (wg == 0 && wiw == 0 && lane == 0) {
+        tma_store_2d(&p.tmQk8_64, sOut,        colOff,       m0);
+        tma_store_2d(&p.tmQk8_64, sOut + 8192, colOff + 128, m0);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      writeQk8Block(1, sOut + 16384);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      consSync();
+      if (wg == 0 && wiw == 0 && lane == 0) {
+        tma_store_2d(&p.tmQk8_64, sOut + 16384, colOff,       m0 + 64);
+        tma_store_2d(&p.tmQk8_64, sOut + 24576, colOff + 128, m0 + 64);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+      }
+      consSync();
+      writeQk8Block(2, sOut);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      consSync();
+      if (wg == 0 && wiw == 0 && lane == 0) {
+        tma_store_2d(&p.tmQk8_64, sOut,        colOff,       m0 + 128);
+        tma_store_2d(&p.tmQk8_64, sOut + 8192, colOff + 128, m0 + 128);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      hasPendingStore = true;
+      continue;
+    }
+
+    // isG8 (col 12..15): #815 exact 1-FMA tanh.approx.f16x2 uint8 sigmoid, per-WG double-buffered 64x64 (2x4 KiB) TMA stores.
+    {
+      constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
+      auto enc2 = [&](float x0, float x1) __attribute__((always_inline)) -> uint32_t {
+        uint32_t h = pack_h2(x0 * ahG, x1 * ahG), th, sv, u;
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
+        asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
+        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
+        return u;
+      };
+      const int rowOff = 2 * q + (g & 1);
+      const int localGOff = (wiw & ~1) * 16 + (g >> 1) * 8 + b4 * 4;
+      const int gCol = (col - 12) * BW + wg * 64;
+      auto packG8Block = [&](int rb, uint8_t* sBuf) {
+        const int gStart = rb * 8;
+#pragma unroll
+        for (int gi = 0; gi < 8; ++gi) {
+          const int g0 = gStart + gi;
+          const uint32_t uA = enc2(acc[4 * g0 + 0], acc[4 * g0 + 1]);
+          const uint32_t uB = enc2(acc[4 * g0 + 2], acc[4 * g0 + 3]);
+          uint32_t p32;
+          asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(p32) : "r"(uA), "r"(uB));
+          const uint32_t p1 = __shfl_xor_sync(~0u, p32, 4);
+          const uint32_t out32 = (g & 1) ? __byte_perm(p1, p32, 0x7351) : __byte_perm(p32, p1, 0x6240);
+          *reinterpret_cast<uint32_t*>(sBuf + (8 * gi + rowOff) * 64 + localGOff) = out32;
+        }
+      };
+      if (hasPendingStore) {
+        if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        wgSync();
+      }
+      packG8Block(0, sOutBase);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      wgSync();
+      if (wiw == 0 && lane == 0) {
+        tma_store_2d(&p.tmG8_64, sOutBase, gCol, m0);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      packG8Block(1, sOutBase + 4096);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      wgSync();
+      if (wiw == 0 && lane == 0) {
+        tma_store_2d(&p.tmG8_64, sOutBase + 4096, gCol, m0 + 64);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+      }
+      wgSync();
+      packG8Block(2, sOutBase);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      wgSync();
+      if (wiw == 0 && lane == 0) {
+        tma_store_2d(&p.tmG8_64, sOutBase, gCol, m0 + 128);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+      hasPendingStore = true;
+    }
+  }
+  if (hasPendingStore) {
+    if (isQk8) {
+      if (wg == 0 && wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+    } else if (!isVt) {
+      if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+    }
+  }
+#endif
+}
+
+inline bool launchMixWRes192(const uint8_t* x8, int xRows, const uint8_t* w8, int n8,
+                              const float* alpha8, int blkN, int M, int K,
+                              const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
+                              uint8_t* qk8, const float* qBias, float qkS, uint8_t* g8, int mode) {
+  if (mode == 0 || K != 768 || n8 != 3072 || blkN != 768 || heads != 16 || !perm32On()) return false;
+  if (!qk8 || !g8 || !wv8 || !vt || M <= 0 || xRows <= 0 || samples <= 0 || ntok < 96) return false;
+  if ((((uintptr_t)qk8 | (uintptr_t)g8 | (uintptr_t)x8 | (uintptr_t)w8 | (uintptr_t)wv8) & 15) != 0) return false;
+  const int sms = smCount();
+  if (sms < 112) return false;
+  const bool vtCont = (ntok % 16) == 0;
+  const int krows = samples * ntok;
+  const int nGRows = (M + 191) / 192;
+  const int nHalfPerSmp = (ntok + 95) / 96;
+  const int nHalfTot = samples * nHalfPerSmp;
+  const int nVtRows = vtCont ? ((krows + 191) / 192) : ((nHalfTot + 1) / 2);
+  if (nGRows <= 0 || nVtRows <= 0) return false;
+  const int stockTotal192 = 12 * nGRows + 4 * nVtRows;
+  const int stockWaves = (stockTotal192 + sms - 1) / sms;
+  const int stockRem192 = stockTotal192 % sms;
+  const bool is144Bubble = (M >= 4200 && M <= 5600 && stockRem192 > 0 && stockRem192 <= 64);
+  if (mode < 0 && (is144Bubble || nGRows < 16)) return false;
+  int rWg = 0, rWvt = 0, peakSel = 0x7fffffff;
+  if (mode == 1) {
+    const int maxRows = (nVtRows > nGRows) ? nVtRows : nGRows;
+    const int rMax = sms / 16;
+    const int rounds = (maxRows + rMax - 1) / rMax;
+    const int rU = (maxRows + rounds - 1) / rounds;
+    rWg = std::min(nGRows, rU);
+    rWvt = std::min(nVtRows, rU);
+    const int rndG = (nGRows + rWg - 1) / rWg;
+    const int rndV = (nVtRows + rWvt - 1) / rWvt;
+    peakSel = (rndG > rndV) ? rndG : rndV;
+  } else {
+    int bestSum = 0x7fffffff, bestNegGrid = 0x7fffffff;
+    const int maxRg = std::min(nGRows, sms / 12);
+    for (int rg = 1; rg <= maxRg; ++rg) {
+      const int rvMax = std::min(nVtRows, (sms - 12 * rg) / 4);
+      if (rvMax < 1) continue;
+      const int rndG = (nGRows + rg - 1) / rg;
+      const int rndV = (nVtRows + rvMax - 1) / rvMax;
+      const int peak = (rndG > rndV) ? rndG : rndV;
+      const int sumR = rndG + rndV;
+      int rv = rvMax;
+      if (mode < 0) {
+        const int rvMin = (nVtRows + rndV - 1) / rndV;
+        if (!((nVtRows % rg) == 0 || rndV < rndG))
+          rv = std::min(rvMax, std::max(rg, rvMin));
+      }
+      const int negGrid = -(12 * rg + 4 * rv);
+      if (peak < peakSel || (peak == peakSel && (sumR < bestSum || (sumR == bestSum && negGrid < bestNegGrid)))) {
+        peakSel = peak; bestSum = sumR; bestNegGrid = negGrid;
+        rWg = rg; rWvt = rv;
+      }
+    }
+  }
+  if (mode < 0 && (peakSel < 2 || peakSel > stockWaves)) return false;
+  const int gridW = 12 * rWg + 4 * rWvt;
+  if (rWg < 1 || rWvt < 1 || gridW > sms) return false;
+  constexpr int smemWRes = 6 * 192 * 128 + 2 * 192 * 128 + 32768 + 256;
+  static_assert(smemWRes <= 232448, "mixWRes192K smem");
+  MixWRes192P pw{};
+  makeMap2D(&pw.tmX8, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, xRows, (size_t)K, 128, 96);
+  makeMap2D(&pw.tmW8, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, n8, (size_t)K, 128, 192);
+  makeMap2D(&pw.tmWv8, CU_TENSOR_MAP_DATA_TYPE_UINT8, wv8, K, heads * 48, (size_t)K, 128, 192);
+  makeMap2D(&pw.tmQk8_64, CU_TENSOR_MAP_DATA_TYPE_UINT8, qk8, 2048, M, 2048, 128, 64, CU_TENSOR_MAP_SWIZZLE_128B);
+  makeMap2D(&pw.tmG8_64, CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, 768, M, 768, 64, 64, CU_TENSOR_MAP_SWIZZLE_NONE);
+  pw.vt = vt; pw.qk8 = qk8; pw.qBias = qBias; pw.g8 = g8;
+  for (int q = 0; q < 4; ++q) pw.alphaBlk[q] = alpha8[std::min(q, n8 / blkN - 1)];
+  pw.alphaVt = alphaVt; pw.qkS = qkS;
+  pw.M = M; pw.krows = krows; pw.ntok = ntok; pw.nT64 = (ntok + 63) / 64; pw.samples = samples;
+  pw.nGRows = nGRows; pw.nHalfPerSmp = nHalfPerSmp; pw.nHalfTot = nHalfTot; pw.nVtRows = nVtRows; pw.vtCont = vtCont ? 1 : 0;
+  pw.rWg = rWg; pw.rWvt = rWvt;
+  static LF_TLS bool aWRes192 = false;
+  if (!aWRes192) { CK(cudaFuncSetAttribute(mixWRes192K<192>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemWRes)); aWRes192 = true; }
+  pdlLaunch(mixWRes192K<192>, dim3((unsigned)gridW), dim3(512), smemWRes, pw);
+  return true;
+}
+
 inline bool launchMixWRes144(const uint8_t* x8, int xRows, const uint8_t* w8, int n8,
                               const float* alpha8, int blkN, int M, int K,
                               const uint8_t* wv8, uint8_t* vt, int ntok, int samples, int heads, float alphaVt,
                               uint8_t* qk8, const float* qBias, float qkS, uint8_t* g8) {
+  static const int qkvWRes192 = []() {
+    const char* e = getenv("AF3_QKV_WRES192");
+    if (!e || !*e || strcmp(e, "auto") == 0) return -1;
+    return atoi(e);
+  }();
+  if (qkvWRes192 == 1 || qkvWRes192 == 2) {
+    if (launchMixWRes192(x8, xRows, w8, n8, alpha8, blkN, M, K, wv8, vt, ntok, samples, heads, alphaVt, qk8, qBias, qkS, g8, qkvWRes192))
+      return true;
+  }
   static const int qkvWRes = []() {
     const char* e = getenv("AF3_QKV_WRES");
     if (!e || !*e || strcmp(e, "auto") == 0) return -1;
     return atoi(e);
   }();
-  if (qkvWRes == 0 || K != 768 || n8 != 3072 || blkN != 768 || heads != 16 || !perm32On()) return false;
+  if (qkvWRes == 0) {
+    if (qkvWRes192 < 0)
+      return launchMixWRes192(x8, xRows, w8, n8, alpha8, blkN, M, K, wv8, vt, ntok, samples, heads, alphaVt, qk8, qBias, qkS, g8, -1);
+    return false;
+  }
+  if (K != 768 || n8 != 3072 || blkN != 768 || heads != 16 || !perm32On()) return false;
   if (!qk8 || !g8 || !wv8 || !vt || M <= 0 || xRows <= 0 || samples <= 0 || ntok < 96) return false;
   if ((((uintptr_t)qk8 | (uintptr_t)g8 | (uintptr_t)x8 | (uintptr_t)w8 | (uintptr_t)wv8) & 15) != 0) return false;
   const int sms = smCount();
@@ -6144,7 +6595,11 @@ inline bool launchMixWRes144(const uint8_t* x8, int xRows, const uint8_t* w8, in
   const int stockNHalf = vtCont ? (krows + 95) / 96 : samples * ((ntok + 95) / 96);
   const int stockTotal192 = 12 * ((M + 191) / 192) + 4 * ((stockNHalf + 1) / 2);
   const int stockRem192 = stockTotal192 % sms;
-  if (qkvWRes < 0 && !(M >= 4200 && M <= 5600 && stockRem192 > 0 && stockRem192 <= 64)) return false;
+  if (qkvWRes < 0 && !(M >= 4200 && M <= 5600 && stockRem192 > 0 && stockRem192 <= 64)) {
+    if (qkvWRes192 != 0)
+      return launchMixWRes192(x8, xRows, w8, n8, alpha8, blkN, M, K, wv8, vt, ntok, samples, heads, alphaVt, qk8, qBias, qkS, g8, -1);
+    return false;
+  }
   const int nGRows = (M + 143) / 144;
   const int nVtPerSmp = (ntok + 143) / 144;
   const int nVtRows = vtCont ? ((krows + 143) / 144) : (samples * nVtPerSmp);
