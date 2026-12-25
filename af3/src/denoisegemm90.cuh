@@ -6462,7 +6462,8 @@ inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* ou
   if (((M + 191) / 192) * 8 <= sms) return false;
   if (((M + 127) / 128) * 4 <= sms) return false;
   if (((M + 127) / 128) * 3 <= sms) return false;
-  static const int mask = getenv("AF3_FUSE_ZY_MASK8") ? (int)strtol(getenv("AF3_FUSE_ZY_MASK8"), nullptr, 0) : 0xA0;
+  static const bool maskExplicit = (getenv("AF3_FUSE_ZY_MASK8") != nullptr);
+  static const int mask = maskExplicit ? (int)strtol(getenv("AF3_FUSE_ZY_MASK8"), nullptr, 0) : 0xA0;
   static const int z8_4192 = getenv("AF3_ZY8_4X192") ? atoi(getenv("AF3_ZY8_4X192")) : -1;
   if (((M + 191) / 192) * 4 <= sms) {
     if (!(mask & 0x20)) return false;
@@ -6471,6 +6472,7 @@ inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* ou
   }
   if (z8_4192 > 0 && ((M + 255) / 256) * 4 <= sms) return false;
   if (!(mask & 0x80)) return false;
+  if (!maskExplicit && ((M + 191) / 192) * 3 > sms) return false;
   launchFp8ZeroYTileFuseRes<3, 256, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
   return true;
 }
