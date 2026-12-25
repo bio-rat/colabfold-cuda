@@ -2901,13 +2901,17 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         return (wT - wE) <= 1;
       };
       const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
-      if (gtTinOn && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !gout90::E8_HOLD && !tci8::convOnly() &&
-          gout90::goutTrans3HaccAllOn() &&
-          hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && C == 128 &&
-          lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tin90::tinE8On() &&
+      static const bool gtGridChain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+      const int gtChainLimit = (hopperKernels() && PAIR16 && MASK_ALL_ONES && heads == 4) ? gridChainMax() : std::min(gridChainMax(), 1400);
+      const bool gtWholeColOk = gout90::FUSE_GIN.done || (gtGridChain && n <= gtChainLimit) ||
+          std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1)) >= (size_t)n;
+      if (gtTinOn && gtWholeColOk && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
+          gout90::canFuseTin8(n) &&
+          !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
+          hopperKernels() && PAIR16 && bf16Tensor() && C == 128 && tin90::tinE8On() &&
           !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
           !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&
-          !hasW("trunk.embedder.helicoContact") && lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
+          lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
         const int np8 = trianglePlaneSize(n, C);
         static const bool tinFast8 = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
         static const bool e8Edge8 = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
@@ -2918,8 +2922,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const uint8_t* win8 = tin90::tinE8Weight(tin90::packed4iFolded64<true>(
               Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
               W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset")));
-          if (win8) {
-            const size_t cs8 = (size_t)np8 * np8;
+          const size_t cs8 = (size_t)np8 * np8;
+          if (win8 && lever("gt.tin8", 2 * cs8 * C, {"gt.a8", "gt.b8"})) {
             uint8_t* gtA8 = scratch<uint8_t>("gt.a8", cs8 * C);
             uint8_t* gtB8 = scratch<uint8_t>("gt.b8", cs8 * C);
             static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, int, int>> zeroedGt;

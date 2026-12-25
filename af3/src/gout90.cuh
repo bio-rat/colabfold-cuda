@@ -4040,6 +4040,25 @@ inline bool gtE48Auto(int n, int sms) {
   const int w3f = ((ft + 2) / 3 + sms - 1) / sms, w3e = ((et + 2) / 3 + sms - 1) / sms;
   return w3e < w3f && w2e < w2f && gt3Use(ft, sms) == gt3Use(et, sms, true, false);
 }
+inline bool canFuseTin8(int n) {
+  static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
+  static const bool e8On = fp8TriHopper() && !(getenv("AF3_GT_E8") && !atoi(getenv("AF3_GT_E8")));
+  static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
+  static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
+  static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
+  const FuseTrans& ft = FUSE_TRANS;
+  if (!enabled || !e8On || E8_HOLD || !gtOptEnv || !pkOn || !gt3Ab() || !goutE8On()) return false;
+  if (!goutTrans3W1hOn() || !w2Res || !goutTrans3HaccAllOn()) return false;
+  if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (hasW("trunk.embedder.helicoContact") || ft.relu || ft.b1 || ft.b2) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int tilesRow = (n + 63) / 64;
+  const int fullPairs = (n * tilesRow + 1) / 2;
+  const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
+  const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
+  if (fWaves * 100 > tWaves * 110 && !gtNeverSplit()) return false;
+  return gt3Use(n * tilesRow, sms);
+}
 inline bool willGath8Trans(int n, const half* Wout) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
   static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
@@ -4062,7 +4081,7 @@ inline bool willGath8Trans(int n, const half* Wout) {
   const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
   static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
   const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || e48) && n >= 64;
-  const bool wantTin = FUSE_TIN8.want && !FUSE_TIN8.done && FUSE_TIN8.L == n && gt3Use(n * tilesRow, sms);
+  const bool wantTin = FUSE_TIN8.want && !FUSE_TIN8.done && FUSE_TIN8.L == n && canFuseTin8(n);
   const bool useEdge = !wantTin && edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
                                      (edgeOverUnfused && fWaves * 100 > tWaves * 110));
   if (!useEdge && fWaves * 100 > tWaves * 110 && !gtNeverSplit()) return false;
@@ -4105,7 +4124,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     // its waves do not count; 257-259 8-bit trunk 214.3 -> 197.4 ms on a GH200. AF3_GT_EDGE_UNF=0: the count alone)
     static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
     const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || e48) && n >= 64;
-    const bool wantTin = FUSE_TIN8.want && !FUSE_TIN8.done && tr && rows == (size_t)n * n && FUSE_TIN8.L == n && gt3Use(n * tilesRow, sms);
+    const bool wantTin = FUSE_TIN8.want && !FUSE_TIN8.done && tr && rows == (size_t)n * n && FUSE_TIN8.L == n && !fl90::GATE_OUT.qb && !ob && canFuseTin8(n);
     const bool useEdge = !wantTin && edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
                                        (edgeOverUnfused && fWaves * 100 > tWaves * 110));
     if (!useEdge && fWaves * 100 > tWaves * 110 && !gtNeverSplit()) return false;
