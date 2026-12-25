@@ -842,7 +842,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   struct ForkScope { bool was; explicit ForkScope(bool on) : was(ST_FORK) { if (on) ST_FORK = true; } ~ForkScope() { ST_FORK = was; } } forkScope(cfFork);
   for (int k = 0; k < nb; ++k) {
     LastScope last(guard && k + 1 == nb);
-    if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+    const std::string nextB = (k + 1 < nb) ? (P + ".blocks." + std::to_string(k + 1)) : std::string();
+    if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide, nullptr, nextB);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     if (cfFork && k + 1 == nb) {
       if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
@@ -850,6 +851,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       ST_FORK = false; singleTrackJoin();
     }
   }
+  gout90::FUSE_TIN8 = {};
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together

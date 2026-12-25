@@ -1380,9 +1380,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           return;
         }
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
-        const bool skipTin8 = !outgoing && tout90::FUSE_TIN8.done &&
-                              tout90::FUSE_TIN8.a8 == (uint8_t*)a8 && tout90::FUSE_TIN8.b8 == (uint8_t*)b8;
+        const bool skipGtTin8 = outgoing && gout90::FUSE_TIN8.done &&
+                                gout90::FUSE_TIN8.L == n && gout90::FUSE_TIN8.Lp == np8 &&
+                                !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        F8* inA8 = skipGtTin8 ? reinterpret_cast<F8*>(gout90::FUSE_TIN8.a8) : a8;
+        F8* inB8 = skipGtTin8 ? reinterpret_cast<F8*>(gout90::FUSE_TIN8.b8) : b8;
+        if (outgoing) gout90::FUSE_TIN8 = {};
+        const bool skipTin8 = (!outgoing && tout90::FUSE_TIN8.done &&
+                               tout90::FUSE_TIN8.a8 == (uint8_t*)a8 && tout90::FUSE_TIN8.b8 == (uint8_t*)b8) || skipGtTin8;
         if (!outgoing) tout90::FUSE_TIN8 = {};
+        if (skipGtTin8 && tin90::LNH.want) tin90::lnhStandalone();
         // (fable #727: tin90::run sits in the condition below, so its int8 writer is armed here, on the site's predicate; the
         // block checks it against p8Slot's. I8OUT is cleared on both ways out)
         const int i8Early = (C == 128 && tci8::foldOn()) ? triP8Slot(pre, outgoing) : -1;
@@ -1410,8 +1417,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             else if (triP8().pass0Ran[p8Slot]) p8Step = 2;
           }
           const bool p8WithAmax = (p8ModeCfg == 1);
-          const void* cA = (outgoing && !fuseTin8) ? (const void*)a8 : (const void*)b8;
-          const void* cB = (outgoing && !fuseTin8) ? (const void*)b8 : (const void*)a8;
+          const void* cA = (outgoing && !fuseTin8) ? (const void*)inA8 : (const void*)inB8;
+          const void* cB = (outgoing && !fuseTin8) ? (const void*)inB8 : (const void*)inA8;
           if (!outgoing) tin90::stLateIs(6);
           // (fable #727, AF3_TC_I8: from pass 2 the planes and the product of a measured site are int8 - tricontract.cuh, tci8. One
           // predicate, tci8::site; where no int8 writer / reader is armed tci8 converts in place around the e4m3 kernels)
@@ -1425,12 +1432,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool i8Planes = tinI8 || (i8Given && skipTin8);
           if ((tinI8 || i8Given) && !(i8Now && i8Planes)) { fprintf(stderr, "AF3_TC_I8: int8 planes at a site that is not int8 (n=%d slot=%d)\n", n, p8Slot); lfExit(1); }
           if (i8Now) {
-            tci8::contract(np8, cs8, C, cA, cB, a8, b8, pb, mC, p8Slot, !i8Planes, !(i8Fused || i8Reader));
+            tci8::contract(np8, cs8, C, cA, cB, inA8, inB8, pb, mC, p8Slot, !i8Planes, !(i8Fused || i8Reader));
           } else if (p8Step == 2) {
             if (!triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, false, n)) {
               p8Step = 0;
               triContractTN(np8, cs8, C, alpha, cA, cB, pb, true, n, false, mC);
-            } else tci8::measure(np8, cs8, C, n, a8, b8, pb, p8Slot, alpha);     // (pass 1 only, and only with a plan)
+            } else tci8::measure(np8, cs8, C, n, inA8, inB8, pb, p8Slot, alpha);     // (pass 1 only, and only with a plan)
           } else {
             if (p8Step == 1 && !triContractTN8Scaled(np8, cs8, C, alpha, cA, cB, reinterpret_cast<uint8_t*>(pb), mC, p8Slot, p8WithAmax, true, n)) p8Step = 0;
             if (p8Step == 1) tci8::warm(np8, cs8, C, mC, p8Slot, n);
@@ -2703,7 +2710,9 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 // cheap since the scratch pool hands the triangle's pages to the grid attention (common.cuh, scratchPool)
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
-                 bool divide, int transitionFactor, bool releaseBetween = false) {
+                 bool divide, int transitionFactor, bool releaseBetween = false,
+                 const std::string& nextOutPre = "",
+                 const std::function<void(gout90::FuseTin8&)>& armLnh = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutTin8Env = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));
     static const bool skipRows8 = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
@@ -2873,7 +2882,87 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     tin90::stLateAt(3);
+    int gtTinNextSlot = -1;
+    if constexpr (std::is_same_v<T, half>) {
+      // AF3_GT_TIN: unset (<0) = auto (n >= 960 where pair_4 >= 235 MB > 4.7x L2 and non-edge wave overhead dW <= 1),
+      // 0 = force off, 1 = force on.
+      static const int gtTinEnv = getenv("AF3_GT_TIN") ? atoi(getenv("AF3_GT_TIN")) : -1;
+      auto gtTinAuto = [&](int L) -> bool {
+        if (L < 960) return false;
+        const int sms = tri90::smCount();
+        const int rem = L & 63;
+        const int tilesT = L * ((L + 63) / 64);
+        const int wT = (tilesT + 3 * sms - 1) / (3 * sms);
+        int tilesE = tilesT;
+        if (rem > 0 && rem <= 16) tilesE = L * (L / 64) + (L + 3) / 4;
+        else if (rem > 16 && rem <= 32) tilesE = L * (L / 64) + (L + 1) / 2;
+        else if (rem > 32 && rem <= 48 && gout90::gtE48Auto(L, sms)) tilesE = L * (L / 64) + 3 * ((L + 3) / 4);
+        const int wE = (tilesE + 3 * sms - 1) / (3 * sms);
+        return (wT - wE) <= 1;
+      };
+      const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
+      if (gtTinOn && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !gout90::E8_HOLD && !tci8::convOnly() &&
+          gout90::goutTrans3HaccAllOn() &&
+          hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && C == 128 &&
+          lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tin90::tinE8On() &&
+          !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+          !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&
+          !hasW("trunk.embedder.helicoContact") && lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
+        const int np8 = trianglePlaneSize(n, C);
+        static const bool tinFast8 = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
+        static const bool e8Edge8 = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
+        const bool useEdge8 = tri90::smCount() >= 114 && n < np8 && np8 <= (n / 64) * 64 + 32 &&
+            ((n >= 193 && n <= 207) || (n >= 257 && n <= 268) || (tinFast8 && tin90::edge513() && n >= 513 && n <= 528)) &&
+            !(n <= 207 && !e8Edge8);
+        if (!useEdge8 && (np8 % 16) == 0) {
+          const uint8_t* win8 = tin90::tinE8Weight(tin90::packed4iFolded64<true>(
+              Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
+              W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset")));
+          if (win8) {
+            const size_t cs8 = (size_t)np8 * np8;
+            uint8_t* gtA8 = scratch<uint8_t>("gt.a8", cs8 * C);
+            uint8_t* gtB8 = scratch<uint8_t>("gt.b8", cs8 * C);
+            static LF_TLS std::map<std::pair<const void*, const void*>, std::tuple<uint64_t, int, int>> zeroedGt;
+            static LF_TLS const bool hookGt = (FORGET_HOOKS.push_back([] { zeroedGt.clear(); }), true);
+            (void)hookGt;
+            const auto gtKey = std::make_pair((const void*)gtA8, (const void*)gtB8);
+            const auto gtShape = std::make_tuple((uint64_t)SCRATCH_RELEASES, n, np8);
+            if (n < np8) {
+              auto zit = zeroedGt.find(gtKey);
+              if (zit == zeroedGt.end() || zit->second != gtShape) {
+                CK(cudaMemsetAsync(gtA8, 0, cs8 * C, STREAM));
+                CK(cudaMemsetAsync(gtB8, 0, cs8 * C, STREAM));
+                zeroedGt[gtKey] = gtShape;
+              }
+            } else {
+              zeroedGt.erase(gtKey);
+            }
+            gout90::FuseTin8 ft{};
+            ft.want = true;
+            ft.mask = MASK_ALL_ONES ? nullptr : mask;
+            ft.win8 = win8;
+            ft.a8 = gtA8;
+            ft.b8 = gtB8;
+            ft.L = n;
+            ft.Lp = np8;
+            gtTinNextSlot = tci8::foldOn() ? triP8Slot(nextOutPre, true) : -1;
+            if (tci8::site(gtTinNextSlot) && !tci8::convOnly()) {
+              ft.i8A = tci8::scaleA(gtTinNextSlot);
+              ft.i8B = tci8::scaleB(gtTinNextSlot);
+            }
+            if (armLnh) armLnh(ft);
+            gout90::FUSE_TIN8 = ft;
+          }
+        }
+      }
+    }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    gout90::FUSE_TIN8.beforeLaunch = nullptr;
+    if (gout90::FUSE_TIN8.done) {
+      if (gout90::FUSE_TIN8.i8Ran && gtTinNextSlot >= 0) tci8::gavePlanes(gtTinNextSlot);
+    } else {
+      gout90::FUSE_TIN8 = {};
+    }
     gout90::FUSE_GIN = {};
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }

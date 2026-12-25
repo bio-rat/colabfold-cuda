@@ -5150,7 +5150,8 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
 }
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
-                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
+                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr,
+                       const std::string& nextB = "") {
   if (M.flag("trunk.dialect.parallelPairformer")) {
     // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
     parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
@@ -5160,11 +5161,86 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
                    extraBias); stage("single");
     return;
   }
-  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
+  const std::string nextOutPre = nextB.empty() ? std::string() : (nextB + ".triangleMultiplicationOutgoing");
+  float* preLnhPl = nullptr;
+  bool preLnhLag = false;
+  int preLnhSlot = 0;
+  std::function<void(gout90::FuseTin8&)> armLnh = nullptr;
+  if constexpr (std::is_same_v<T, half>) {
+    if (!nextOutPre.empty()) {
+      static const int stEagerEnv = getenv("AF3_ST_EAGER") ? atoi(getenv("AF3_ST_EAGER")) : -1;
+      const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? stEagerEnv == 0 : !ST_EAGER_LOOP);
+      static const int stBigEnv = getenv("AF3_ST_BIG") ? atoi(getenv("AF3_ST_BIG")) : -1;
+      const bool stSmall = (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN;
+      const bool big = !stSmall && (stBigEnv >= 0 ? stBigEnv != 0 : hopperKernels() && n <= 1408);
+      if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES && (stSmall || big) &&
+          lnhTinWanted(C, extraBias, B)) {
+        armLnh = [&](gout90::FuseTin8& ft) {
+          const uint4* w = tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"),
+                                            W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
+          if (!w) return;
+          const bool lag = stLag(n);
+          const int slot = ST_SLOT;
+          // Do NOT call singleTrackJoin() here (before grid.col flash90)! Defer via beforeLaunch right before goutTrans3TinE8K!
+          struct PrivateTrack {
+            bool plWas;
+            PrivateTrack() : plWas(ST_PL_PRIVATE) { ST_PL_PRIVATE = true; }
+            ~PrivateTrack() { ST_PL_PRIVATE = plWas; }
+          };
+          float* pl = [&] { PrivateTrack pt; return singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 3); }();
+          const size_t pairs = (size_t)n * n;
+          const std::string A = B + ".singleAttention";
+          const bool plh = stPlHalf(n, C, (int)M.meta(A + ".heads"), (int)M.meta(A + ".dimension"), extraBias, -1, false, true) &&
+                           !shortPair(pairs, C);
+          ft.lnhW = w;
+          ft.lnhOut = pl;
+          ft.lnhStride = (long long)(plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3));
+          ft.lnhHalf = plh ? 1 : 0;
+          ft.beforeLaunch = [lag, slot]() {
+            tin90::stLateFlush();
+            if (lag) singleTrackJoinSlot(slot); else singleTrackJoin();
+          };
+          preLnhPl = pl;
+          preLnhLag = lag;
+          preLnhSlot = slot;
+        };
+      }
+    }
+  }
+  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C), nextOutPre, armLnh);
+  if (gout90::FUSE_TIN8.lnhDone && preLnhPl) {
+    gout90::FUSE_TIN8.lnhDone = false;
+    const bool lag = preLnhLag;
+    const int slot = preLnhSlot;
+    float* pl = preLnhPl;
+    if (!lag && CAP_SPLIT_AT > 0 && ++CAP_SPLIT_CNT == CAP_SPLIT_AT && capturingNow() &&
+        !ST_PENDING && !ST_PEND2[0] && !ST_PEND2[1] && !tin90::LNH.want && !tin90::ST_LATE_FN) capSplitCut();
+    if (lag) ST_SLOT ^= 1;
+    auto forkRest = [=](float* p) {
+      CK(cudaEventRecord(stEvent(0), STREAM));
+      {
+        Side side(stEvent(0), lag ? stDoneEv(slot) : stEvent(1));
+        struct PrivateTrack {
+          bool plWas, scrWas;
+          PrivateTrack() : plWas(ST_PL_PRIVATE), scrWas(SCRATCH_PRIVATE) { ST_PL_PRIVATE = true; SCRATCH_PRIVATE = true; }
+          ~PrivateTrack() { ST_PL_PRIVATE = plWas; SCRATCH_PRIVATE = scrWas; }
+        } pt;
+        SCRATCH_NS = "@side";
+        singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, p);
+        SCRATCH_NS = nullptr;
+        side.join(false);
+      }
+      if (lag) ST_PEND2[slot] = true; else ST_PENDING = true;
+    };
+    const int kLate = tin90::stLateFor(n);
+    if (kLate > 0) { tin90::ST_LATE_FN = [=]() { forkRest(pl); }; tin90::ST_LATE_K = kLate; }
+    else forkRest(pl);
+    return;
+  }
   scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, extraBias);
 }
 template <class T>
-void pairformerBlock(Trunk& t, int k) {
+void pairformerBlock(Trunk& t, int k, const std::string& nextB = "") {
   if (sharded(t)) {        // several GPUs: this rank's slab
     const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
     sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
@@ -5172,7 +5248,7 @@ void pairformerBlock(Trunk& t, int k) {
     return;
   }
   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
-                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
+                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide, nullptr, nextB);
 }
 
 // (#848) pairformerBlock with the overflow flag read between its pair updates and its single track, and the pair updates repeated alone on a hit.
@@ -5654,9 +5730,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
     const bool was = fl90::CONF_LAST_BLOCK;
     fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && t.n > guardN && !fp8TriHopper() && lfmath::allowApprox2());
-    pairformerBlock<T>(t, k);
+    const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
+    const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+    pairformerBlock<T>(t, k, nextB);
     fl90::CONF_LAST_BLOCK = was;
   }
+  gout90::FUSE_TIN8 = {};
   if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
   tin90::stLateFlush();
   ST_FORK = false; singleTrackJoin();
