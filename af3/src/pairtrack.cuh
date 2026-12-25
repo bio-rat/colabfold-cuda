@@ -2707,6 +2707,19 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 // The five pair updates of a pairformer/MSA/template block, in AF3's order.
 // releaseBetween: each update's scratch given back before the next (the template stack on a card short of room,
 // where the triangle's whole-form buffers - 1.8 GB at 1530 tokens - otherwise sat beside the grid attention's) -
+// Shared Tin E8 fusion override check (both tout90::FUSE_TIN8 and gout90::FUSE_TIN8).
+inline bool tin8FuseEnvOk() {
+  static const bool skipRows8 = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
+  static const bool tin3Env8 = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
+  static const bool tinSwzEnv8 = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
+#if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
+  static const bool tinFoldEnv8 = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+#else
+  constexpr bool tinFoldEnv8 = false;
+#endif
+  static const bool tin8HaccEnv8 = !(getenv("AF3_TIN8_HACC") && !atoi(getenv("AF3_TIN8_HACC")));
+  return skipRows8 && tin3Env8 && tinSwzEnv8 && tinFoldEnv8 && tin8HaccEnv8;
+}
 // cheap since the scratch pool hands the triangle's pages to the grid attention (common.cuh, scratchPool)
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
@@ -2715,19 +2728,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                  const std::function<void(gout90::FuseTin8&)>& armLnh = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutTin8Env = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));
-    static const bool skipRows8 = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
     static const bool tin3Env8 = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
-    static const bool tinSwzEnv8 = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
 #if !defined(AF3_TIN_FAST) || AF3_TIN_FAST
     static const bool tinFoldEnv8 = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
 #else
     constexpr bool tinFoldEnv8 = false;
 #endif
-    static const bool tin8HaccEnv8 = !(getenv("AF3_TIN8_HACC") && !atoi(getenv("AF3_TIN8_HACC")));
     static const bool tinFast8 = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
     static const bool e8Edge8 = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
     const size_t pairs = (size_t)n * n;
-    if (toutTin8Env && skipRows8 && tin3Env8 && tinSwzEnv8 && tinFoldEnv8 && tin8HaccEnv8 && tin90::tinE8On() &&
+    if (toutTin8Env && tin8FuseEnvOk() && tin90::tinE8On() &&
         hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && C == 128 &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
@@ -2901,11 +2911,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         return (wT - wE) <= 1;
       };
       const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
-      static const bool gtGridChain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-      const int gtChainLimit = (hopperKernels() && PAIR16 && MASK_ALL_ONES && heads == 4) ? gridChainMax() : std::min(gridChainMax(), 1400);
-      const bool gtWholeColOk = gout90::FUSE_GIN.done || (gtGridChain && n <= gtChainLimit) ||
-          std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1)) >= (size_t)n;
-      if (gtTinOn && gtWholeColOk && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
+      if (gtTinOn && gout90::FUSE_GIN.done && tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
           gout90::canFuseTin8(n) &&
           !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
           hopperKernels() && PAIR16 && bf16Tensor() && C == 128 && tin90::tinE8On() &&
