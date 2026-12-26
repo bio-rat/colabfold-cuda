@@ -8287,18 +8287,21 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   __syncthreads();
   const bool bPre0 = p.biasPre && item < p.items && (!C468 || !isSpill);
   if (bPre0 && tid == 640) {
+    uint64_t polB = 0;
+    const bool usePolB = (!E8 && AP_MODE >= 2) && (p.rem != 0);
+    if (usePolB) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polB));
     if constexpr (C468) {
       for (int j = 0; j < nBias468; ++j) {
         barExpect(bFull + j, BIAS_B);
-        tma3(su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, 0, (qMin + j) * BQ, hReg);
+        tma3H(usePolB, polB, su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, 0, (qMin + j) * BQ, hReg);
       }
     } else {
       const int h0 = item / qPairs, loc0 = item - h0 * qPairs;
       const int qt0p = loc0 * 2, qt1p = (qt0p + 1 < QT) ? (qt0p + 1) : qt0p;
       barExpect(bFull + 0, BIAS_B);
-      tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0p * BQ, h0);
+      tma3H(usePolB, polB, su(smem) + 0u, &p.mb, bFull + 0, 0, qt0p * BQ, h0);
       barExpect(bFull + 1, BIAS_B);
-      tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, 0, qt1p * BQ, h0);
+      tma3H(usePolB, polB, su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, 0, qt1p * BQ, h0);
     }
   }
   PDL_WAIT(); PDL_TRIGGER();
@@ -8312,6 +8315,9 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   if (wg == 5) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if ((tid & 127) == 0) {
+      uint64_t polB = 0;
+      const bool usePolB = (!E8 && AP_MODE >= 2) && (p.rem != 0);
+      if (usePolB) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(polB));
       const uint32_t qg = su(smem) + L::Q_OFF;
       if constexpr (C468) {
         uint32_t ku = 0; int ks = 0; uint32_t kph = 0;
@@ -8335,7 +8341,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t bDst = (j < 3) ? (su(smem) + (uint32_t)j * BIAS_B) : (su(smem) + L::Q_OFF + 4u * L::PLANE128);
-              tma3(bDst, &p.mb, bFull + 0, t * BK, 12 * BQ, baseH + j);
+              tma3H(usePolB, polB, bDst, &p.mb, bFull + 0, t * BK, 12 * BQ, baseH + j);
             }
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
             barExpect(kvFull + ks, 4 * KV_B);
@@ -8370,7 +8376,7 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
               for (int j = 0; j < nBias468; ++j) {
                 if (t > 0) barWait(bEmpty + j, (uint32_t)((t - 1) & 1));
                 barExpect(bFull + j, BIAS_B);
-                tma3(su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, t * BK, (qMin + j) * BQ, hReg);
+                tma3H(usePolB, polB, su(smem) + (uint32_t)j * BIAS_B, &p.mb, bFull + j, t * BK, (qMin + j) * BQ, hReg);
               }
             }
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
@@ -8421,24 +8427,24 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
           if (!(bPre0 && t == 0)) {
             if (t > 0) barWait(bEmpty + 0, (uint32_t)((t - 1) & 1));
             barExpect(bFull + 0, BIAS_B);
-            tma3(su(smem) + 0u, &p.mb, bFull + 0, t * BK, qt0 * BQ, h);
+            tma3H(usePolB, polB, su(smem) + 0u, &p.mb, bFull + 0, t * BK, qt0 * BQ, h);
             if (t > 0) barWait(bEmpty + 1, (uint32_t)((t - 1) & 1));
             barExpect(bFull + 1, BIAS_B);
-            tma3(su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, t * BK, qt1 * BQ, h);
+            tma3H(usePolB, polB, su(smem) + (uint32_t)BIAS_B, &p.mb, bFull + 1, t * BK, qt1 * BQ, h);
           }
         } else {
           // B0
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
           if (!(bPre0 && t == 0)) {
             barExpect(bFull + bs, BIAS_B);
-            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
+            tma3H(usePolB, polB, su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
           }
           advB();
           // B1
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
           if (!(bPre0 && t == 0)) {
             barExpect(bFull + bs, BIAS_B);
-            tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
+            tma3H(usePolB, polB, su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
           }
           advB();
         }
@@ -11238,8 +11244,10 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                          (QT == 14 || QT == 15 || ((QT == 11 || QT == 12) && last <= 48));
   static const int tok468Env = getenv("AF3_TOK_468") ? atoi(getenv("AF3_TOK_468")) : 1;
   static const int tok468Qt1112 = getenv("AF3_TOK_468_QT1112") ? atoi(getenv("AF3_TOK_468_QT1112")) : 1;
+  static const bool tok5s2qPolB = !(getenv("AF3_TOK_5S2Q_POLB") && !atoi(getenv("AF3_TOK_5S2Q_POLB")));
   if (tok468Env > 0 && tok468Qt1112 > 0 && tok5s2qEnv > 0 && rows == 5 && heads == 16 && (QT == 11 || QT == 12) && sms >= 128 && tokApMode == 2 && p.e8 == 0.f && usePvHacc) {
     p.items = 128;
+    p.rem = tok5s2qPolB ? 1 : 0;
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p.mq   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
@@ -11259,6 +11267,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                        (tokApMode == 2 || tokApMode == 0) &&
                        (QT == 16 || (tok5s2q800 > 0 && QT == 13 && (tokApMode == 0 || tok5s2q800 >= 2)) || qt5s2qGen);
   if (use5s2q) {
+    p.rem = (tok5s2qPolB && p.e8 == 0.f && tokApMode == 2) ? 1 : 0;
     if (tok468Env > 0 && QT == 13 && sms >= 132 && tokApMode == 2 && p.e8 == 0.f) {
       p.items = 132;
       p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
