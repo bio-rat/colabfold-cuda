@@ -48,6 +48,245 @@ __global__ void confidenceBinK(const float* beta, int n, int bins, float dmin, f
   }
   binOut[ij] = bin; sqOut[ij] = sq;
 }
+inline bool confFuseOn()       { static const bool v = !(getenv("AF3_CONF_FUSE") && !atoi(getenv("AF3_CONF_FUSE"))); return v; }
+inline bool confPaeFuseOn()    { static const bool v = !(getenv("AF3_CONF_PAE_FUSE") && !atoi(getenv("AF3_CONF_PAE_FUSE"))); return confFuseOn() && v; }
+inline bool confDirectInitOn() { static const bool v = !(getenv("AF3_CONF_DIRECT_INIT") && !atoi(getenv("AF3_CONF_DIRECT_INIT"))); return confFuseOn() && v; }
+inline bool confP8On()         { static const bool v = !(getenv("AF3_CONF_P8") && !atoi(getenv("AF3_CONF_P8"))); return confFuseOn() && v; }
+inline bool confGraphOn()      { static const bool v = !(getenv("AF3_CONF_GRAPH") && !atoi(getenv("AF3_CONF_GRAPH"))); return confFuseOn() && v; }
+
+// Coalesced 16B (8xPT) direct trunkPair -> conf.pair initializer for C==128 (eliminates 4x502MB D2D memcpy).
+template <class PT>
+__global__ void __launch_bounds__(256)
+confidencePairInit128K(const PT* __restrict__ srcPair, PT* __restrict__ dstPair,
+                       const float* __restrict__ left, const float* __restrict__ right,
+                       const int* __restrict__ binOf, const float* __restrict__ sqOf,
+                       const float* __restrict__ pairMask, const float* __restrict__ Wd,
+                       int n, const float* __restrict__ Wdist, bool caBins, bool unmasked) {
+  const size_t pairs = (size_t)n * n;
+  const size_t ij = ((size_t)blockIdx.x << 4) + (threadIdx.x >> 4);
+  if (ij >= pairs) return;
+  const int c = (threadIdx.x & 15) << 3;
+  int i, j;
+  if (pairs <= 0xffffffffull) {
+    uint32_t u = (uint32_t)ij, un = (uint32_t)n;
+    i = (int)(u / un); j = (int)(u - (uint32_t)i * un);
+  } else {
+    i = (int)(ij / (size_t)n); j = (int)(ij - (size_t)i * (size_t)n);
+  }
+  const float4 l0 = *reinterpret_cast<const float4*>(left  + (size_t)j * 128 + c);
+  const float4 l1 = *reinterpret_cast<const float4*>(left  + (size_t)j * 128 + c + 4);
+  const float4 r0 = *reinterpret_cast<const float4*>(right + (size_t)i * 128 + c);
+  const float4 r1 = *reinterpret_cast<const float4*>(right + (size_t)i * 128 + c + 4);
+  float v[8] = { l0.x + r0.x, l0.y + r0.y, l0.z + r0.z, l0.w + r0.w,
+                 l1.x + r1.x, l1.y + r1.y, l1.z + r1.z, l1.w + r1.w };
+  const int bin = binOf[ij];
+  if (bin >= 0) {
+    const float m = unmasked ? 1.f : pairMask[ij];
+    const float4 wd0 = *reinterpret_cast<const float4*>(Wd + (size_t)bin * 128 + c);
+    const float4 wd1 = *reinterpret_cast<const float4*>(Wd + (size_t)bin * 128 + c + 4);
+    v[0] += wd0.x * m; v[1] += wd0.y * m; v[2] += wd0.z * m; v[3] += wd0.w * m;
+    v[4] += wd1.x * m; v[5] += wd1.y * m; v[6] += wd1.z * m; v[7] += wd1.w * m;
+  }
+  if (!caBins && Wdist) {
+    const float dist = sqrtf(sqOf[ij] + 1e-10f);
+    const float4 w0 = *reinterpret_cast<const float4*>(Wdist + c);
+    const float4 w1 = *reinterpret_cast<const float4*>(Wdist + c + 4);
+    v[0] += dist * w0.x; v[1] += dist * w0.y; v[2] += dist * w0.z; v[3] += dist * w0.w;
+    v[4] += dist * w1.x; v[5] += dist * w1.y; v[6] += dist * w1.z; v[7] += dist * w1.w;
+  }
+  const uint4 raw = *reinterpret_cast<const uint4*>(srcPair + ij * 128 + c);
+  const PT* sp = reinterpret_cast<const PT*>(&raw);
+  uint4 out4;
+  PT* dp = reinterpret_cast<PT*>(&out4);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) dp[k] = fromF<PT>(toF<PT>(sp[k]) + v[k]);
+  *reinterpret_cast<uint4*>(dstPair + ij * 128 + c) = out4;
+}
+
+// Architecture-universal (sm_80..sm_120) single-pass 16 KiB SMEM-weight PAE + Global TM + Chain TM kernel.
+// Eliminates conf.ln (lnH) and conf.logits HBM3 allocations and roundtrips across all S samples.
+template <class PT>
+__global__ void __launch_bounds__(128, 4)
+paeExpectationFused64K(const PT* __restrict__ pair,
+                       const float* __restrict__ gamma,
+                       const float* __restrict__ beta,
+                       const half* __restrict__ W,          // [128, 64] row-major
+                       const float* __restrict__ pairMask,
+                       const float* __restrict__ centres,   // [64]
+                       const float* __restrict__ perBin,    // [64]
+                       const int* __restrict__ chainOf,     // [n]
+                       int nc,
+                       const float* __restrict__ tables,    // [nc*nc, 64]
+                       float* __restrict__ paeOut,
+                       float* __restrict__ tmOut,
+                       float* __restrict__ tmChainOut,
+                       size_t pairs, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int K_STRIDE = 136; // 128 + 8 halfs -> 272 B = 16B aligned, 0 bank conflicts
+  __shared__ __align__(16) half sW[64][K_STRIDE];
+  __shared__ __align__(16) half sX[4][16][K_STRIDE];
+  __shared__ float sGamma[128];
+  __shared__ float sBeta[128];
+  __shared__ float sCentres[64];
+  __shared__ float sPerBin[64];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int groupID = lane >> 2;
+  const int tig = lane & 3;
+
+  sGamma[tid] = gamma[tid];
+  sBeta[tid]  = beta[tid];
+  if (tid < 64) {
+    sCentres[tid] = centres[tid];
+    sPerBin[tid]  = perBin[tid];
+  }
+  for (int idx = tid; idx < 128 * 64; idx += 128) {
+    sW[idx & 63][idx >> 6] = W[idx];
+  }
+  __syncthreads();
+
+  const size_t totalTiles = (pairs + 63) >> 6;
+  const int hw = lane >> 4;
+  const int hlane = lane & 15;
+  const int cBase = hlane << 3;
+
+  for (size_t tile = (size_t)blockIdx.x; tile < totalTiles; tile += (size_t)gridDim.x) {
+    const size_t rowBase = (tile << 6) + (size_t)(warp << 4);
+    if (rowBase >= pairs) continue;
+
+    for (int b4 = 0; b4 < 2; ++b4) {
+      uint4 raw[4];
+      bool valid[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int r = (hw << 3) + (b4 << 2) + q;
+        const size_t gRow = rowBase + (size_t)r;
+        valid[q] = (gRow < pairs);
+        if (valid[q]) raw[q] = *reinterpret_cast<const uint4*>(pair + gRow * 128 + cBase);
+      }
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int r = (hw << 3) + (b4 << 2) + q;
+        float vf[8];
+        float sum = 0.f;
+        if (valid[q]) {
+          const PT* vp = reinterpret_cast<const PT*>(&raw[q]);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) { vf[j] = toF<PT>(vp[j]); sum += vf[j]; }
+        } else {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) vf[j] = 0.f;
+        }
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+        const float mean = sum * (1.f / 128.f);
+        float var = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { float d = vf[j] - mean; vf[j] = d; var += d * d; }
+        var += __shfl_xor_sync(0xffffffffu, var, 1);
+        var += __shfl_xor_sync(0xffffffffu, var, 2);
+        var += __shfl_xor_sync(0xffffffffu, var, 4);
+        var += __shfl_xor_sync(0xffffffffu, var, 8);
+        const float rstd = rsqrtf(var * (1.f / 128.f) + 1e-5f);
+        if (valid[q]) {
+          uint4 out4;
+          half2* hp = reinterpret_cast<half2*>(&out4);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float y0 = vf[2 * j]     * rstd * sGamma[cBase + 2 * j]     + sBeta[cBase + 2 * j];
+            float y1 = vf[2 * j + 1] * rstd * sGamma[cBase + 2 * j + 1] + sBeta[cBase + 2 * j + 1];
+            hp[j] = __floats2half2_rn(y0, y1);
+          }
+          *reinterpret_cast<uint4*>(&sX[warp][r][cBase]) = out4;
+        } else {
+          *reinterpret_cast<uint4*>(&sX[warp][r][cBase]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+    __syncwarp();
+
+    float d[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) { d[nt][0] = 0.f; d[nt][1] = 0.f; d[nt][2] = 0.f; d[nt][3] = 0.f; }
+
+#pragma unroll
+    for (int k0 = 0; k0 < 128; k0 += 16) {
+      uint32_t a0, a1, a2, a3;
+      const uint32_t addrA = (uint32_t)__cvta_generic_to_shared(&sX[warp][lane & 15][k0 + ((lane >> 4) << 3)]);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(addrA));
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        uint32_t b0, b1;
+        const uint32_t addrB = (uint32_t)__cvta_generic_to_shared(&sW[(nt << 3) + (lane & 7)][k0 + (((lane >> 3) & 1) << 3)]);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                     : "=r"(b0), "=r"(b1) : "r"(addrB));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d[nt][0]), "+f"(d[nt][1]), "+f"(d[nt][2]), "+f"(d[nt][3])
+                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      }
+    }
+
+    auto finishRow = [&](size_t gRow, int hi) __attribute__((always_inline)) {
+      const bool valid = (gRow < pairs);
+      float mx = -INFINITY;
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        mx = fmaxf(mx, d[nt][hi]);
+        mx = fmaxf(mx, d[nt][hi + 1]);
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+
+      int ca = -1, cb = -1;
+      if (valid) {
+        int ri, rj;
+        if (pairs <= 0xffffffffull) {
+          uint32_t u = (uint32_t)gRow, un = (uint32_t)n;
+          ri = (int)(u / un); rj = (int)(u - (uint32_t)ri * un);
+        } else {
+          ri = (int)(gRow / (size_t)n); rj = (int)(gRow - (size_t)ri * (size_t)n);
+        }
+        ca = chainOf[ri]; cb = chainOf[rj];
+      }
+      const bool hasChain = valid && (ca >= 0 && cb >= 0);
+      const float* ct = hasChain ? (tables + ((size_t)ca * nc + cb) * 64) : nullptr;
+
+      float total = 0.f, wPae = 0.f, wTm = 0.f, wCh = 0.f;
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int col0 = (nt << 3) + (tig << 1);
+        const float p0 = __expf(d[nt][hi]     - mx);
+        const float p1 = __expf(d[nt][hi + 1] - mx);
+        total += p0 + p1;
+        wPae  += p0 * sCentres[col0] + p1 * sCentres[col0 + 1];
+        wTm   += p0 * sPerBin[col0]  + p1 * sPerBin[col0 + 1];
+        if (ct) {
+          wCh += p0 * ct[col0] + p1 * ct[col0 + 1];
+        }
+      }
+      total += __shfl_xor_sync(0xffffffffu, total, 1); total += __shfl_xor_sync(0xffffffffu, total, 2);
+      wPae  += __shfl_xor_sync(0xffffffffu, wPae,  1); wPae  += __shfl_xor_sync(0xffffffffu, wPae,  2);
+      wTm   += __shfl_xor_sync(0xffffffffu, wTm,   1); wTm   += __shfl_xor_sync(0xffffffffu, wTm,   2);
+      wCh   += __shfl_xor_sync(0xffffffffu, wCh,   1); wCh   += __shfl_xor_sync(0xffffffffu, wCh,   2);
+      if (valid && tig == 0) {
+        const float inv = 1.f / total;
+        paeOut[gRow]     = (wPae * inv) * (pairMask ? pairMask[gRow] : 1.f);
+        tmOut[gRow]      = wTm * inv;
+        tmChainOut[gRow] = hasChain ? (wCh * inv) : 0.f;
+      }
+    };
+    finishRow(rowBase + (size_t)groupID,     0);
+    finishRow(rowBase + (size_t)groupID + 8, 2);
+  }
+#endif
+}
+
 template <class PT = float>
 __global__ void confidencePairInitK(float* pair, const float* left, const float* right, const int* binOf,
                                     const float* sqOf, const float* pairMask, const float* Wd, int n, int C,
@@ -657,6 +896,35 @@ struct ConfDeferred {
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
 inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
+struct ConfDeferDev {
+  const float* tmTerm = nullptr;
+  const float* tmChain = nullptr;
+  const float* pae = nullptr;
+  const float* pde = nullptr;
+  const float* plddt = nullptr;
+  const float* seqMask = nullptr;
+  size_t pairs = 0, plddtN = 0;
+  int n = 0, dense = 0;
+  bool needPde = false;
+};
+inline LF_TLS ConfDeferDev CONF_DEFER_DEV;
+inline LF_TLS bool CONF_GRAPH_SKIP_D2H = false;
+
+inline void confidenceEnqueueDeferD2H(ConfDeferred& d) {
+  const ConfDeferDev& v = CONF_DEFER_DEV;
+  const size_t nMat = v.needPde ? 4 : 3;
+  const size_t need = nMat * v.pairs + v.plddtN;
+  if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
+  if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+  CK(cudaMemcpyAsync(d.pin, v.tmTerm, v.pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(d.pin + v.pairs, v.tmChain, v.pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(d.pin + 2 * v.pairs, v.pae, v.pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+  if (v.needPde) CK(cudaMemcpyAsync(d.pin + 3 * v.pairs, v.pde, v.pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(d.pin + nMat * v.pairs, v.plddt, v.plddtN * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaEventRecord(d.ev, STREAM));
+  d.pairs = v.pairs; d.plddtN = v.plddtN; d.n = v.n; d.dense = v.dense; d.seqMask = v.seqMask; d.hasPde = v.needPde;
+  d.seqBuf.clear(); d.hostSeq = hostSeqMask(v.seqMask, v.n, d.seqBuf);
+}
 // pLDDT off the head's single (and its mean over real atoms); headNorm the head's LayerNorm-or-none
 template <class HN>
 inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
@@ -756,10 +1024,12 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     boltz2Reembed(pair, single, trunkPair, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, p16);
     if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
-  if (!inPlace) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
-  if (!inPlace && trunkPairRead) trunkPairRead();
+  const bool globalNorm = M.flag("trunk.dialect.confidenceGlobalNorm");
+  const bool directInit = confDirectInitOn() && !globalNorm && p16 && C == 128;
+  if (!inPlace && !directInit) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && !directInit && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
-  if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
+  if (globalNorm) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
     // vendor's 449 columns, two wider than ours)
     float* tf = scratch<float>("conf.targetFeat", (size_t)n * F);
@@ -805,9 +1075,17 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
   const bool chai = M.flag("trunk.dialect.chaiConfidence");     // chai-1's 16-bin distance embedding, unmasked
   confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
-  size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
-  WITH_PT(p16, confidencePairInitK<PT><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
-    W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+  if (directInit) {
+    const float* srcP = inPlace ? pair : trunkPair;
+    WITH_P16(confidencePairInit128K<PT><<<(unsigned)((pairs + 15) >> 4), 256, 0, STREAM>>>(
+      reinterpret_cast<const PT*>(srcP), reinterpret_cast<PT*>(pair), left, right, binOf, sqOf, pairMask,
+      W(P + ".distogramFeatProject"), n, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+    if (!inPlace && trunkPairRead) trunkPairRead();
+  } else {
+    size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
+    WITH_PT(p16, confidencePairInitK<PT><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+      W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+  }
   if (bins != (chai ? 16 : caDgram ? 40 : 39)) { fprintf(stderr, "confidence distogram has %d bins\n", bins); lfExit(1); }
   if (hasW(P + ".inputSingleNormScale")) {
     // the trunk single clamped to +-512 and LayerNormed before any use (protenix2)
@@ -910,10 +1188,16 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
   bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
   size_t rowsPer = chunked ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
-  float* ln = scratch<float>("conf.ln", rowsPer * C);
+  static const int pae16Env = getenv("AF3_CONF_PAE16") ? atoi(getenv("AF3_CONF_PAE16")) : 1;
+  const bool usePae16 = confOptOn && p16 && CONF_HALF && pae16Env > 0 && lfmath::allowApprox() &&
+                        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                        hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") && !hasW(P + ".paeInterLogits");
+  const bool canFusedPae = chunked && confPaeFuseOn() && usePae16 && C == 128 && NB == 64 && bf16Kernels() &&
+                           !(M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) && !hasW(P + ".paeLogitsBias");
+  float* ln = (needPde || !canFusedPae) ? scratch<float>("conf.ln", rowsPer * C) : nullptr;
   // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
   // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)
-  float* logits = scratch<float>("conf.logits", (chunked ? rowsPer : pairs) * NB);
+  float* logits = (needPde || !canFusedPae) ? scratch<float>("conf.logits", (chunked ? rowsPer : pairs) * NB) : nullptr;
   ConfidenceOut out;
   // Only callers such as oracle comparisons and the sharded gather read PDE (H100A b5d5b28).
   float* pde = needPde ? scratch<float>("conf.pde", pairs) : nullptr;
@@ -985,11 +1269,26 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
         expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pde + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f);
       }
     }
-    static const int pae16Env = getenv("AF3_CONF_PAE16") ? atoi(getenv("AF3_CONF_PAE16")) : 1;
-    const bool usePae16 = confOptOn && p16 && CONF_HALF && pae16Env > 0 && lfmath::allowApprox() &&
-                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                          hasW(P + ".paeLogitsLnScale") && hasW(P + ".paeLogitsLnOffset") && !hasW(P + ".paeInterLogits");
-    for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
+    if (canFusedPae && !tmOthers) {
+      const float* gPae = W(P + ".paeLogitsLnScale");
+      const float* bPae = W(P + ".paeLogitsLnOffset");
+      const half*  wPae = Wh(P + ".paeLogits");
+      WITH_P16({
+        static LF_TLS int paeGridCap = 0;
+        if (!paeGridCap) {
+          int dev = 0, sms = 0, maxB = 0;
+          CK(cudaGetDevice(&dev));
+          CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+          CK(cudaFuncSetAttribute(paeExpectationFused64K<PT>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+          CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxB, paeExpectationFused64K<PT>, 128, 0));
+          paeGridCap = sms * std::max(1, std::min(maxB, 6));
+        }
+        const unsigned grid = (unsigned)std::min<size_t>((pairs + 63) >> 6, (size_t)paeGridCap);
+        paeExpectationFused64K<PT><<<grid, 128, 0, STREAM>>>(
+          reinterpret_cast<const PT*>(pair), gPae, bPae, wPae, pairMask, dCentres, dPerBin,
+          ct.chainOf, ct.nc, ct.tables, pae, tmTerm, tmChain, pairs, n);
+      });
+    } else for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       if (usePae16) {
         half* lnH = reinterpret_cast<half*>(ln);
@@ -1043,19 +1342,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   if (CONF_DEFER && tmOthers) { fprintf(stderr, "confidenceHead: no deferred form with chai-1's own ipTM term\n"); lfExit(1); }
   confidencePlddt(out, single, n, Cs, headNorm);
   if (CONF_DEFER) {
-    ConfDeferred& d = *CONF_DEFER;
-    const size_t nMat = needPde ? 4 : 3;
-    const size_t pd = (size_t)n * std::min(dense, 24), need = nMat * pairs + pd;
-    if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
-    if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
-    CK(cudaMemcpyAsync(d.pin, tmTerm, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(d.pin + pairs, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(d.pin + 2 * pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    if (needPde) CK(cudaMemcpyAsync(d.pin + 3 * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaMemcpyAsync(d.pin + nMat * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaEventRecord(d.ev, STREAM));
-    d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask; d.hasPde = needPde;
-    d.seqBuf.clear(); d.hostSeq = hostSeqMask(seqMask, n, d.seqBuf);
+    const size_t pd = (size_t)n * std::min(dense, 24);
+    CONF_DEFER_DEV = { tmTerm, tmChain, pae, pde, CONF_PLDDT_DEV, seqMask, pairs, pd, n, dense, needPde };
+    if (CONF_GRAPH_SKIP_D2H) return out;
+    confidenceEnqueueDeferD2H(*CONF_DEFER);
     return out;
   }
   std::vector<float> tmHost(pairs), chainHost(pairs);

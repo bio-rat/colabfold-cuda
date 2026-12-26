@@ -1880,6 +1880,21 @@ static int foldMain(int argc, char** argv) {
       std::future<void> scoringStarted;
       matrixjson::WaitAll waitScoring(scoringStarted);       // (it reads samplesFast and this block's pointers)
       scoringStarted = matrixjson::spawn(startAllScoring);
+      const bool useConfP8 = confP8On() && cn >= 2 && !proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() &&
+                             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && TRUNK_PAIR16 && CONF_HALF &&
+                             triP8Mode() > 0 && hopperKernels();
+      static const bool confOptForGraph = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
+      static const int confGraphEnv = getenv("AF3_CONF_GRAPH") ? atoi(getenv("AF3_CONF_GRAPH")) : 1;
+      static const int confGraphMinN = getenv("AF3_CONF_GRAPH_MINN") ? atoi(getenv("AF3_CONF_GRAPH_MINN")) : 384;
+      const bool useConfGraph = confGraphOn() && confOptForGraph && GRAPHS && cn >= 3 && !STAGES && !shortHereAll &&
+                                (confGraphEnv >= 2 || t.n >= confGraphMinN) &&
+                                !M.flag("trunk.dialect.confidenceGlobalNorm") &&
+                                !M.flag("trunk.dialect.reembedConfidencePair") &&
+                                !M.flag("trunk.dialect.chaiConfidence") &&
+                                TRUNK_PAIR16 && CONF_HALF;
+      if (useConfP8) triP8BeginConf(true, t.n);
+      cudaGraphExec_t confGraph = nullptr;
+      bool confGraphFailed = false;
       for (int k = 0; k < (int)cn; ++k) {
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
         float* beta = pinBeta + (size_t)k * nD * 3;
@@ -1893,15 +1908,47 @@ static int foldMain(int argc, char** argv) {
         }
         float* dBeta = scratch<float>("conf.beta", (size_t)nD * 3);
         CK(cudaMemcpyAsync(dBeta, beta, (size_t)nD * 3 * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        if (useConfP8) triP8OnPass(k);
         const bool last = c0 + k + 1 == runs.size();
-        const bool consumeHere = last && lastGroup;
-        CONF_DEFER = &confSlots[k];
-        confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumeHere, {}, /*needPde=*/false);
-        CONF_DEFER = nullptr;
-        releaseConcatCopies(); memReport("confidence");
+        const bool consumeHere = !useConfGraph && last && lastGroup;
+        if (useConfGraph && k == 0) SCRATCH_ASKED.clear();
+        if (useConfGraph && k >= 1 && !confGraph && !confGraphFailed && sizeScratchForCapture()) {
+          cudaGraph_t cg;
+          CONF_DEFER = &confSlots[k];
+          CONF_GRAPH_SKIP_D2H = true;
+          CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+          confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, /*consumeTrunkPair=*/false, {}, /*needPde=*/false);
+          CK(cudaStreamEndCapture(STREAM, &cg));
+          CONF_GRAPH_SKIP_D2H = false;
+          CONF_DEFER = nullptr;
+          const cudaError_t made = cudaGraphInstantiate(&confGraph, cg, 0);
+          CK(cudaGraphDestroy(cg));
+          if (made == cudaErrorMemoryAllocation) {
+            cudaGetLastError(); confGraph = nullptr; confGraphFailed = true;
+            CONF_DEFER = &confSlots[k];
+            confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumeHere, {}, /*needPde=*/false);
+            CONF_DEFER = nullptr;
+          } else {
+            CK(made);
+            CK(cudaGraphLaunch(confGraph, STREAM));
+            confidenceEnqueueDeferD2H(confSlots[k]);
+          }
+        } else if (confGraph) {
+          CK(cudaGraphLaunch(confGraph, STREAM));
+          confidenceEnqueueDeferD2H(confSlots[k]);
+        } else {
+          CONF_DEFER = &confSlots[k];
+          confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumeHere, {}, /*needPde=*/false);
+          CONF_DEFER = nullptr;
+        }
+        if (!useConfGraph) releaseConcatCopies();
+        memReport("confidence");
         if (k == 0) scoringStarted.get();
         finishSampleHost(k);
       }
+      if (confGraph) { CK(cudaGraphExecDestroy(confGraph)); confGraph = nullptr; }
+      if (useConfGraph) releaseConcatCopies();
+      if (useConfP8) triP8EndFold();
       CK(cudaEventSynchronize(confSlots[cn - 1].ev));
       confMs += ms(confStart, clock());
     } else {

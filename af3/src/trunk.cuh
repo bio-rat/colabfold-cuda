@@ -5453,12 +5453,189 @@ inline const int* contactBinsDevice(int n, int bins) {
   contactBinsK<<<blocks((size_t)n * n), 256, 0, STREAM>>>(Idev("batch.contactClasses"), tableDev, out, n);
   return out;
 }
+// Architecture-universal (sm_80..sm_120) single-pass symmetric distogram contact probability kernel.
+// Eliminates disto.f32, disto.half, disto.logits, pairRowsF32K, TF32 linear, symmetriseK, and contactProbsK.
+template <class PT>
+__global__ void __launch_bounds__(128, 2)
+distogramContactFused64K(const PT* __restrict__ pair,
+                         const float* __restrict__ W,        // [128, 64] row-major FP32
+                         const float* __restrict__ bias,     // [64] or nullptr
+                         float symScale,
+                         const int* __restrict__ contactBins,
+                         const float* __restrict__ pairMask,
+                         float* __restrict__ out,
+                         int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int W_STRIDE = 132; // 128 + 4 words -> 0 bank conflicts
+  constexpr int X_STRIDE = 36;  // 32 + 4 words -> 0 bank conflicts
+  __shared__ uint32_t sW[64][W_STRIDE];
+  __shared__ uint32_t sX[4][16][X_STRIDE];
+  __shared__ float sBias[64];
+
+  auto cvtTf32 = [](float v) __attribute__((always_inline)) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+    return r;
+  };
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int groupID = lane >> 2;
+  const int tig = lane & 3;
+
+  if (tid < 64) sBias[tid] = bias ? (2.f * bias[tid]) : 0.f;
+  for (int idx = tid; idx < 128 * 64; idx += 128) {
+    sW[idx & 63][idx >> 6] = cvtTf32(W[idx]);
+  }
+  __syncthreads();
+
+  const int nb = (n + 15) >> 4;
+  const int totalBlks = (nb * (nb + 1)) >> 1;
+
+  for (int blk = (int)blockIdx.x; blk < totalBlks; blk += (int)gridDim.x) {
+    const int rev = totalBlks - 1 - blk;
+    int t = (int)(0.5f * (sqrtf(8.f * (float)rev + 1.f) - 1.f));
+    while (((t + 1) * (t + 2)) >> 1 <= rev) ++t;
+    while ((t * (t + 1)) >> 1 > rev) --t;
+    const int bi = nb - 1 - t;
+    const int bj = nb - 1 - (rev - ((t * (t + 1)) >> 1));
+    const int iBase = bi << 4;
+    const int jBase = bj << 4;
+
+    for (int rr = warp; rr < 16; rr += 4) {
+      const int i = iBase + rr;
+      if (i >= n) continue;
+
+      float d[8][4];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) { d[nt][0] = 0.f; d[nt][1] = 0.f; d[nt][2] = 0.f; d[nt][3] = 0.f; }
+
+      for (int kBase = 0; kBase < 128; kBase += 32) {
+        const int pInStep = lane >> 2;
+        const int kOff    = (lane & 3) << 3;
+#pragma unroll
+        for (int step = 0; step < 2; ++step) {
+          const int c = (step << 3) + pInStep;
+          const int j = jBase + c;
+          if (j < n) {
+            const uint4 uA = *reinterpret_cast<const uint4*>(pair + ((size_t)i * n + j) * 128 + kBase + kOff);
+            const uint4 uB = *reinterpret_cast<const uint4*>(pair + ((size_t)j * n + i) * 128 + kBase + kOff);
+            const PT* pA = reinterpret_cast<const PT*>(&uA);
+            const PT* pB = reinterpret_cast<const PT*>(&uB);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+              sX[warp][c][kOff + m] = cvtTf32(toF<PT>(pA[m]) + toF<PT>(pB[m]));
+            }
+          } else {
+#pragma unroll
+            for (int m = 0; m < 8; ++m) sX[warp][c][kOff + m] = 0u;
+          }
+        }
+        __syncwarp();
+
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+          const uint32_t a0 = sX[warp][groupID    ][kk + tig];
+          const uint32_t a1 = sX[warp][groupID + 8][kk + tig];
+          const uint32_t a2 = sX[warp][groupID    ][kk + tig + 4];
+          const uint32_t a3 = sX[warp][groupID + 8][kk + tig + 4];
+          const int kg = kBase + kk;
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const int nIdx = (nt << 3) + groupID;
+            const uint32_t b0 = sW[nIdx][kg + tig];
+            const uint32_t b1 = sW[nIdx][kg + tig + 4];
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(d[nt][0]), "+f"(d[nt][1]), "+f"(d[nt][2]), "+f"(d[nt][3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+          }
+        }
+      }
+
+      auto finishPair = [&](int c, int hi) __attribute__((always_inline)) {
+        const int j = jBase + c;
+        const bool valid = (j < n && j >= i);
+        float mx = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int col0 = (nt << 3) + (tig << 1);
+          float v0 = (d[nt][hi]     + sBias[col0])     * symScale;
+          float v1 = (d[nt][hi + 1] + sBias[col0 + 1]) * symScale;
+          d[nt][hi]     = v0;
+          d[nt][hi + 1] = v1;
+          mx = fmaxf(mx, v0);
+          mx = fmaxf(mx, v1);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+
+        const size_t ij = valid ? ((size_t)i * n + j) : 0;
+        const size_t ji = valid ? ((size_t)j * n + i) : 0;
+        const int cbIJ = valid ? contactBins[ij] : 0;
+        const int cbJI = valid ? ((i == j) ? cbIJ : contactBins[ji]) : 0;
+        float total = 0.f, cIJ = 0.f, cJI = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int col0 = (nt << 3) + (tig << 1);
+          const float p0 = __expf(d[nt][hi]     - mx);
+          const float p1 = __expf(d[nt][hi + 1] - mx);
+          total += p0 + p1;
+          if (col0     < cbIJ) cIJ += p0;
+          if (col0 + 1 < cbIJ) cIJ += p1;
+          if (col0     < cbJI) cJI += p0;
+          if (col0 + 1 < cbJI) cJI += p1;
+        }
+        total += __shfl_xor_sync(0xffffffffu, total, 1); total += __shfl_xor_sync(0xffffffffu, total, 2);
+        cIJ   += __shfl_xor_sync(0xffffffffu, cIJ,   1); cIJ   += __shfl_xor_sync(0xffffffffu, cIJ,   2);
+        cJI   += __shfl_xor_sync(0xffffffffu, cJI,   1); cJI   += __shfl_xor_sync(0xffffffffu, cJI,   2);
+        if (valid && tig == 0) {
+          const float inv = 1.f / total;
+          out[ij] = pairMask[ij] * cIJ * inv;
+          if (i != j) out[ji] = pairMask[ji] * cJI * inv;
+        }
+      };
+      finishPair(groupID,     0);
+      finishPair(groupID + 8, 2);
+    }
+  }
+#endif
+}
+inline bool launchDistogramContactFused64(Trunk& t, const int* contactBins, float* out, int bins) {
+  static const bool fuseOn = !(getenv("AF3_CONF_FUSE") && !atoi(getenv("AF3_CONF_FUSE")));
+  static const bool paeFuseOn = !(getenv("AF3_CONF_PAE_FUSE") && !atoi(getenv("AF3_CONF_PAE_FUSE")));
+  if (!fuseOn || !paeFuseOn || !t.p16 || t.C != 128 || bins != 64 || !bf16Kernels()) return false;
+  const std::string D = "trunk.distogram.";
+  if (hasW(D + "hidden") || lenW(D + "halfLogits") != (size_t)128 * 64) return false;
+  const float* Wd = W(D + "halfLogits");
+  const float* Bd = hasW(D + "halfLogitsBias") ? W(D + "halfLogitsBias") : nullptr;
+  const float symSc = distogramSymScale();
+  const int nb = (t.n + 15) >> 4;
+  const int totalBlks = (nb * (nb + 1)) >> 1;
+  WITH_P16({
+    static LF_TLS int gridCap = 0;
+    if (!gridCap) {
+      int dev = 0, sms = 0, maxB = 0;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      CK(cudaFuncSetAttribute(distogramContactFused64K<PT>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+      CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxB, distogramContactFused64K<PT>, 128, 0));
+      gridCap = sms * std::max(1, std::min(maxB, 4));
+    }
+    const unsigned grid = (unsigned)std::min(totalBlks, gridCap);
+    distogramContactFused64K<PT><<<grid, 128, 0, STREAM>>>(
+      reinterpret_cast<const PT*>(t.pair), Wd, Bd, symSc, contactBins, t.pairMask, out, t.n);
+  });
+  return true;
+}
 inline std::vector<float> contactProbabilities(Trunk& t) {
   if (!M.has("batch.contactClasses")) return {};
   int bins = (int)M.meta("trunk.distogram.bins");
   const int* contactBins = contactBinsDevice(t.n, bins);
   size_t pairs = (size_t)t.n * t.n;
   float* out = scratch<float>("disto.contact", pairs);
+  if (launchDistogramContactFused64(t, contactBins, out, bins)) return download(out, pairs);
   if (shortPair(pairs, t.C)) {
     // on a card short of room in blocks of rows: a row's symmetrised logit is its own half-logit plus the
     // transposed pair's, so each block projects its rows and the column entries gathered from the pair -
@@ -5502,7 +5679,9 @@ inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& ou
   const int* contactBins = contactBinsDevice(t.n, bins);
   size_t pairs = (size_t)t.n * t.n;
   float* out = scratch<float>("disto.contact", pairs);
-  if (shortPair(pairs, t.C)) {
+  if (launchDistogramContactFused64(t, contactBins, out, bins)) {
+    // fused single-pass TF32 distogram + contact probability done
+  } else if (shortPair(pairs, t.C)) {
     int n = t.n, C = t.C;
     size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(C, bins))));
     float* rowsT = scratch<float>("disto.rowsT", (R * n * C * (t.p16 ? 2 : 4) + 3) / 4);

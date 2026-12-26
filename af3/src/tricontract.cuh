@@ -592,6 +592,16 @@ inline void triP8BeginFold(bool eligible, int lastPass = 99, int n = 0) {
   CK(cudaMemsetAsync(st.dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float), STREAM));
   tci8::beginFold(true, lastPass, n);
 }
+inline void triP8BeginConf(bool eligible, int n) {
+  auto& st = triP8();
+  for (int i = 0; i < 16; ++i) st.pass0Ran[i] = false;
+  if (!eligible || triP8Mode() <= 0 || !hopperKernels()) { st.inTrunk = false; tci8::beginFold(false, 0, n); return; }
+  triP8Ensure();
+  st.pass = 0;
+  st.inTrunk = true;
+  CK(cudaMemsetAsync(st.dAmax, 0, 16 * sizeof(float), STREAM));
+  tci8::beginFold(false, 0, n);
+}
 inline void triP8EndFold() { tci8::endFold(); triP8().inTrunk = false; }
 inline void triP8OnPass(int pass) {
   auto& st = triP8();
@@ -612,6 +622,9 @@ inline int triP8Slot(const std::string& pre, bool outgoing) {
   } else if (pre.rfind("trunk.msaBlocks.", 0) == 0) {
     const int k = atoi(pre.c_str() + 16);
     if (k >= 0 && k < 8) return 112 + k * 2 + (outgoing ? 0 : 1);
+  } else if (pre.rfind("confidence.blocks.", 0) == 0) {
+    const int k = atoi(pre.c_str() + 18);
+    if (k >= 0 && k < 8) return k * 2 + (outgoing ? 0 : 1);
   }
   return -1;
 }
