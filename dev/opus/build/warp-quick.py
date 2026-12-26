@@ -2877,6 +2877,15 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         proto = fun.split("{", 1)[0].removeprefix("inline ").rstrip()
         require(h + fun in s and s.count(fun) == 1 and proto.count("(") == 1, "Unknown short dispatcher")
         src += tok_epi_decl(s, fun)
+        if "tokG8ShortOn(" in fun:
+            # C290's tk90 prefix already includes tokG8Env. Copy only missing one-line predicates.
+            for key in ("tokG8Env", "tokG8ShortOn"):
+                decl = "inline bool " + key + "()"
+                require(s.count(decl) == 1, "Unknown token gate predicate " + key)
+                line = block(s, decl, "\n").rstrip()
+                require(re.fullmatch(re.escape(decl) + r"[ \t]*\{[^{}\n]*\}", line), "Expected one-line " + key)
+                if decl not in src:
+                    src += line + "\n"
         if "tok90R400_128ctaK" in fun:
             # tok3 retains the original R400 kernels. tok400 uses the same launcher and replaces them.
             signature = "__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p)"
