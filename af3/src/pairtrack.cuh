@@ -2416,13 +2416,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         {
           static const bool gath8On = !(getenv("AF3_GATH8") && !atoi(getenv("AF3_GATH8")));
           const half* wOutP = Wh(pre + ".outputProjection");
-          fl90::GATE_OUT.out8Want = gath8On && whole && fp8TriHopper() && lfmath::allowApprox2() &&
-                                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !f8 && PAIR16 && MASK_ALL_ONES &&
-                                    C == 128 && Wd == 128 && heads == 4 && !outBias && !gateBias &&
-                                    fl90::GATE_OUT.want && fl90::GATE_OUT.in && !fl90::GATE_OUT.out &&
-                                    n >= 64 && pairs >= (size_t)h90Min() * h90Min() &&
-                                    (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans(n, wOutP))
-                                        : (gout90::FUSE_GIN.want && gout90::willGath8Gin(wOutP)));
+          const bool base8 = whole && lfmath::allowApprox2() &&
+                             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !f8 && PAIR16 && MASK_ALL_ONES &&
+                             C == 128 && Wd == 128 && heads == 4 && !outBias && !gateBias &&
+                             fl90::GATE_OUT.want && fl90::GATE_OUT.in && !fl90::GATE_OUT.out &&
+                             n >= 64 && pairs >= (size_t)h90Min() * h90Min();
+          fl90::GATE_OUT.out8Want = base8 && (
+              (gath8On && fp8TriHopper() &&
+               (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans(n, wOutP))
+                   : (gout90::FUSE_GIN.want && gout90::willGath8Gin(wOutP)))) ||
+              (!fp8TriHopper() && !tr && gout90::FUSE_GIN.want && gout90::willGath8Gin16()));
         }
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
@@ -2758,7 +2761,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     static const int toutTin16Env = getenv("AF3_TOUT_TIN16") ? atoi(getenv("AF3_TOUT_TIN16")) : -1;
     static const int toutTin16_3wgEnv = getenv("AF3_TOUT_TIN16_3WG") ? atoi(getenv("AF3_TOUT_TIN16_3WG")) : -1;
     static const int toutTin16MinNEnv = getenv("AF3_TOUT_TIN16_MINN") ? atoi(getenv("AF3_TOUT_TIN16_MINN")) : -1;
-    const int toutTin16MinN = toutTin16MinNEnv >= 0 ? toutTin16MinNEnv : (tout90::tt16HaccOn() && pTrim16On(n) ? 512 : 769);
+    const int toutTin16MinN = toutTin16MinNEnv >= 0 ? toutTin16MinNEnv : (tout90::tt16HaccOn() && pTrim16On(n) ? 512 : 640);
     static const bool tin16P16Ok = !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
     static const bool tin16_3wgFlagsOk =
         tin3Env8 && tinFoldEnv8 &&

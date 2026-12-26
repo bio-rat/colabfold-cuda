@@ -398,7 +398,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   auto issueXId = [&](int t) {
     int ar, b0; bool isEdge;
     tileCoordsById(t, ar, b0, isEdge);
-    if (GO_E8 && p.x8) {
+    if (p.x8) {
       barExpect(xFull + cw, 8192);
       if constexpr (EDGE) {
         if (isEdge) {
@@ -453,11 +453,21 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 
   uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them (only 0..7 used when GO_E8 && p.x8)
   auto loadX = [&] {
-    if (GO_E8 && p.x8) {
+    if (p.x8) {
       uint32_t e0[8], e1[8];
       ldTile128E8Raw(e0, e1, sXYu, wiw, lane);
+      if constexpr (GO_E8) {
 #pragma unroll
-      for (int c = 0; c < 8; ++c) { xr0[c] = e0[c]; xr1[c] = e1[c]; }
+        for (int c = 0; c < 8; ++c) { xr0[c] = e0[c]; xr1[c] = e1[c]; }
+      } else {
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+          xr0[2 * c]     = cvtE8Pair(e0[c], 0);
+          xr0[2 * c + 1] = cvtE8Pair(e0[c], 1);
+          xr1[2 * c]     = cvtE8Pair(e1[c], 0);
+          xr1[2 * c + 1] = cvtE8Pair(e1[c], 1);
+        }
+      }
     } else {
       ldTile128(xr0, xr1, sXYu, wiw, lane);
     }
@@ -2032,6 +2042,15 @@ inline bool willGath8Gin(const half* Wout) {
   auto wg8 = packGoE8(foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta));
   return wo8.first != nullptr && wg8.first != nullptr;
 }
+inline bool o8E4m3On() {
+  static const bool on = !(getenv("AF3_O8_E4M3") && !atoi(getenv("AF3_O8_E4M3")));
+  return on;
+}
+inline bool willGath8Gin16() {
+  static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN"))) &&
+                         !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
+  return on && !fp8TriHopper() && o8E4m3On() && !fl90::GATE_OUT.qb;
+}
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -2386,6 +2405,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGGE, false>), (size_t)LayGG::AF_O, "gout90::goutgGin90K<1,0,E>"); attr = true; }
       trunkPdlLaunchMask<4>(trunkPdlMask(true, n), goutgGin90K<true, false, ParamsGGE, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::AF_O, p);
     } else {
+      if (go.out8) {
+        p.x8 = 1;
+        p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                          { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                              { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C },
+                              { 128, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        fl90::GATE_OUT.out8 = false;
+      }
       const bool kvR = kvRnd16On(n);
       static const int gg3Wg16EnvE = getenv("AF3_GG_3WG16") ? atoi(getenv("AF3_GG_3WG16")) : 1;
       const bool gg3Edge16 = (gg3Wg16EnvE >= 2) || (gg3Wg16EnvE == 1 && waves2E == 3 && waves3E == 2);
@@ -2635,6 +2663,17 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGG, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0>"); attr = true; }
     trunkPdlLaunchMask<4>(trunkPdlMask(true, n), goutgGin90K<true, false, ParamsGG, false>, dim3(grid), dim3(LayGG::NTHR), (size_t)LayGG::SMEM, p);
   } else {
+    if (go.out8) {
+      p.x8 = 1;
+      if (p.tt) {
+        p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
+                          { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      } else {
+        p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered,
+                          { (uint64_t)C, rows, 1 }, { (uint64_t)C, rows * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      }
+      fl90::GATE_OUT.out8 = false;
+    }
     if (ggFold && ggK136) {
       static const int gg3Wg16Env = getenv("AF3_GG_3WG16") ? atoi(getenv("AF3_GG_3WG16")) : 0;   // (SXM 8-fold ABBA BAAB: 2-WG beats 3-WG at 1200 -8.0/-3.0 trk and 1400 -13.0/-11.9 trk; 200 edge gate at :2309 preserved)
       auto goGgK136 = [&](auto qpkTag) {

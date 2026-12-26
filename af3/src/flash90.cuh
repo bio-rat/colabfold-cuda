@@ -2622,6 +2622,25 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
           r[e4] = *reinterpret_cast<const uint32_t*>(&h2);
         }
         if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad = 1u;
+        if constexpr (std::is_same_v<OT, half> && D == 32 && !K8 && !GATED) {
+          if (p.out8) {
+            if (live && i < n && ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) hBad = 1u;
+            uint16_t b[4];
+#pragma unroll
+            for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+            const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+            const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+            const uint32_t K = (tig & 1) ? B : A;
+            const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+            if (live && i < n) {
+              const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+              const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+              *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                        + (size_t)i * p.outPosStride + h * D + off8) = out8;
+            }
+            continue;
+          }
+        }
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
         const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -2700,6 +2719,25 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
                 const float2 gv = __half22float2(asH2(side ? gb[et] : ga[et]));
                 r[e4] = cv(o[pos] * inv * sg(gv.x), o[pos + 1] * inv * sg(gv.y));
               }
+            }
+          }
+          if constexpr (std::is_same_v<OT, half> && D == 32 && !K8 && !GATED) {
+            if (p.out8) {
+              if (live && i < n && ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) atomicExch(&LF_FL_PVOVF, 1u);
+              uint16_t b[4];
+#pragma unroll
+              for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+              const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+              const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+              const uint32_t K = (tig & 1) ? B : A;
+              const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+              if (live && i < n) {
+                const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+                const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+                *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                          + (size_t)i * p.outPosStride + h * D + off8) = out8;
+              }
+              continue;
             }
           }
           const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
@@ -3211,16 +3249,33 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
           const half2 h2 = __floats2half2_rn(o[pos] * inv - p.vsub, o[pos + 1] * inv - p.vsub);
           r[e4] = *reinterpret_cast<const uint32_t*>(&h2);
         }
-        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-        const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-        const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-        if (live && i < n) {
-          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
-                                    + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+        if (p.out8) {
+          if (live && i < n && ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) atomicExch(&LF_FL_PVOVF, 1u);
+          uint16_t b[4];
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+          const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+          const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+          const uint32_t K = (tig & 1) ? B : A;
+          const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          if (live && i < n) {
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+          }
+        } else {
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+          const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+          const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+          if (live && i < n) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+          }
         }
       }
     }
@@ -3455,16 +3510,33 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
         r[e4] = *reinterpret_cast<const uint32_t*>(&h2);
       }
       if (live && i < n && ((m & 0x80008000u) || !isfinite(inv))) hBad = 1u;
-      const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-      const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-      const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-      const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-      const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-      const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-      if (live && i < n) {
-        const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-        *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
-                                  + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+      if (p.out8) {
+        if (live && i < n && ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u)) hBad = 1u;
+        uint16_t b[4];
+#pragma unroll
+        for (int e4 = 0; e4 < 4; ++e4) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[e4]) : "r"(r[e4]));
+        const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+        const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+        const uint32_t K = (tig & 1) ? B : A;
+        const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+        if (live && i < n) {
+          const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+          const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+          *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                    + (size_t)i * p.outPosStride + h * D + off8) = out8;
+        }
+      } else {
+        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+        const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+        const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+        if (live && i < n) {
+          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + wr) * p.outRowStride
+                                    + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+        }
       }
     }
     if (hBad) atomicExch(&LF_FL_PVOVF, 1u);
@@ -3978,18 +4050,41 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
-        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-        const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-        const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-        if (live && i < n) {
-          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
-                                    + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
-          if constexpr (PV_HACC) {
-            if (acc.overflowed(side) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+        if (p.out8) {
+          uint16_t b[4];
+#pragma unroll
+          for (int et = 0; et < 4; ++et) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[et]) : "r"(r[et]));
+          const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+          const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+          const uint32_t K = (tig & 1) ? B : A;
+          const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          if (live && i < n) {
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+            if constexpr (PV_HACC) {
+              if (acc.overflowed(side) || ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+            } else {
+              if ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
+            }
+          }
+        } else {
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+          const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+          const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+          if (live && i < n) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+            if constexpr (PV_HACC) {
+              if (acc.overflowed(side) || ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+            } else {
+              if ((expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3])) & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
+            }
           }
         }
       }
@@ -4612,18 +4707,36 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
-        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-        const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-        const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-        if (live && i < n) {
-          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)rowIdx * p.outRowStride
-                                    + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
-          bad |= expCarry2(acc.sideSum(r, side));
-          if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+        if (p.out8) {
+          uint16_t b[4];
+#pragma unroll
+          for (int et = 0; et < 4; ++et) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[et]) : "r"(r[et]));
+          const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+          const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+          const uint32_t K = (tig & 1) ? B : A;
+          const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          if (live && i < n) {
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)rowIdx * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+            bad |= expCarry2(acc.sideSum(r, side)) | expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3]);
+            if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+          }
+        } else {
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+          const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+          const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+          if (live && i < n) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)rowIdx * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+            bad |= expCarry2(acc.sideSum(r, side));
+            if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+          }
         }
       }
       if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
@@ -5575,18 +5688,36 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         uint32_t r[4];
 #pragma unroll
         for (int et = 0; et < 4; ++et) r[et] = acc.packOut(et, side, inv, p.vsub);
-        const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
-        const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
-        const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
-        const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
-        const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
-        const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
-        if (live && i < n) {
-          const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
-          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)rowIdx * p.outRowStride
-                                    + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
-          bad |= expCarry2(acc.sideSum(r, side));
-          if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+        if (p.out8) {
+          uint16_t b[4];
+#pragma unroll
+          for (int et = 0; et < 4; ++et) asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[et]) : "r"(r[et]));
+          const uint32_t A = (uint32_t)b[0] | ((uint32_t)b[1] << 16);
+          const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
+          const uint32_t K = (tig & 1) ? B : A;
+          const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          if (live && i < n) {
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)rowIdx * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + off8) = out8;
+            bad |= expCarry2(acc.sideSum(r, side)) | expCarry2(r[0]) | expCarry2(r[1]) | expCarry2(r[2]) | expCarry2(r[3]);
+            if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+          }
+        } else {
+          const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
+          const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
+          const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
+          const uint32_t q0v = (tig & 1) ? s23 : r[2], q1v = (tig & 1) ? r[3] : s23;
+          const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0v, 2);
+          const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1v, 2);
+          if (live && i < n) {
+            const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
+            *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)rowIdx * p.outRowStride
+                                      + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
+            bad |= expCarry2(acc.sideSum(r, side));
+            if constexpr (EF == 24) if (ovfBad & (side ? 0x80000000u : 0x00008000u)) bad |= 0x80008000u;
+          }
         }
       }
       if (bad & 0x80008000u) { atomicExch(p.pvOvf, 1u); }
@@ -10023,6 +10154,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
       if constexpr (std::is_same_v<OT, half>) {
+        const bool out8_16 = !fp8TriHopper() && GATE_OUT.out8Want && GATE_OUT.in && !GATE_OUT.out &&
+                             rows == (size_t)n && heads == 4 && D == 32 && ors == (size_t)n * 128 && ops == 128;
+        auto armOut8_16 = [&]() {
+          if (out8_16) {
+            p.out8 = true;
+            p.out = reinterpret_cast<half*>(reinterpret_cast<uint8_t*>(out) + at * ors);
+            if (at == 0) GATE_OUT.out8 = true;
+          }
+        };
         static const bool mixedOn = !(getenv("AF3_FL_MIXED") && !atoi(getenv("AF3_FL_MIXED")));
         const bool mixed = mixedOn && rb && sms >= 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
@@ -10067,6 +10207,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
             }
           }
+          if (at == 0 && r == rows) armOut8_16();
           oddQueries<false>(p, qt1, sms);
           continue;
         }
@@ -10074,6 +10215,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (s200Qq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
           const int last = (n - 1) % BK + 1;
           const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
+          if (at == 0 && r == rows) armOut8_16();
           if (last <= 16) shortBias200<16>(p, blocks);
           else if (last <= 32) shortBias200<32>(p, blocks);
           else if (last <= 48) shortBias200<48>(p, blocks);
@@ -10218,6 +10360,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.kvf = kvFirst(false, pl16.mode == 3);
             vsg.ok = true;
             p.vsub = vShift; vshg.ok = true;
+            if (!(lbOn && n >= 769 && n <= 832)) armOut8_16();
             // (claude, ChatGPT #154: 4 rows x 4 query tiles, quads then triples, NST=2 - auto for 961..1400 when qt1 % 4 != 1;
             // SXM 16b ABAB byte-exact: 1000 -38.4 ms (-0.67%), 1200 -56.1 ms (-0.66%), 1400 -3.3 ms (trunk -11.1 ms);
             // after #230b integer-peak eliminated 16b 4x4 LAST64 EF24 RH=true spills (STACK 24->0), 4x4 also beats 4x3 byte-exact at n=1400 --approx
