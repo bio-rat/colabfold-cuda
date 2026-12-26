@@ -1042,9 +1042,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
   }
   // (#405 / #1114: fine-sigma phase from the first step ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
-  //  switches #405 FP8 atom attention back to f16 (160+40 on default geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A,
-  //  3 captures; Fable 12/12 bond SDs <=0.81%; non-default --schedule=karras is untested for bonds at 0.08 A), and optionally
-  //  switches atom FFN to f16 when AF3_ATOM_FFN_LATE1A=1 (default OFF). Always reset on exit.)
+  //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
+  //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
+  //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
   struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && fp8TriHopper() && lfmath::allowApprox2() &&

@@ -5438,7 +5438,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
 }
 
 inline bool atomFfnLate1AOn() {
-  static const bool on = getenv("AF3_ATOM_FFN_LATE1A") && atoi(getenv("AF3_ATOM_FFN_LATE1A")) != 0;
+  static const bool on = !(getenv("AF3_ATOM_FFN_LATE1A") && !atoi(getenv("AF3_ATOM_FFN_LATE1A")));
   return on;
 }
 inline bool useLn(int C, int H, size_t A) {

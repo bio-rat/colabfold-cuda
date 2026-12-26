@@ -180,7 +180,7 @@ inline int approxLevel() { return APPROX_MODE > 0 ? APPROX_MODE : 0; }
 inline bool allowApprox() { return APPROX_MODE > 0; }
 inline bool allowApprox2() { return APPROX_MODE >= 2; }
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
-//  native FP8 atom attention switches back to f16; optional AF3_ATOM_FFN_LATE1A=1 also switches atom FFN to f16)
+//  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
