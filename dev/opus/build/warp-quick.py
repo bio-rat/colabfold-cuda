@@ -964,7 +964,12 @@ def projection_headers(files, name, src, kernel_name):
     h += src[src.index("struct LayT3 {"):span(src, "goutTrans3K")[0]]
     if kernel_name == "goutTrans3F16K":
         gap = src[span(src, "goutTrans3K")[2]:span(src, kernel_name)[0]]
-        require(not re.sub(r"//.*", "", gap).strip(), "Unexpected helpers in the 16-bit kernel preamble")
+        gap = re.sub(r"//.*", "", gap)
+        # The fused 8-bit Tin kernel can sit between the two gate projections.
+        if "goutTrans3TinE8K(" in gap:
+            start, _, end = span(gap, "goutTrans3TinE8K")
+            gap = gap[:start] + gap[end:]
+        require(not gap.strip(), "Unexpected helpers in the 16-bit kernel preamble")
     return h
 
 
@@ -3914,8 +3919,9 @@ def gg_state(driver, base):
     uses = set(capture(["nm","-u",str(driver)]).split())
     shared = {t[2] for row in capture(["nm","--defined-only",str(base)]).splitlines()
               if len(t:=row.split())==3 and t[1] in ("u","V")}
-    if "_ZN4fl908Q_PACKEDE" in uses or "_ZN4fl908Q_PACKEDE" in shared:
-        symbols.add("_ZN4fl908Q_PACKEDE")
+    for flag in ("_ZN4fl908Q_PACKEDE", "_ZN4fl9011Q8_16_ARMEDE"):
+        if flag in uses or flag in shared:
+            symbols.add(flag)
     require(symbols <= uses and symbols <= shared, "Missing shared GG job state or unsupported storage model")
 
 
@@ -4001,6 +4007,10 @@ extern LF_TLS bool V8T_ONLY, V8T_BIAST, BLK32K_ONLY, Q_COMPACT;
 """
     policy = part(c, "inline int compactQEnv(", "inline uint8_t* v8tScratch(")
     host += gg_kv_policy(policy)
+    if "fl90::Q8_16_ARMED" in s:
+        require(c.count("inline LF_TLS bool Q8_16_ARMED = false;") == 1, "Unknown Q8 query state")
+        host += "extern LF_TLS bool Q8_16_ARMED;\n"
+        host += decl(fl, "inline unsigned* pvOvfPtr(")
     if "fl90::Q_PACKED" in s:
         require(c.count("inline LF_TLS bool Q_PACKED = false;") == 1, "Unknown packed query state")
         require(c.count("inline bool qPackedOn(int n)") == 1, "Unknown packed query policy")
