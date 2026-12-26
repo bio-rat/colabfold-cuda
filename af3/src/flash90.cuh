@@ -466,6 +466,7 @@ struct Params {
   bool out8 = false;         // (#438B: write gathered directly as e4m3 [rows][n][128], 16B private LDSM order)
   uint8_t mProd = 0;         // (#723: streamRows16_4x4K, tail 33..48: bias / KV / Q from three producer warps, see flMultiProd48; in the tail
                              //  padding: every older field keeps its offset)
+  bool q8e4m3 = false;       // (16a2 static-scale E4M3 Q8 storage, decoded to FP16 before HGMMA; fits in trailing padding)
 };
 static_assert(sizeof(CUtensorMap) == 128 &&
               ((alignof(CUtensorMap) == 64 && sizeof(Params) == 1088) ||
@@ -3825,7 +3826,44 @@ inline void keepKV(const Params& p) {
 #ifndef AF3_BS16
 #define AF3_BS16 1   // (gemini: bias-stationary EF24 quads in streamRows16_4x2K and streamRows16_4x4K LAST 48/64 [full-hold !SPLIT, half-hold SPLIT]; 0 = pre-C147 layout)
 #endif
-template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool PV_HACC = false>
+// In-place decode of one 4-row Q_TILE from E4M3 SW32 in [tileAddr+8192..tileAddr+16383] to FP16 SW64 in [tileAddr..tileAddr+16383] (+0 B SMEM).
+// Phase 1 writes r=0,1 into [0..8191] (non-overlapping with [8192..16383]) to hide LDS.128 latency before one WG barrier + Phase 2 r=2,3.
+#if LF_FL90
+FL90_DEVI void decodeQ8TileInPlace(uint32_t tileAddr, uint32_t barId, int tid) {
+  const uint32_t lt = (uint32_t)(tid & 127);
+  const uint32_t row = lt >> 1, hf = lt & 1u;
+  const uint32_t srcOff = row * 32u + ((hf ^ ((row >> 2) & 1u)) << 4);
+  const uint32_t sw64 = (row >> 1) & 3u;
+  const uint32_t dstOff0 = row * 64u + (((hf * 2u) ^ sw64) << 4);
+  const uint32_t dstOff1 = row * 64u + (((hf * 2u + 1u) ^ sw64) << 4);
+  uint4 raw[4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r)
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(raw[r].x), "=r"(raw[r].y), "=r"(raw[r].z), "=r"(raw[r].w)
+                 : "r"(tileAddr + 8192u + (uint32_t)r * 2048u + srcOff) : "memory");
+  auto cvtStore = [&](int r, uint4 v) __attribute__((always_inline)) {
+    uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"((uint16_t)(v.x & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"((uint16_t)(v.x >> 16)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t)(v.y & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h3) : "h"((uint16_t)(v.y >> 16)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h4) : "h"((uint16_t)(v.z & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h5) : "h"((uint16_t)(v.z >> 16)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h6) : "h"((uint16_t)(v.w & 0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h7) : "h"((uint16_t)(v.w >> 16)));
+    const uint32_t base = tileAddr + (uint32_t)r * 4096u;
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(base + dstOff0), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(base + dstOff1), "r"(h4), "r"(h5), "r"(h6), "r"(h7) : "memory");
+  };
+  cvtStore(0, raw[0]);
+  cvtStore(1, raw[1]);
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(barId) : "memory");
+  cvtStore(2, raw[2]);
+  cvtStore(3, raw[3]);
+}
+#endif
+template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool PV_HACC = false, bool Q8_16 = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 2;
@@ -3899,7 +3937,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           if (!soloQ) tma3(dst + Q_TILE, &p.mq8, qFull + qs, h * D, q0 + BQ, row0);
         } else {
           const int q1 = (q0 + BQ < n) ? (q0 + BQ) : q0;
-          barExpect(qFull + qs, Q_PAIR);
+          barExpect(qFull + qs, Q8_16 ? (uint32_t)Q_TILE : (uint32_t)Q_PAIR);
           tma3(dst,          &p.mq8, qFull + qs, h * D, q0, row0);
           tma3(dst + Q_TILE, &p.mq8, qFull + qs, h * D, q1, row0);
         }
@@ -4255,7 +4293,37 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     if constexpr (BS4X2) {
       // #623a (gemini, adapted from fable #622): hold both Q rows in registers (16 regs) -> 100% register-A HGMMA_RS QK + immediate qEmpty release (bit-exact, 0 spills, 0 C7512).
       uint32_t qRegA[2][4], qRegB[2][4];
-      {
+      if constexpr (Q8_16) {
+        const uint32_t qAAddr8 = __shfl_sync(~0u, smBase + O_Q + (uint32_t)qSlot * Q_PAIR + (uint32_t)bsTq * Q_TILE + (uint32_t)rA * 2048u, 0);
+        const uint32_t qBAddr8 = qAAddr8 + 2048u;
+        const int rr = warp * 16 + (lane & 15);
+        const int sw = (rr >> 2) & 1;
+        const uint32_t off8 = (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw));
+        uint32_t qa[4], qb[4];
+        ldsm4x(qa, qAAddr8 + off8);
+        ldsm4x(qb, qBAddr8 + off8);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (lane == 0) barArrive(qEmpty + qSlot);
+        const int srcLo = (g << 2) | (tig >> 1), srcHi = srcLo | 2;
+        const bool hi16 = (tig & 1) != 0;
+        auto unpackQ8 = [&](const uint32_t (&q8)[4], uint32_t (&qReg)[2][4]) __attribute__((always_inline)) {
+#pragma unroll
+          for (int kq = 0; kq < 2; ++kq) {
+            const uint32_t w0 = __shfl_sync(~0u, q8[2 * kq],     srcLo);
+            const uint32_t w1 = __shfl_sync(~0u, q8[2 * kq + 1], srcLo);
+            const uint32_t w2 = __shfl_sync(~0u, q8[2 * kq],     srcHi);
+            const uint32_t w3 = __shfl_sync(~0u, q8[2 * kq + 1], srcHi);
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][0]) : "h"((uint16_t)(hi16 ? (w0 >> 16) : (w0 & 0xffffu))));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][1]) : "h"((uint16_t)(hi16 ? (w1 >> 16) : (w1 & 0xffffu))));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][2]) : "h"((uint16_t)(hi16 ? (w2 >> 16) : (w2 & 0xffffu))));
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][3]) : "h"((uint16_t)(hi16 ? (w3 >> 16) : (w3 & 0xffffu))));
+          }
+        };
+        unpackQ8(qa, qRegA);
+        unpackQ8(qb, qRegB);
+        fenceR(qRegA[0]); fenceR(qRegA[1]); fenceR(qRegB[0]); fenceR(qRegB[1]);
+      } else {
         const int rr = warp * 16 + (lane & 15);
         const int sw = (rr >> 1) & 3;
         ldsm4x(qRegA[0], qAAddr + (uint32_t)(rr * 64 + 16 * ((0 + (lane >> 4)) ^ sw)));
@@ -4374,6 +4442,18 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
     constexpr int EF = decltype(efTag)::value;
     constexpr bool SOLO = decltype(soloTag)::value;
     constexpr bool HACC = decltype(haccTag)::value;
+#if !defined(AF3_BS16) || AF3_BS16
+    if constexpr (LAST == 32 && RH && EF == 28 && !SOLO && HACC) {
+      if (p.q8e4m3) {
+        auto kernel = streamRows16_4x2K<LAST, RH, EF, SOLO, HACC, true>;
+        static LF_TLS bool readyQ8 = false;
+        if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, p.n), kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p);
+        return;
+      }
+    }
+#endif
+    if (p.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x2 (n=%d LAST=%d RH=%d EF=%d SOLO=%d HACC=%d)\n", p.n, LAST, (int)RH, EF, (int)SOLO, (int)HACC); lfExit(1); }
     auto kernel = streamRows16_4x2K<LAST, RH, EF, SOLO, HACC>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -4404,7 +4484,7 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
 }
 // 16-bit R=4 rows x TQ=3 query tiles (enabled by PV_HACC: S(16) + 3*PVAcc<true>(30) = 46 regs < 56 FP32 4x2).
 // NST=3, QSLOTS=1, 223,296 B SMEM; decomposes qt1 = 3*nTrip + 2*nPair (zero dummy tiles, -20%..-30% KV passes across 600..1400).
-template <int LAST, bool ROW_HEADS, int EXPF = 16>
+template <int LAST, bool ROW_HEADS, int EXPF = 16, bool Q8_16 = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
   constexpr bool QPK = (EXPF >= 400);
   constexpr bool BT  = (((EXPF % 400) / 200) != 0);
@@ -4493,10 +4573,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-        barExpect(qFull, isPair ? (uint32_t)(2 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3(qDst,          &p.mq8, qFull, qC0, q0,      qR0);
-        tma3(qDst + Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0);
-        if (!isPair) tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+        constexpr uint32_t qTileTx = Q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+        constexpr uint32_t qOff8   = Q8_16 ? 8192u : 0u;
+        barExpect(qFull, isPair ? (2u * qTileTx) : (3u * qTileTx));
+        tma3(qDst + qOff8,              &p.mq8, qFull, qC0, q0,      qR0);
+        tma3(qDst + Q_TILE + qOff8,     &p.mq8, qFull, qC0, q0 + BQ, qR0);
+        if (!isPair) tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
         const uint32_t stgBytes = isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
 #pragma unroll 1
         for (int t = kvPre; t < tiles; ++t, ++u) {
@@ -4581,7 +4663,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (!(FZ ? true : p.qPre)) {       // (QH)
+    if constexpr (Q8_16) {
+      if (wg < (isPair ? 2 : 3))
+        decodeQ8TileInPlace(smBase + O_Q + (uint32_t)wg * Q_TILE, (uint32_t)(wg + 1), tid);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+    } else if (!(FZ ? true : p.qPre)) {       // (QH)
       if constexpr (USE_BS16_4X3) {
         if (isPair) {
           const uint32_t bsTq = (uint32_t)(wg >> 1), rA = (uint32_t)((wg & 1) * 2);
@@ -5090,17 +5177,38 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
   fillTailBal(ps, sms, 2, nTrip + nPair, nTrip);
   constexpr size_t SMEM = 223296;
   auto go = [&](auto rhTag, auto efTag) {
-    auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
+    constexpr bool RH = decltype(rhTag)::value;
+    constexpr int EF = decltype(efTag)::value;
+#if !defined(AF3_BS16) || AF3_BS16
+    if constexpr (LAST == 32 && RH && (EF == 428 || EF == 628)) {
+      if (ps.q8e4m3) {
+        auto kernel = streamRows16_4x3K<LAST, RH, EF, true>;
+        static LF_TLS bool readyQ8 = false;
+        if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+        if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+          auto frozen = streamRows16_4x3K<LAST, RH, flFz(EF), true>;
+          static LF_TLS bool readyFzQ8 = false;
+          if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+          kernel = frozen;
+        }
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+        if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
+        return;
+      }
+    }
+#endif
+    if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x3 (n=%d LAST=%d RH=%d EF=%d)\n", ps.n, LAST, (int)RH, EF); lfExit(1); }
+    auto kernel = streamRows16_4x3K<LAST, RH, EF>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
-      auto frozen = streamRows16_4x3K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value)>;
+    if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+      auto frozen = streamRows16_4x3K<LAST, RH, flFz(EF)>;
       static LF_TLS bool readyFz = false;
       if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
       kernel = frozen;
     }
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
-    if constexpr (((decltype(efTag)::value % 400) / 200) != 0) ++BIAST16_LAUNCHES;
+    if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
   };
   static const bool p6Off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
   auto goEf = [&](auto rhTag) {
@@ -5127,7 +5235,7 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
 // exchanged and read by ldmatrix.trans, as streamRows8_4x4K's BT form does)
 // (fable, ChatGPT #676: HPAIR = the row-major items with heads 0 + 1 in one sweep over the row groups and 2 + 3 in the next - same
 // (row group, head, query tile) items, other order; a wave then holds two heads' bias and K / V instead of four. Host: headPairOn)
-template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false>
+template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false, bool Q8_16 = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
   constexpr bool Q6_OPT = (EXPF >= 200);
   constexpr int EF_RAW = EXPF % 200;
@@ -5353,12 +5461,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         } else if (pt == 64) {
           int q0, row0, h; bool isPair;
           const uint32_t qDst = su(smem) + O_Q;
+          constexpr uint32_t qTileTx = Q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+          constexpr uint32_t qOff8   = Q8_16 ? 8192u : 0u;
           if constexpr (Q6) {
             auto loLoad = [&](int k, int q0, int row0, int h) {   // (tiles 0 / 1 of item k into bank k & 1)
               const int b = k & 1;
               if (k > 1) barWait(qEmpty + b, (uint32_t)(((k >> 1) - 1) & 1));
-              const uint32_t d = qDst + (uint32_t)(b * 4 * Q_TILE);
-              barExpect(qFull + b, (uint32_t)(2 * Q_TILE));
+              const uint32_t d = qDst + (uint32_t)(b * 4 * Q_TILE) + qOff8;
+              barExpect(qFull + b, 2u * qTileTx);
               const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
               tma3(d,          &p.mq8, qFull + b, qC0, q0,      qR0);
               tma3(d + Q_TILE, &p.mq8, qFull + b, qC0, q0 + BQ, qR0);
@@ -5368,9 +5478,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             for (int k = 0;; ++k) {
               if (k > 0) barWait(qEmpty + 2, (uint32_t)((k - 1) & 1));
               const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-              barExpect(qFull + 2, (uint32_t)(isPair ? Q_TILE : 2 * Q_TILE));
-              tma3(qDst + 2 * Q_TILE, &p.mq8, qFull + 2, qC0, q0 + 2 * BQ, qR0);
-              if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull + 2, qC0, q0 + 3 * BQ, qR0);
+              barExpect(qFull + 2, isPair ? qTileTx : (2u * qTileTx));
+              tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull + 2, qC0, q0 + 2 * BQ, qR0);
+              if (!isPair) tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull + 2, qC0, q0 + 3 * BQ, qR0);
               if (!itemAt(k + 1, q0, row0, h, isPair)) return;
               loLoad(k + 1, q0, row0, h);
             }
@@ -5378,20 +5488,20 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
             const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-            barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-            tma3(qDst,              &p.mq8, qFull, qC0, q0,          qR0);
-            tma3(qDst + Q_TILE,     &p.mq8, qFull, qC0, q0 + BQ,     qR0);
+            barExpect(qFull, (!P8 && isPair) ? (3u * qTileTx) : (4u * qTileTx));
+            tma3(qDst + qOff8,              &p.mq8, qFull, qC0, q0,          qR0);
+            tma3(qDst + Q_TILE + qOff8,     &p.mq8, qFull, qC0, q0 + BQ,     qR0);
             if constexpr (P8) {
               if (isPair) {
-                tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0,      qR0 + 4);
-                tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0 + 4);
+                tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0,      qR0 + 4);
+                tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + BQ, qR0 + 4);
               } else {
-                tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
-                tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
+                tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+                tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
               }
             } else {
-              tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
-              if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
+              tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+              if (!isPair) tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
             }
           }
         }
@@ -5403,23 +5513,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       uint32_t u = 0; int kvPre = 0;
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
+      constexpr uint32_t qTileTx = Q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
+      constexpr uint32_t qOff8   = Q8_16 ? 8192u : 0u;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
-        barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3(qDst,          &p.mq8, qFull, qC0, q0,      qR0);
-        tma3(qDst + Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0);
+        barExpect(qFull, (!P8 && isPair) ? (3u * qTileTx) : (4u * qTileTx));
+        tma3(qDst + qOff8,          &p.mq8, qFull, qC0, q0,      qR0);
+        tma3(qDst + Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + BQ, qR0);
         if constexpr (P8) {
           if (isPair) {
-            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0,      qR0 + 4);
-            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0 + 4);
+            tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0,      qR0 + 4);
+            tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + BQ, qR0 + 4);
           } else {
-            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
-            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
+            tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+            tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
           }
         } else {
-          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
-          if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
+          tma3(qDst + 2 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+          if (!isPair) tma3(qDst + 3 * Q_TILE + qOff8, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
         }
         const uint32_t stgBytes = P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 8 * KV_ROW) : (uint32_t)(4 * BIAS_B + 4 * KV_ROW))
                                      : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG);
@@ -5542,7 +5654,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         *reinterpret_cast<uint4*>(qp + r * D + tig * 8) = v;
       }
     };
-    if (!(FZ ? true : p.qPre)) {       // (QH)
+    if constexpr (Q8_16) {
+      if (P8 || USE_4P || !isPair) {
+        const uint32_t qBsAddr = smBase + O_Q + (uint32_t)(wg + ((Q6 && wg < 2) ? 4 * (k & 1) : 0)) * Q_TILE;
+        decodeQ8TileInPlace(qBsAddr, (uint32_t)(wg + 1), tid);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        if constexpr (USE_BS16) asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+        else                    asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+      } else {
+        if (wg < 3) {
+          const uint32_t qBsAddr = smBase + O_Q + (uint32_t)(wg + ((Q6 && wg < 2) ? 4 * (k & 1) : 0)) * Q_TILE;
+          decodeQ8TileInPlace(qBsAddr, (uint32_t)(wg + 1), tid);
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
+      }
+    } else if (!(FZ ? true : p.qPre)) {       // (QH)
       if ((P8 || USE_4P || !isPair) && USE_BS16) {
         const uint32_t qBsOff = O_Q + (uint32_t)(wg + ((Q6 && wg < 2) ? 4 * (k & 1) : 0)) * Q_TILE;
         scaleQTile(qBsOff);
@@ -6590,23 +6717,43 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   const bool useP6 = lfmath::allowApprox2() && !p6Off;
   constexpr size_t SMEM = 198656 + 6 * 8;
   auto goSplit = [&](auto efTag, auto btTag, auto qpkTag) {
+    constexpr int EFV = decltype(efTag)::value;
     constexpr bool BTV = decltype(btTag)::value, QPV = decltype(qpkTag)::value;
 #if !defined(AF3_BS16) || AF3_BS16
-    constexpr size_t SMEM = decltype(efTag)::value == 0 ? 198656 + 6 * 8 : 231424 + 10 * 8;   // (#788: six query tiles in the bias-stationary body)
+    constexpr size_t SMEM = EFV == 0 ? 198656 + 6 * 8 : 231424 + 10 * 8;   // (#788: six query tiles in the bias-stationary body)
 #else
     constexpr size_t SMEM = 198656 + 6 * 8;
 #endif
     ps.mProd = 1;
-    auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true, BTV, false, QPV>;
+#if !defined(AF3_BS16) || AF3_BS16
+    if constexpr (LAST == 48 && EFV == 28 && QPV) {
+      if (ps.q8e4m3) {
+        auto kernel = streamRows16_4x4K<LAST, true, EFV, true, BTV, false, QPV, true>;
+        static LF_TLS bool readyQ8 = false;
+        if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+        if constexpr (flFz(EFV) >= 100) if (flFrozen16(ps, true)) {
+          auto frozen = streamRows16_4x4K<LAST, true, flFz(EFV), true, BTV, false, QPV, true>;
+          static LF_TLS bool readyFzQ8 = false;
+          if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+          kernel = frozen;
+        }
+        if constexpr (BTV) ++BIAST16_LAUNCHES;
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+        return;
+      }
+    }
+#endif
+    if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 SPLIT (n=%d EF=%d QPK=%d)\n", ps.n, EFV, (int)QPV); lfExit(1); }
+    auto kernel = streamRows16_4x4K<LAST, true, EFV, true, BTV, false, QPV>;
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
-      auto frozen = streamRows16_4x4K<LAST, true, flFz(decltype(efTag)::value), true, BTV, false, QPV>;
+    if constexpr (flFz(EFV) >= 100) if (flFrozen16(ps, true)) {
+      auto frozen = streamRows16_4x4K<LAST, true, flFz(EFV), true, BTV, false, QPV>;
       static LF_TLS bool readyFz = false;
       if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
       kernel = frozen;
     }
-    if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+    if constexpr (BTV) ++BIAST16_LAUNCHES;
     trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
   };
   if constexpr (LAST == 48) {
@@ -6635,16 +6782,35 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       auto launchP8 = [&](auto rhTag, auto btTag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;   // (GCC 11 rejects decltype(rhTag)::value inside the nested if constexpr below)
         auto goP8 = [&](auto efTag, auto qpkTag) {
-          auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value, false, decltype(btTag)::value, false, decltype(qpkTag)::value>;
+          constexpr int EFV = decltype(efTag)::value;
+          constexpr bool QPV = decltype(qpkTag)::value;
+          if constexpr (EFV == 30 && QPV) {
+            if (ps.q8e4m3) {
+              auto kernel = streamRows16_4x4K<LAST, RHV, EFV, false, BTV, false, QPV, true>;
+              static LF_TLS bool readyQ8 = false;
+              if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); readyQ8 = true; }
+              if constexpr (flFz(EFV) >= 100) if (flFrozen16(ps, true)) {
+                auto frozen = streamRows16_4x4K<LAST, RHV, flFz(EFV), false, BTV, false, QPV, true>;
+                static LF_TLS bool readyFzQ8 = false;
+                if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); readyFzQ8 = true; }
+                kernel = frozen;
+              }
+              if constexpr (BTV) ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_P8, ps);
+              return;
+            }
+          }
+          if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 P8 (n=%d EF=%d QPK=%d)\n", ps.n, EFV, (int)QPV); lfExit(1); }
+          auto kernel = streamRows16_4x4K<LAST, RHV, EFV, false, BTV, false, QPV>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); ready = true; }
-          if constexpr (flFz(decltype(efTag)::value) >= 100) if (flFrozen16(ps, true)) {
-            auto frozen = streamRows16_4x4K<LAST, RHV, flFz(decltype(efTag)::value), false, BTV, false, decltype(qpkTag)::value>;
+          if constexpr (flFz(EFV) >= 100) if (flFrozen16(ps, true)) {
+            auto frozen = streamRows16_4x4K<LAST, RHV, flFz(EFV), false, BTV, false, QPV>;
             static LF_TLS bool readyFz = false;
             if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_P8)); readyFz = true; }
             kernel = frozen;
           }
-          if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+          if constexpr (BTV) ++BIAST16_LAUNCHES;
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_P8, ps);
         };
         auto goP8Q = [&](auto efTag) {
@@ -6668,11 +6834,29 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     if constexpr (!decltype(rhTag)::value && (EF == 0 || IS_EF24)) {
       if (ps.biasT) {   // (fable, #333 for 16-bit: BT forms exist for the Blk32K call's row-major items + plain / mode-3 exps only - biasT16Takes)
         auto launchBT = [&](auto qpkTag) {
-          auto kernel = streamRows16_4x4K<LAST, false, EF, false, true, false, decltype(qpkTag)::value>;
+          constexpr bool QPV = decltype(qpkTag)::value;
+          if constexpr (EF == 28 && QPV) {
+            if (ps.q8e4m3) {
+              auto kernel = streamRows16_4x4K<LAST, false, EF, false, true, false, QPV, true>;
+              static LF_TLS bool readyQ8 = false;
+              if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+              if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+                auto frozen = streamRows16_4x4K<LAST, false, flFz(EF), false, true, false, QPV, true>;
+                static LF_TLS bool readyFzQ8 = false;
+                if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+                kernel = frozen;
+              }
+              ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+              return;
+            }
+          }
+          if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 BT (n=%d EF=%d QPK=%d)\n", ps.n, EF, (int)QPV); lfExit(1); }
+          auto kernel = streamRows16_4x4K<LAST, false, EF, false, true, false, QPV>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
           if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
-            auto frozen = streamRows16_4x4K<LAST, false, flFz(EF), false, true, false, decltype(qpkTag)::value>;
+            auto frozen = streamRows16_4x4K<LAST, false, flFz(EF), false, true, false, QPV>;
             static LF_TLS bool readyFz = false;
             if (!readyFz) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFz = true; }
             kernel = frozen;
@@ -6691,6 +6875,23 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       if (ps.biasT) {   // (gemini #789: ROW_HEADS LAST48 EF28 BT forms, both HPAIR and stock order, both packed and unpacked Q)
         auto launchRhBT = [&](auto hpTag, auto qpkTag) {
           constexpr bool HPV = decltype(hpTag)::value, QPV = decltype(qpkTag)::value;
+          if constexpr (QPV) {
+            if (ps.q8e4m3) {
+              auto kernel = streamRows16_4x4K<LAST, true, EF, false, true, HPV, QPV, true>;
+              static LF_TLS bool readyQ8 = false;
+              if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+              if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+                auto frozen = streamRows16_4x4K<LAST, true, flFz(EF), false, true, HPV, QPV, true>;
+                static LF_TLS bool readyFzQ8 = false;
+                if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+                kernel = frozen;
+              }
+              ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+              return;
+            }
+          }
+          if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 RhBT (n=%d EF=%d QPK=%d)\n", ps.n, EF, (int)QPV); lfExit(1); }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, true, HPV, QPV>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -6714,6 +6915,19 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       }
       if constexpr (IS_Q6OPT) {
         if (hPair) {
+          if (ps.q8e4m3) {
+            auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true, true, true>;
+            static LF_TLS bool readyQ8 = false;
+            if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+            if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+              auto frozen = streamRows16_4x4K<LAST, true, flFz(EF), false, false, true, true, true>;
+              static LF_TLS bool readyFzQ8 = false;
+              if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+              kernel = frozen;
+            }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+            return;
+          }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true, true>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -6725,6 +6939,19 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
           }
           trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
         } else {
+          if (ps.q8e4m3) {
+            auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, false, true, true>;
+            static LF_TLS bool readyQ8 = false;
+            if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+            if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+              auto frozen = streamRows16_4x4K<LAST, true, flFz(EF), false, false, false, true, true>;
+              static LF_TLS bool readyFzQ8 = false;
+              if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+              kernel = frozen;
+            }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+            return;
+          }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, false, true>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -6741,6 +6968,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     }
     if constexpr (decltype(rhTag)::value && IS_EF24) {
       if (hPair && !ps.qHp) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
+        if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 HPAIR !qHp (n=%d)\n", ps.n); lfExit(1); }
         auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -6756,6 +6984,22 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     }
     if constexpr (EF == 0 || IS_EF24) {
       if (ps.qHp) {
+        if constexpr (EF == 28) {
+          if (ps.q8e4m3) {
+            auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, EF, false, false, false, true, true>;
+            static LF_TLS bool readyQ8 = false;
+            if (!readyQ8) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyQ8 = true; }
+            if constexpr (flFz(EF) >= 100) if (flFrozen16(ps, true)) {
+              auto frozen = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(EF), false, false, false, true, true>;
+              static LF_TLS bool readyFzQ8 = false;
+              if (!readyFzQ8) { CK(cudaFuncSetAttribute(frozen, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); readyFzQ8 = true; }
+              kernel = frozen;
+            }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM, ps);
+            return;
+          }
+        }
+        if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 qHp (n=%d EF=%d)\n", ps.n, EF); lfExit(1); }
         auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, EF, false, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -6769,6 +7013,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         return;
       }
     }
+    if (ps.q8e4m3) { fprintf(stderr, "flash90: 16a2 E4M3 Q8 unsupported in 4x4 fallback (n=%d EF=%d)\n", ps.n, EF); lfExit(1); }
     if (ps.qHp) { fprintf(stderr, "flash90: QPK16 unsupported ef=%d rh=%d\n", decltype(efTag)::value, (int)decltype(rhTag)::value); lfExit(1); }
     auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
@@ -9907,9 +10152,56 @@ inline void streamRows16(const Params& p, int sms, bool useQq, bool useRh, int q
   if (s16Nst == 4) goPipe(std::integral_constant<int, 4>{});
   else             goPipe(std::integral_constant<int, 3>{});
 }
+// Diagnostic-only saturation counter (AF3_Q8_E4M3_16A2_SAT=1; 0 instructions in hot kernels when off).
+__global__ void q8E4m3SatCountK(const uint8_t* __restrict__ ptr, size_t nPairs, size_t byteStride, unsigned long long* __restrict__ out) {
+  unsigned long long sat = 0, nan = 0;
+  const size_t total = nPairs * 128u;
+  for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+    const size_t pIdx = idx >> 7, ch = idx & 127u;
+    const uint8_t b = ptr[pIdx * byteStride + ch] & 0x7fu;
+    if (b == 0x7eu) ++sat;
+    else if (b == 0x7fu) ++nan;
+  }
+  for (int o = 16; o; o >>= 1) { sat += __shfl_xor_sync(~0u, sat, o); nan += __shfl_xor_sync(~0u, nan, o); }
+  if ((threadIdx.x & 31) == 0) {
+    if (sat) atomicAdd(out + 0, sat);
+    if (nan) atomicAdd(out + 1, nan);
+  }
+}
+inline void q8E4m3SatProbe(const uint8_t* ptr, size_t nPairs, size_t byteStride, int n, float qs, bool packed) {
+  static const bool on = getenv("AF3_Q8_E4M3_16A2_SAT") && atoi(getenv("AF3_Q8_E4M3_16A2_SAT")) > 0;
+  if (!on || capturingNow()) return;
+  static unsigned long long* dCnt = nullptr;
+  static unsigned long long totSat = 0, totNan = 0, totEl = 0, calls = 0;
+  static float lastQs = 0.f;
+  static int lastN = 0;
+  if (!dCnt) {
+    CK(cudaMalloc(&dCnt, 2 * sizeof(unsigned long long)));
+    std::atexit([] {
+      if (calls) fprintf(stderr, "[AF3_Q8_E4M3_16A2_SAT] n=%d calls=%llu qs=%.7f sat448=%llu nan=%llu total=%llu sat_rate=%.6e\n",
+                         lastN, calls, lastQs, totSat, totNan, totEl, totEl ? (double)totSat / (double)totEl : 0.0);
+    });
+  }
+  CK(cudaMemsetAsync(dCnt, 0, 2 * sizeof(unsigned long long), STREAM));
+  q8E4m3SatCountK<<<256, 256, 0, STREAM>>>(ptr, nPairs, byteStride, dCnt);
+  unsigned long long hCnt[2] = { 0, 0 };
+  CK(cudaMemcpyAsync(hCnt, dCnt, sizeof hCnt, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  totSat += hCnt[0]; totNan += hCnt[1]; totEl += nPairs * 128u; ++calls; lastQs = qs; lastN = n;
+  (void)packed;
+}
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
+  struct Q8E4m3Guard {
+    bool armed; bool taken = false; int n;
+    ~Q8E4m3Guard() {
+      if (armed && !taken) {
+        fprintf(stderr, "flash90: 16a2 E4M3 Q8 (AF3_Q8_E4M3_16A2) reached unsupported kernel (n=%d)\n", n);
+        lfExit(1);
+      }
+    }
+  } q8e4G{ GATE_OUT.in && !GATE_OUT.k8 && GATE_OUT.q8, false, n };
   const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L, v8tT = V8T_T;   // (PV8T: toutGin's V^T tiles, for THIS call only)
   V8T_BUF = nullptr;
   const uint8_t* blk32kBuf = BLK32K_BUF; const int blk32kL = BLK32K_L, blk32kT = BLK32K_T;
@@ -10190,16 +10482,34 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;
             const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv
                 : (useRh ? ((approxExpAllowed() && sms >= 132 && n >= 577 && n <= 1280) ? 2 : 3) : 0));
-            p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
-                            dims, strides, {32, 64, rr4},
-                            use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
+            p.q8e4m3 = false;
+            if (q8e4G.armed && use4x2 && !useBlk32k) {
+              const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
+              const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
+              p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
+                              dims8, strides8, { 32, 64, rr4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2pS16);
+              p.q8e4m3 = true;
+              if (at == 0) q8E4m3SatProbe(reinterpret_cast<const uint8_t*>(qkvg), (size_t)n * n, 8 * W, n, GATE_OUT.qs, false);
+            } else {
+              p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                              dims, strides, {32, 64, rr4},
+                              use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
+            }
             p.qHp = 0;
             if (qCompact && useBlk32k) {
               if (qPacked) {
                 const CUtensorMapL2promotion qL2Pk16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
-                p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * (size_t)n * 32u,
-                                { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 64, (uint64_t)n * 64u },
-                                { 32, 64, rr4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2Pk16);
+                if (q8e4G.armed) {
+                  p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 32u,
+                                  { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 32, (uint64_t)n * 32u },
+                                  { 32, 64, rr4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2Pk16);
+                  p.q8e4m3 = true;
+                  if (at == 0) q8E4m3SatProbe(reinterpret_cast<const uint8_t*>(qkvg), (size_t)n * n, 128u, n, GATE_OUT.qs, true);
+                } else {
+                  p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * (size_t)n * 32u,
+                                  { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 64, (uint64_t)n * 64u },
+                                  { 32, 64, rr4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2Pk16);
+                }
                 p.qHp = n;
               } else {
                 p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 128, { 128, (uint64_t)n, r },
@@ -10208,6 +10518,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
           }
           if (use4x2) {
+            if (p.q8e4m3) q8e4G.taken = true;
             if (fabsf(vScale - pl16.vScale()) > 1e-12f) {
               fprintf(stderr, "flash90: V-scale mismatch (producer=%g expected=%g n=%d mode=%d)\n", vScale, pl16.vScale(), n, pl16.mode);
               lfExit(1);

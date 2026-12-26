@@ -989,7 +989,7 @@ struct ParamsTG {
   bool v8only = false;   // (AF3_V8ONLY: no f16 V store - fl90::V8T_ONLY; with it no qkvg K8 store either)
   CUtensorMap mk8t;          // (K8T: e4m3 K; Blk32K when !K8: f16 [rg4*4+h][8*T][64][32] SW64)
   int k8tT = 0; bool k8tOn = false, kv8p = false, qPk = false;
-  bool blk32kOn = false, blk32kOnly = false;
+  bool blk32kOn = false, blk32kOnly = false, q8e4m3 = false;
   const float* i8D = nullptr;      // (#727, PROD_MODE 3: product value = code x i8D of its channel)
 };
 
@@ -1217,7 +1217,7 @@ __device__ __forceinline__ void tgChainS8_8(int32_t (&acc)[4], const uint32_t (&
 }
 #endif
 
-template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0, bool KVRND = false, bool HACC = false, int RW = 2, int PROD_MODE = 0, bool QPK16 = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
+template <bool K8, bool Q8, int LM = 0, bool E8 = false, bool NE = false, int SP = 0, bool KVRND = false, bool HACC = false, int RW = 2, int PROD_MODE = 0, bool QPK16 = false, bool Q8_16 = false>   // LM 0: two-pass LNs, 1: one-pass, 2: one-pass with the scale and offset folded (foldLn)
 // (NE, ASTRA via ChatGPT: no edge tiles in this launch (p.edgeTiles == 0) - every edge branch compiled out, same arithmetic)
 __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
@@ -2012,6 +2012,38 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             }
             return;
           }
+        }
+        // Static-scale E4M3 Q8 storage for 16a2 (decoded back to FP16 before HGMMA in streamRows16_4x{2,3,4}K)
+        if constexpr (!K8 && Q8_16 && blk == 0) {
+          const uint32_t scH = packH(sQhs, sQhs);
+          constexpr uint32_t rowB = QPK16 ? 32u : 128u;
+          const uint32_t sw = QPK16 ? (((uint32_t)rl >> 2) & 1u) : ((uint32_t)rl & 7u);
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const uint32_t off = QPK16
+                ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
+            uint32_t h0, h1; uint16_t e0, e1;
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
+            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + wg);
+          if (issuer) {
+            if constexpr (QPK16) {
+              asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                           :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
+            } else {
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                           :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i) : "memory");
+            }
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+          return;
         }
         // f16 path (16a2 Q/K/V, or 8a2 V without v8only e.g. L=200)
         const float vs = blk == 2 ? p.vs : 1.f;
@@ -3276,6 +3308,12 @@ inline void tgLaunchNE(unsigned grid, int sms, const ParamsTG& p, bool qkv8 = fa
       constexpr bool QPK = decltype(qpkTag)::value;
       if (kvRnd16On(p.L)) {
         if (tgH > 0) {
+          if (p.q8e4m3) {
+            static LF_TLS bool attrKvH2Q8 = false;
+            if (!attrKvH2Q8) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK, true>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2Q8"); attrKvH2Q8 = true; }
+            trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK, true>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
+            return true;
+          }
           static LF_TLS bool attrKvH2 = false;
           if (!attrKvH2) { smemAttrNamed((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK>), (size_t)LayTG::SMEM, "tout90::toutGin90KNE_KVH2"); attrKvH2 = true; }
           trunkPdlLaunch<1>((toutGin90K<K8, Q8, LM, E8, true, 0, true, true, 2, 0, QPK>), dim3(grid), dim3(LayTG::NTHR), (size_t)LayTG::SMEM, p);
@@ -3532,10 +3570,24 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       else if (lm == 1) tgLaunchNE<true, true, 1, false>(grid, sms, p);
       else tgLaunchNE<true, true, 0, false>(grid, sms, p);
     } else {
+      if (lm == 3 && tgH > 0 && kvRnd16On(L) && p.qhs > 0.f && !useEdge && FUSE_GIN.heads == 4) {
+        if (p.blk32kOn && p.blk32kOnly && p.qPk && fl90::q8E4m3_16a2On(L)) {
+          p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
+                             { 32, (uint64_t)L * 32, (uint64_t)L * L * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+          p.q8e4m3 = true;
+        } else if (!p.blk32kOn && fl90::q8E4m3_16a2_4x2On(L)) {
+          p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out,
+                             { (uint64_t)gin90::NQ * 2, (uint64_t)L, (uint64_t)L },
+                             { (uint64_t)gin90::NQ * 2, (uint64_t)L * gin90::NQ * 2 },
+                             { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+          p.q8e4m3 = true;
+        }
+      }
       if (lm == 3) tgLaunchNE<false, false, 3, false>(grid, sms, p);
       else if (lm == 2) tgLaunchNE<false, false, 2, false>(grid, sms, p);
       else if (lm == 1) tgLaunchNE<false, false, 1, false>(grid, sms, p);
       else tgLaunchNE<false, false, 0, false>(grid, sms, p);
+      if (p.q8e4m3) FUSE_GIN.q8 = true;
     }
     FUSE_GIN.done = true;
     return true;

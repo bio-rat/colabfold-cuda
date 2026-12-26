@@ -343,6 +343,30 @@ inline bool q16PackedOn(int n) {
          ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
          n <= 1408 && n <= flFastMax(false) && (n & 7) == 0 && ((qt1 % 4) != 1 || fl4x3B32On(n));
 }
+// Static-scale E4M3 Q storage for 16a2 Pairformer trunk (decoded in-place to FP16 via cvt.rn.f16x2.e4m3x2
+// before all FP16 HGMMA dot products; 100% FP16/FP32 math, +0 B SMEM).
+// AF3_Q8_E4M3_16A2=0 disables; AF3_Q8_E4M3_16A2_MAX caps max token length (default 1408).
+inline int q8E4m3_16a2Env() { static const int v = getenv("AF3_Q8_E4M3_16A2") ? atoi(getenv("AF3_Q8_E4M3_16A2")) : 1; return v; }
+inline int q8E4m3_16a2Max() { static const int v = getenv("AF3_Q8_E4M3_16A2_MAX") ? atoi(getenv("AF3_Q8_E4M3_16A2_MAX")) : 1408; return v; }
+inline bool q8E4m3_16a2On(int n) {
+  return q8E4m3_16a2Env() > 0 && n <= q8E4m3_16a2Max() && p6_16On() &&
+         !PV_HACC_OFF && !PV_HACC_HOLD && q16PackedOn(n);
+}
+// Non-Blk32K 4x2 window (L=600: n in [577, 640], 8-aligned, even qt1 -> streamRows16_4x2K<32, true, 28, false, true>).
+inline bool q8E4m3_16a2_4x2On(int n) {
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_4X3", "AF3_FL_4X4", "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB",
+                           "AF3_FL_PV_HACC", "AF3_FL_S16_EF", "AF3_FL_192S", "AF3_FL_195", "AF3_FL_246",
+                           "AF3_FL_EX2", "AF3_FL_S16_RH", "AF3_FL_600_4X2", "AF3_FL_ODD_SOLO", "AF3_FL_P8_600" })
+      if (getenv(e)) return false;
+    int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+    return s >= 114;
+  }();
+  const int qt1 = (n + 63) / 64;
+  return q8E4m3_16a2Env() > 0 && n <= q8E4m3_16a2Max() && ok && p6_16On() &&
+         !PV_HACC_OFF && !PV_HACC_HOLD && !blk32kOn(n) &&
+         n >= 577 && n <= 640 && (n & 7) == 0 && (qt1 & 1) == 0 && ((n - 1) % 64) >= 16 && ((n - 1) % 64) < 32;
+}
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {
   static const bool ok = [] {
