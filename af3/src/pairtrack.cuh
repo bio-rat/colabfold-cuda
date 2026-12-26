@@ -1541,17 +1541,95 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
           __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
+          // (16a2 pb8, AF3_TRI16_PB8: 0=off, 1=default Incoming all L>=384 + Outgoing L<=640, 2=Incoming only, 3=both all L>=384)
+          static const int pb8Cfg = getenv("AF3_TRI16_PB8") ? atoi(getenv("AF3_TRI16_PB8")) : 1;
+          struct Tri16P8State {
+            float *dAmax = nullptr, *dScale = nullptr, *dEpsScaled = nullptr;
+            bool pass0Ran[TriP8State::MAX_SLOTS] = {};
+            int lastPass = -1;
+            bool scalesUpdated = false;
+            void ensure() {
+              if (!dAmax) {
+                CK(cudaMalloc(&dAmax, TriP8State::MAX_SLOTS * sizeof(float)));
+                CK(cudaMalloc(&dScale, TriP8State::MAX_SLOTS * sizeof(float)));
+                CK(cudaMalloc(&dEpsScaled, TriP8State::MAX_SLOTS * sizeof(float)));
+                CK(cudaMemset(dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float)));
+                float ones[TriP8State::MAX_SLOTS], eps[TriP8State::MAX_SLOTS];
+                for (int i = 0; i < TriP8State::MAX_SLOTS; ++i) { ones[i] = 1.f; eps[i] = 1e-5f; }
+                CK(cudaMemcpy(dScale, ones, sizeof(ones), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(dEpsScaled, eps, sizeof(eps), cudaMemcpyHostToDevice));
+              }
+            }
+            void reset(int pass) {
+              for (int i = 0; i < TriP8State::MAX_SLOTS; ++i) pass0Ran[i] = false;
+              scalesUpdated = false;
+              lastPass = pass;
+              if (pass == 0 && dAmax) CK(cudaMemsetAsync(dAmax, 0, TriP8State::MAX_SLOTS * sizeof(float), STREAM));
+            }
+          };
+          static LF_TLS Tri16P8State st16;
+          const int curPass = triP8().pass;
+          if (pb8Cfg > 0 && !fp8TriHopper() && !fp8Tensor()) {
+            if (curPass == 0 && st16.lastPass != 0) st16.reset(0);
+            else if (curPass > 0 && (st16.lastPass < 0 || curPass < st16.lastPass)) st16.reset(curPass);
+          }
+          const bool pb8SideOk = !outgoing
+            ? tout90::canProdP8Gin16(n, np8)
+            : (pb8Cfg == 1 && (fuseTin ? tout90::canProdP8Tin16(n, np8) : tout90::canProdP8Tout16(n, np8)));
+          const int pb8Slot = (pb8Cfg > 0 && !fp8TriHopper() && !fp8Tensor() && n >= 384 && n <= 640 && !wroteHalf && !inpl &&
+                               lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                               pb8SideOk && ctr4s::pb8Applies(np8, n))
+                              ? triP8Slot(pre, outgoing) : -1;
+          if (pb8Slot < 0 && curPass == 0 && pb8Cfg > 0 && !fp8TriHopper() && !fp8Tensor()) {
+            const int s = triP8Slot(pre, outgoing);
+            if (s >= 0) st16.pass0Ran[s] = false;
+          }
+          int pb8Step = 0;
+          if (pb8Slot >= 0) {
+            if (curPass == 0) {
+              st16.ensure();
+              if (st16.pass0Ran[pb8Slot]) st16.reset(0);
+              pb8Step = 1;
+            } else if (st16.dAmax) {
+              if (!st16.scalesUpdated) {
+                triP8UpdateScalesK<<<1, TriP8State::MAX_SLOTS, 0, STREAM>>>(st16.dAmax, st16.dScale, st16.dEpsScaled, TriP8State::MAX_SLOTS, 8.f);
+                st16.scalesUpdated = true;
+              }
+              st16.lastPass = curPass;
+              if (st16.pass0Ran[pb8Slot]) pb8Step = 2;
+            }
+          }
+          const __nv_bfloat16* cA16 = (outgoing && !fuseTin) ? a16 : b16;
+          const __nv_bfloat16* cB16 = (outgoing && !fuseTin) ? b16 : a16;
           if (!outgoing) tin90::stLateIs(6);
-          if (outgoing && !fuseTin) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false, 0, wroteHalf, mC);
-          else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false, 0, wroteHalf, mC);
+          if (pb8Step == 2) {
+            if (!ctr4s::contractPb8(np8, n, cs8, C, alpha, cA16, cB16, reinterpret_cast<uint8_t*>(pb16),
+                                    st16.dScale + pb8Slot, fl90::pvOvfPtr(), 0)) {
+              pb8Step = 0;
+              triContractTN(np8, cs8, C, alpha, cA16, cB16, pb16, false, 0, wroteHalf, mC);
+            }
+          } else {
+            triContractTN(np8, cs8, C, alpha, cA16, cB16, pb16, false, 0, wroteHalf, mC);
+          }
           if (!outgoing) tin90::stLateIs(5);
           if (fuseTin) {
             tout90::FUSE_TIN16.a16 = a16; tout90::FUSE_TIN16.b16 = b16;
           }
+          if (pb8Step == 1)      tout90::PROD_P8 = { 1, st16.dAmax + pb8Slot, nullptr, false };
+          else if (pb8Step == 2) tout90::PROD_P8 = { 2, nullptr, st16.dEpsScaled + pb8Slot, false };
+          else                   tout90::PROD_P8 = {};
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                 Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8)) {
+            tout90::PROD_P8 = {};
             fprintf(stderr, "tin90::run16 ran and tout90::runGated did not\n"); lfExit(1);
+          }
+          const bool pb8Ran = tout90::PROD_P8.ran;
+          tout90::PROD_P8 = {};
+          if (pb8Step == 1 && pb8Ran) st16.pass0Ran[pb8Slot] = true;
+          if (pb8Step == 2 && !pb8Ran) {
+            fprintf(stderr, "AF3_TRI16_PB8: E4M3 prod consumer did not run (n=%d np=%d slot=%d outgoing=%d)\n", n, np8, pb8Slot, (int)outgoing);
+            lfExit(1);
           }
           if (fuseTin && !tout90::FUSE_TIN16.done) {
             fprintf(stderr, "tout90::FUSE_TIN16 armed with transposed contraction but did not run\n"); lfExit(1);
