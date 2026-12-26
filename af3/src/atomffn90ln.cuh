@@ -59,11 +59,11 @@ __device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
 }
 // #815 u8 sigmoid(x) pair: s = 0.5 * tanh.approx.f16x2(0.5 * x) + 0.5, u = fma.rn.f16x2(s, 255, 1024), low bytes -> u16.
 // Exposes pre-tanh f16x2 `h` so caller catches +-Inf/NaN/overflow before tanh.approx saturates +-Inf to +-1.
-__device__ __forceinline__ uint16_t pack2g8(float lo, float hi, uint32_t& h, uint32_t& u) {
-  uint16_t r = 0; h = 0u; u = 0x64006400u;
+__device__ __forceinline__ uint16_t pack2g8(float lo, float hi, uint32_t& h) {
+  uint16_t r = 0; h = 0u;
 #if LF_TRI90
   constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
-  uint32_t th, sv, p;
+  uint32_t th, sv, u, p;
   h = pack2h(lo * 0.5f, hi * 0.5f);
   asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
   asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
@@ -3284,13 +3284,13 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 #pragma unroll
       for (int c = 0; c < 16; ++c) {
         const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
-        uint32_t hA, hB, uA, uB;
-        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], hA, uA);
-        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], hB, uB);
-        badA |= (((hA & 0x7c007c00u) + 0x04000400u) & 0x80008000u) | ((uA ^ 0x64006400u) & 0xff00ff00u);
-        badB |= (((hB & 0x7c007c00u) + 0x04000400u) & 0x80008000u) | ((uB ^ 0x64006400u) & 0xff00ff00u);
+        uint32_t hA, hB;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], hA);
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], hB);
+        badA |= ((hA & 0x7c007c00u) + 0x04000400u);
+        badB |= ((hB & 0x7c007c00u) + 0x04000400u);
       }
-      ovfBits = (badA ? 0x00008080u : 0u) | (badB ? 0x80800000u : 0u);
+      ovfBits = ((badA & 0x80008000u) ? 0x00008080u : 0u) | ((badB & 0x80008000u) ? 0x80800000u : 0u);
     } else if (isFirstPair) {
       const float qs8 = p.qPreScale8;
 #pragma unroll
@@ -3677,13 +3677,13 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 #pragma unroll
       for (int c = 0; c < 16; ++c) {
         const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
-        uint32_t hA, hB, uA, uB;
-        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], hA, uA);
-        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], hB, uB);
-        badA |= (((hA & 0x7c007c00u) + 0x04000400u) & 0x80008000u) | ((uA ^ 0x64006400u) & 0xff00ff00u);
-        badB |= (((hB & 0x7c007c00u) + 0x04000400u) & 0x80008000u) | ((uB ^ 0x64006400u) & 0xff00ff00u);
+        uint32_t hA, hB;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], hA);
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], hB);
+        badA |= ((hA & 0x7c007c00u) + 0x04000400u);
+        badB |= ((hB & 0x7c007c00u) + 0x04000400u);
       }
-      ovfBits = (badA ? 0x00008080u : 0u) | (badB ? 0x80800000u : 0u);
+      ovfBits = ((badA & 0x80008000u) ? 0x00008080u : 0u) | ((badB & 0x80008000u) ? 0x80800000u : 0u);
     } else if (isFirstPair) {
       const float qs8 = p.qPreScale8;
 #pragma unroll
@@ -4462,13 +4462,13 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
               const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
-              uint32_t hA, hB, uA, uB;
-              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], hA, uA);
-              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], hB, uB);
-              badA |= (((hA & 0x7c007c00u) + 0x04000400u) & 0x80008000u) | ((uA ^ 0x64006400u) & 0xff00ff00u);
-              badB |= (((hB & 0x7c007c00u) + 0x04000400u) & 0x80008000u) | ((uB ^ 0x64006400u) & 0xff00ff00u);
+              uint32_t hA, hB;
+              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], hA);
+              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], hB);
+              badA |= ((hA & 0x7c007c00u) + 0x04000400u);
+              badB |= ((hB & 0x7c007c00u) + 0x04000400u);
             }
-            ovfBits = (badA ? 0x00008080u : 0u) | (badB ? 0x80800000u : 0u);
+            ovfBits = ((badA & 0x80008000u) ? 0x00008080u : 0u) | ((badB & 0x80008000u) ? 0x80800000u : 0u);
           } else if (isFirstPair) {
             const float qs8 = p.qPreScale8;
 #pragma unroll

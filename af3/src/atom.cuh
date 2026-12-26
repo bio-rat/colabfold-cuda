@@ -233,7 +233,7 @@ inline bool atomAttE8_16a2Env() {
   return on;
 }
 inline bool atomAttE8_16a2LateEnv() {
-  static const bool on = (getenv("AF3_ATOM_E8_16A2_LATE") && atoi(getenv("AF3_ATOM_E8_16A2_LATE")));
+  static const bool on = !(getenv("AF3_ATOM_E8_16A2_LATE") && !atoi(getenv("AF3_ATOM_E8_16A2_LATE")));
   return on;
 }
 inline bool atomAttE8_16a2On() { return atomAttE8_16a2Env() && !lfmath::DIFF_LATE_1A; }
@@ -1073,6 +1073,7 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
 #endif
 }
 // Bank-conflict-free SMEM E4M3 (8 KiB SWIZZLE_64B, 128x64) -> FP16 (16 KiB SWIZZLE_128B, 128x64) decode for 16a2 WGMMA.
+// Uses uint2 halves + per-half compiler barrier so ptxas stays at REG:80 STACK:0 LDL=0 STL=0 while sh[32] is live.
 __device__ __forceinline__ void decode8to16Tile(const uint8_t* __restrict__ src8, uint8_t* __restrict__ dst16, int tid) {
   const int c = tid & 3;
   const int rBase = tid >> 2;
@@ -1080,19 +1081,18 @@ __device__ __forceinline__ void decode8to16Tile(const uint8_t* __restrict__ src8
 #pragma unroll
   for (int p = 0; p < 4; ++p) {
     const int r = rBase + (p << 5);
-    const uint4 v = *reinterpret_cast<const uint4*>(src8 + (r << 6) + ((c ^ ((r >> 1) & 3)) << 4));
-    uint4 o0, o1;
-    o0.x = unpackE8H2((uint16_t)(v.x & 0xffffu));
-    o0.y = unpackE8H2((uint16_t)(v.x >> 16));
-    o0.z = unpackE8H2((uint16_t)(v.y & 0xffffu));
-    o0.w = unpackE8H2((uint16_t)(v.y >> 16));
-    o1.x = unpackE8H2((uint16_t)(v.z & 0xffffu));
-    o1.y = unpackE8H2((uint16_t)(v.z >> 16));
-    o1.z = unpackE8H2((uint16_t)(v.w & 0xffffu));
-    o1.w = unpackE8H2((uint16_t)(v.w >> 16));
+    const uint8_t* sp = src8 + (r << 6) + ((c ^ ((r >> 1) & 3)) << 4);
     const int r7 = r & 7;
-    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d0 ^ r7) << 4)) = o0;
-    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d1 ^ r7) << 4)) = o1;
+    const uint2 v0 = *reinterpret_cast<const uint2*>(sp);
+    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d0 ^ r7) << 4)) = make_uint4(
+        unpackE8H2((uint16_t)(v0.x & 0xffffu)), unpackE8H2((uint16_t)(v0.x >> 16)),
+        unpackE8H2((uint16_t)(v0.y & 0xffffu)), unpackE8H2((uint16_t)(v0.y >> 16)));
+    asm volatile("" ::: "memory");
+    const uint2 v1 = *reinterpret_cast<const uint2*>(sp + 8);
+    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d1 ^ r7) << 4)) = make_uint4(
+        unpackE8H2((uint16_t)(v1.x & 0xffffu)), unpackE8H2((uint16_t)(v1.x >> 16)),
+        unpackE8H2((uint16_t)(v1.y & 0xffffu)), unpackE8H2((uint16_t)(v1.y >> 16)));
+    asm volatile("" ::: "memory");
   }
 }
 // 16a2 (--no-fp8 --approx=2 multi-wave) atom attention: reads 512 B/atom qg8/kv8 (8 KiB sK8 + 8 KiB sV8 TMA SW64B),
@@ -1218,25 +1218,20 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8Dec16K(const __gri
 #pragma unroll
   for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(oh[i]));
   uint32_t lo[4], hi[4];
-  __half2 ovfMx = toH2((topH ? oh[0] : oh[8]) & 0x7fff7fffu);
   uint32_t ovfBits = 0u;
 #pragma unroll
   for (int et = 0; et < 4; ++et) {
     const uint32_t ux = topH ? oh[2 * et] : oh[8 + 2 * et];
     const uint32_t uy = topH ? oh[2 * et + 1] : oh[8 + 2 * et + 1];
-    if (et > 0) ovfMx = __hmax2_nan(ovfMx, toH2(ux & 0x7fff7fffu));
-    ovfMx = __hmax2_nan(ovfMx, toH2(uy & 0x7fff7fffu));
+    ovfBits |= ((ux & 0x7c007c00u) + 0x04000400u) | ((uy & 0x7c007c00u) + 0x04000400u);
     const float2 fx = __half22float2(toH2(ux));
     const float2 fy = __half22float2(toH2(uy));
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(fx.x * inv0, fx.y * inv0)), "r"(decGate2(ga8[et])));
     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(fy.x * inv1, fy.y * inv1)), "r"(decGate2(gb8[et])));
-    ovfBits |= (((lo[et] & 0x7c007c00u) + 0x04000400u) | ((hi[et] & 0x7c007c00u) + 0x04000400u));
+    ovfBits |= ((lo[et] & 0x7c007c00u) + 0x04000400u) | ((hi[et] & 0x7c007c00u) + 0x04000400u);
   }
 #ifdef LF_FL90
-  {
-    uint32_t mu; memcpy(&mu, &ovfMx, 4);
-    if (((((mu & 0x7c007c00u) + 0x04000400u) | ovfBits) & 0x80008000u) != 0u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
-  }
+  if ((ovfBits & 0x80008000u) != 0u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
 #endif
   uint8_t* sOut = sK8 + wiw * 1024;
   const uint32_t sm = su(sOut + (lane & 7) * 64 + ((lane >> 3) ^ ((lane >> 1) & 3)) * 16);
