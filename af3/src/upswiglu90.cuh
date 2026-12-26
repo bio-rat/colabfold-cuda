@@ -4441,7 +4441,11 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   makeMap2D128(&p.tmX, x8, T, K, 192, 128);
   p.out8 = out8; p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   p.mTiles = (T + 191) / 192; p.nTiles = Hd / 96; p.numTiles = p.mTiles * p.nTiles;
-  const bool hacc8 = (K == 768) && tri90::diffHacc8Active(T);
+  const float hsAbs = fabsf(0.5f * scIn), vscAbs = fabsf(scIn * scOut);
+  const bool scOk = std::isfinite(scIn) && std::isfinite(scOut) &&
+                    hsAbs >= 0x1p-24f && hsAbs <= 0.5f &&
+                    vscAbs >= 0x1p-24f && vscAbs <= 1.0f;
+  const bool hacc8 = (K == 768) && scOk && tri90::diffHacc8Active(T);
   if (hacc8) {
     fl90::PV_HACC_USED = true;
     p.pvOvf = fl90::pvOvfPtr();

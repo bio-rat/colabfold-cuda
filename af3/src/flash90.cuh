@@ -6983,7 +6983,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(rowA + (L0 ^ swz)), "r"(w) : "memory");
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     }
   };
   uint32_t u = 0;
@@ -8260,7 +8260,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(rowA + (L0 ^ swz)), "r"(w) : "memory");
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      asm volatile("bar.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
     }
   };
   int q0, row0, h; bool isPair;

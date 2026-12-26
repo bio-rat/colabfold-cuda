@@ -4208,6 +4208,8 @@ using half = __half;
         src += decl("makeMap2D") + "int smCount();\nbool use522Ct(int);\nbool use522Ct8(int);\n"
         src += block(s, "template <typename K, typename... A>\ninline void pdlLaunchCl2D", "\n}")
         src += shared_zy_floor(s) + shared_zy_config(s)
+        if "inline bool hacc8ScaleOk(" in s:
+            src += block(s, "inline bool hacc8ScaleOk(", "\n}")
         for suffix in ["2Wg", "1Wg", "2WgN64", "Tile"]:
             key = "launchFp8ZeroY" + suffix
             term = launch(key)

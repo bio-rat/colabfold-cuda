@@ -812,30 +812,6 @@ __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* ac
   if (__builtin_expect((p.forceInf & 0x04u) != 0u && blockIdx.x == 0 && blockIdx.y == 0 && wg == 0 && wiw == 0 && lane == 0, 0)) {
     accH[0] = 0x7c000000u;
   }
-  uint32_t ovfBits = 0u;
-  if constexpr (BN == 256) {
-    if (ok0) {
-#pragma unroll
-      for (int j = 0; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]) | dg90_exp_carry2(acc1H[j]);
-    }
-    if (ok1) {
-#pragma unroll
-      for (int j = 1; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]) | dg90_exp_carry2(acc1H[j]);
-    }
-  } else {
-    if (ok0) {
-#pragma unroll
-      for (int j = 0; j < 48; j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
-    }
-    if (ok1) {
-#pragma unroll
-      for (int j = 1; j < 48; j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
-    }
-  }
-  if (__builtin_expect((ovfBits & 0x80008000u) != 0u, 0)) {
-    if (p.pvOvf) atomicOr(p.pvOvf, 1u);
-    if (p.pvDiag) atomicOr(p.pvDiag, 0x04u);
-  }
   uint32_t yH0[NG * 4];
   uint32_t yH1[NG * 4];
   if constexpr (BN == 256) {
@@ -876,6 +852,19 @@ __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* ac
       yH1[gg*4+2] = dg90_hmul2(accH[bh+5], alphaH2);
       yH1[gg*4+3] = dg90_hmul2(accH[bh+7], alphaH2);
     }
+  }
+  uint32_t ovfBits = 0u;
+  if (ok0) {
+#pragma unroll
+    for (int j = 0; j < NG * 4; ++j) ovfBits |= dg90_exp_carry2(yH0[j]);
+  }
+  if (ok1) {
+#pragma unroll
+    for (int j = 0; j < NG * 4; ++j) ovfBits |= dg90_exp_carry2(yH1[j]);
+  }
+  if (__builtin_expect((ovfBits & 0x80008000u) != 0u, 0)) {
+    if (p.pvOvf) atomicOr(p.pvOvf, 1u);
+    if (p.pvDiag) atomicOr(p.pvDiag, 0x04u);
   }
   const __half2 h05 = __float2half2_rn(0.5f), h05_64 = __float2half2_rn(0.5f / 64.f);
   if (ok0) {
@@ -5496,28 +5485,30 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     }
     const int lm = (p.liveM > 0 && p.liveM < p.M) ? p.liveM : p.M;
     uint32_t ovfBits = 0u;
-    if constexpr (BN == 256) {
-      if (r0 < lm) {
+    if constexpr (QK8 || BLK) {
+      if constexpr (BN == 256) {
+        if (r0 < lm) {
 #pragma unroll
-        for (int j = 0; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]) | dg90_exp_carry2(acc1H[j]);
-      }
-      if (r1 < lm) {
+          for (int j = 0; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]) | dg90_exp_carry2(acc1H[j]);
+        }
+        if (r1 < lm) {
 #pragma unroll
-        for (int j = 1; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]) | dg90_exp_carry2(acc1H[j]);
-      }
-    } else {
-      if (r0 < lm) {
+          for (int j = 1; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]) | dg90_exp_carry2(acc1H[j]);
+        }
+      } else {
+        if (r0 < lm) {
 #pragma unroll
-        for (int j = 0; j < (ACCN / 2); j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
-      }
-      if (r1 < lm) {
+          for (int j = 0; j < (ACCN / 2); j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
+        }
+        if (r1 < lm) {
 #pragma unroll
-        for (int j = 1; j < (ACCN / 2); j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
+          for (int j = 1; j < (ACCN / 2); j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
+        }
       }
-    }
-    if (__builtin_expect((ovfBits & 0x80008000u) != 0u, 0)) {
-      if (p.pvOvf) atomicOr(p.pvOvf, 1u);
-      if (p.pvDiag) atomicOr(p.pvDiag, pathBit);
+      if (__builtin_expect((ovfBits & 0x80008000u) != 0u, 0)) {
+        if (p.pvOvf) atomicOr(p.pvOvf, 1u);
+        if (p.pvDiag) atomicOr(p.pvDiag, pathBit);
+      }
     }
     if constexpr (QK8) {
       static_assert(BLK, "fp8ZeroYTileK QK8 requires BLK");
@@ -5650,28 +5641,42 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
     for (int side = 0; side < 2; ++side) {
       const int row = side ? r1 : r0, o = side ? 1 : 0;
       if (row < p.M) {
+        const bool live = row < lm;
         half* dst = p.out + (size_t)row * (BLK ? p.ldOut : p.N) + n0 + tig * 8;
         if constexpr (BN == 256) {
 #pragma unroll
           for (int gg = 0; gg < 4; ++gg) {
             const int bh = gg * 8;
-            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
-              dg90_hmul2(accH[bh+o+0], alphaH2), dg90_hmul2(accH[bh+o+2], alphaH2),
-              dg90_hmul2(accH[bh+o+4], alphaH2), dg90_hmul2(accH[bh+o+6], alphaH2));
-            *reinterpret_cast<uint4*>(dst + 128 + gg * 32) = make_uint4(
-              dg90_hmul2(acc1H[bh+o+0], alphaH2), dg90_hmul2(acc1H[bh+o+2], alphaH2),
-              dg90_hmul2(acc1H[bh+o+4], alphaH2), dg90_hmul2(acc1H[bh+o+6], alphaH2));
+            const uint32_t y0 = dg90_hmul2(accH[bh+o+0], alphaH2), y1 = dg90_hmul2(accH[bh+o+2], alphaH2);
+            const uint32_t y2 = dg90_hmul2(accH[bh+o+4], alphaH2), y3 = dg90_hmul2(accH[bh+o+6], alphaH2);
+            const uint32_t z0 = dg90_hmul2(acc1H[bh+o+0], alphaH2), z1 = dg90_hmul2(acc1H[bh+o+2], alphaH2);
+            const uint32_t z2 = dg90_hmul2(acc1H[bh+o+4], alphaH2), z3 = dg90_hmul2(acc1H[bh+o+6], alphaH2);
+            if constexpr (!QK8 && !BLK) {
+              if (live) ovfBits |= dg90_exp_carry2(y0) | dg90_exp_carry2(y1) | dg90_exp_carry2(y2) | dg90_exp_carry2(y3)
+                                 | dg90_exp_carry2(z0) | dg90_exp_carry2(z1) | dg90_exp_carry2(z2) | dg90_exp_carry2(z3);
+            }
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(y0, y1, y2, y3);
+            *reinterpret_cast<uint4*>(dst + 128 + gg * 32) = make_uint4(z0, z1, z2, z3);
           }
         } else {
           constexpr int NG = BN / 32;
 #pragma unroll
           for (int gg = 0; gg < NG; ++gg) {
             const int bh = gg * 8;
-            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
-              dg90_hmul2(accH[bh+o+0], alphaH2), dg90_hmul2(accH[bh+o+2], alphaH2),
-              dg90_hmul2(accH[bh+o+4], alphaH2), dg90_hmul2(accH[bh+o+6], alphaH2));
+            const uint32_t y0 = dg90_hmul2(accH[bh+o+0], alphaH2), y1 = dg90_hmul2(accH[bh+o+2], alphaH2);
+            const uint32_t y2 = dg90_hmul2(accH[bh+o+4], alphaH2), y3 = dg90_hmul2(accH[bh+o+6], alphaH2);
+            if constexpr (!QK8 && !BLK) {
+              if (live) ovfBits |= dg90_exp_carry2(y0) | dg90_exp_carry2(y1) | dg90_exp_carry2(y2) | dg90_exp_carry2(y3);
+            }
+            *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(y0, y1, y2, y3);
           }
         }
+      }
+    }
+    if constexpr (!QK8 && !BLK) {
+      if (__builtin_expect((ovfBits & 0x80008000u) != 0u, 0)) {
+        if (p.pvOvf) atomicOr(p.pvOvf, 1u);
+        if (p.pvDiag) atomicOr(p.pvDiag, pathBit);
       }
     }
     if constexpr (LATE) { PDL_WAIT(); }
@@ -5838,13 +5843,18 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
 #endif
 }
 
+inline bool hacc8ScaleOk(float s, float lo = 0x1p-24f, float hi = 1.0f) {
+  const float a = fabsf(s);
+  return std::isfinite(s) && a >= lo && a <= hi;
+}
+
 template <int NW, int BN, int ST, int KFIX = 0>
 inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K, float alpha, int liveM = -1) {
   constexpr int BM = 64 * NW, BK = 128;
   constexpr int smem = ST * (BM + BN) * BK + 128;
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
-  const bool hacc8 = tri90::diffHacc8Active(lm);
+  const bool hacc8 = hacc8ScaleOk(alpha, 0x1p-24f, 65504.f) && tri90::diffHacc8Active(lm);
   ZeroYP p{};
   p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, hacc8 ? lm : M, (size_t)K, BK, NW == 1 ? 64 : (NW == 3 ? 96 : 128));
@@ -5876,7 +5886,7 @@ inline void launchFp8ZeroYTileFuseRes(const uint8_t* x8, const uint8_t* w8Perm32
   constexpr int smem = ST * (BM + BN) * BK + 128;
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
   const int lm = (fr.liveM > 0 && fr.liveM < M) ? fr.liveM : M;
-  const bool hacc8 = tri90::diffHacc8Active(lm);
+  const bool hacc8 = hacc8ScaleOk(alpha, 0x1p-24f, 65504.f) && tri90::diffHacc8Active(lm);
   ZeroYP p{};
   p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, hacc8 ? lm : M, (size_t)K, BK, NW == 1 ? 64 : (NW == 3 ? 96 : 128));
@@ -5914,7 +5924,9 @@ inline void launchFp8ZeroYTileBlk(const uint8_t* x8, const uint8_t* w8Perm32, ha
   constexpr int smem = ST * (BM + BN) * BK + 128;
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
-  const bool hacc8 = tri90::diffHacc8Active(lm);
+  bool scOk = true;
+  for (int q = 0; q < N / blkN && q < 4; ++q) scOk &= hacc8ScaleOk(alphaBlk[q]);
+  const bool hacc8 = scOk && tri90::diffHacc8Active(lm);
   ZeroYP p{};
   p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, hacc8 ? lm : M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
@@ -5945,7 +5957,14 @@ inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32,
   constexpr int smem = ST * (BM + BN) * BK + 128 + BN * 4;   // (+ #540's staged q bias)
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
-  const bool hacc8 = tri90::diffHacc8Active(lm);
+  const int nBlk = std::min(N / blkN, 4);
+  bool scOk = std::isfinite(qkS);
+  for (int q = 0; q < nBlk; ++q) {
+    if (q < 2) scOk &= hacc8ScaleOk(alphaBlk[q] * qkS, 0x1p-14f);
+    else if (q == 3 && g8) scOk &= hacc8ScaleOk(0.5f * alphaBlk[q]);
+    else scOk &= hacc8ScaleOk(alphaBlk[q]);
+  }
+  const bool hacc8 = scOk && tri90::diffHacc8Active(lm);
   ZeroYP p{};
   p.warm = w8Perm32;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, hacc8 ? lm : M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
@@ -5975,7 +5994,9 @@ inline void launchFp8ZeroYTileBlkLate(const uint8_t* x8, const uint8_t* w8Perm32
   constexpr int smem = ST * (BM + BN) * BK + 128;
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
   const int lm = (liveM > 0 && liveM < M) ? liveM : M;
-  const bool hacc8 = tri90::diffHacc8Active(lm);
+  bool scOk = true;
+  for (int q = 0; q < N / blkN && q < 4; ++q) scOk &= hacc8ScaleOk(alphaBlk[q]);
+  const bool hacc8 = scOk && tri90::diffHacc8Active(lm);
   ZeroYP p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, hacc8 ? lm : M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
@@ -8672,12 +8693,6 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
           pa[k] = dgFuseLdAct(act0 + k * 32, aPol);
           pg[k] = __ldca(reinterpret_cast<const uint4*>(gate0 + k * 32));
         }
-#pragma unroll
-        for (int j = 0; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
-      }
-      if (ok1) {
-#pragma unroll
-        for (int j = 1; j < 32; j += 2) ovfBits |= dg90_exp_carry2(accH[j]);
       }
       uint32_t yH0[16], yH1[16];
 #pragma unroll
@@ -8691,6 +8706,14 @@ outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
         yH1[gg*4+1] = dg90_hmul2(accH[bh+3], alphaH2);
         yH1[gg*4+2] = dg90_hmul2(accH[bh+5], alphaH2);
         yH1[gg*4+3] = dg90_hmul2(accH[bh+7], alphaH2);
+      }
+      if (ok0) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) ovfBits |= dg90_exp_carry2(yH0[j]);
+      }
+      if (ok1) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) ovfBits |= dg90_exp_carry2(yH1[j]);
       }
       if (ok0) {
 #pragma unroll
@@ -8790,7 +8813,7 @@ inline bool launchOutDownXaFp8(const uint8_t* x8, const uint8_t* w8Perm32, int M
   if (!allowHighU && U > 5 * per) return false;
   const int grid = nStrips * per;
   static const bool xaHaccOn = !(getenv("AF3_OUTDOWN_XA_HACC8") && !atoi(getenv("AF3_OUTDOWN_XA_HACC8")));
-  const bool hacc8 = xaHaccOn && tri90::diffHacc8Active(fr.liveM);
+  const bool hacc8 = xaHaccOn && hacc8ScaleOk(alpha, 0x1p-24f, 65504.f) && tri90::diffHacc8Active(fr.liveM);
   OutDownXaP p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, KFIX, hacc8 ? fr.liveM : M, (size_t)KFIX, BK, 64);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, KFIX, 768, (size_t)KFIX, BK, BN);
