@@ -6657,7 +6657,6 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     if constexpr (decltype(rhTag)::value && LAST == 48 && (EF == 28 || EF == 228)) {
       constexpr bool IS_Q6OPT = (EF == 228);
       constexpr size_t SMEM = IS_Q6OPT ? (231424 + 10 * 8) : (198656 + 6 * 8);
-      if constexpr (IS_Q6OPT) ps.mProd = 1;
       if (ps.biasT) {   // (gemini #789: ROW_HEADS LAST48 EF28 BT forms, both HPAIR and stock order, both packed and unpacked Q)
         auto launchRhBT = [&](auto hpTag, auto qpkTag) {
           constexpr bool HPV = decltype(hpTag)::value, QPV = decltype(qpkTag)::value;
@@ -6710,7 +6709,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
       }
     }
     if constexpr (decltype(rhTag)::value && IS_EF24) {
-      if (hPair) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
+      if (hPair && !ps.qHp) {   // (fable, ChatGPT #676: the pair-order instance; anything else reached with hPair set runs the stock order)
         auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
@@ -6756,7 +6755,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     else if (mode == 3 && useP6) {
 #if !defined(AF3_BS16) || AF3_BS16
       if constexpr (decltype(rhTag)::value && LAST == 48) {
-        if (fl16HpairQ6 && ps.qHp) { go(rhTag, std::integral_constant<int, 228>{}); return; }
+        if (fl16HpairQ6 && ps.qHp && ps.mProd) { go(rhTag, std::integral_constant<int, 228>{}); return; }
       }
 #endif
       go(rhTag, std::integral_constant<int, 28>{});
@@ -10185,7 +10184,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               // the r % 4 test kept three lengths in four of 1,153..1,280 on the stock order. AF3_H_PAIR_ANY=0: as before)
               static const bool hPairAnyRows = !(getenv("AF3_H_PAIR_ANY") && !atoi(getenv("AF3_H_PAIR_ANY")));
               static const bool fl16HpairQ6 = !(getenv("AF3_FL16_HPAIR_Q6") && !atoi(getenv("AF3_FL16_HPAIR_Q6")));
-              const bool hPairRowOk = fl16HpairQ6 && last > 32 && last <= 48 && p6_16On();
+              const bool hPairRowOk = fl16HpairQ6 && flMultiProd48(n) && last > 32 && last <= 48 && p6_16On();
               const bool hPair = useRh && (!p.qHp || p.biasT || hPairRowOk) && (!useBlk32k || (last > 32 && last <= 48 && (p.biasT || hPairRowOk) && p6_16On())) &&
                                  heads == 4 && ((r & 3u) == 0 || hPairAnyRows) && (qt1 % 4) != 2 && qt1 != 16 &&
                                  pvHaccMode16 == 3 && lfmath::allowApprox() && approxExpAllowed() && (biasHintMode() & 1) && headPairOn(n);
