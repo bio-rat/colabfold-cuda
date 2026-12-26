@@ -58,11 +58,11 @@ __device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
   return r;
 }
 // #815 u8 sigmoid(x) pair: s = 0.5 * tanh.approx.f16x2(0.5 * x) + 0.5, u = fma.rn.f16x2(s, 255, 1024), low bytes -> u16
-__device__ __forceinline__ uint16_t pack2g8(float lo, float hi) {
-  uint16_t r = 0;
+__device__ __forceinline__ uint16_t pack2g8(float lo, float hi, uint32_t& u) {
+  uint16_t r = 0; u = 0x64006400u;
 #if LF_TRI90
   constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
-  uint32_t h = pack2h(lo * 0.5f, hi * 0.5f), th, sv, u, p;
+  uint32_t h = pack2h(lo * 0.5f, hi * 0.5f), th, sv, p;
   asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
   asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
   asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
@@ -3194,9 +3194,13 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 #pragma unroll
       for (int c = 0; c < 16; ++c) {
         const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
-        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1]);
-        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3]);
+        uint32_t uA, uB, hi4;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], uA);
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], uB);
+        asm("prmt.b32 %0, %1, %2, 0x7531;\n" : "=r"(hi4) : "r"(uA), "r"(uB));
+        ovfBits |= (hi4 ^ 0x64646464u);
       }
+      ovfBits = ((ovfBits & 0x0000ffffu) ? 0x00008080u : 0u) | ((ovfBits & 0xffff0000u) ? 0x80800000u : 0u);
     } else if (isFirstPair) {
       const float qs8 = p.qPreScale8;
 #pragma unroll
@@ -3222,7 +3226,10 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
         myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
       }
     }
-    if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) atomicExch(p.pvOvf8, 1u);
+    if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) {
+      const uint32_t liveOvfMask = ((a0 + wiw * 16 < p.A) ? 0x00008080u : 0u) | ((a0 + wiw * 16 + 8 < p.A) ? 0x80800000u : 0u);
+      if ((ovfBits & liveOvfMask) != 0u) atomicExch(p.pvOvf8, 1u);
+    }
     __syncwarp();
     const int col8 = lane & 7, sub = lane >> 3;
 #pragma unroll
@@ -3579,9 +3586,13 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 #pragma unroll
       for (int c = 0; c < 16; ++c) {
         const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
-        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1]);
-        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3]);
+        uint32_t uA, uB, hi4;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], uA);
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], uB);
+        asm("prmt.b32 %0, %1, %2, 0x7531;\n" : "=r"(hi4) : "r"(uA), "r"(uB));
+        ovfBits |= (hi4 ^ 0x64646464u);
       }
+      ovfBits = ((ovfBits & 0x0000ffffu) ? 0x00008080u : 0u) | ((ovfBits & 0xffff0000u) ? 0x80800000u : 0u);
     } else if (isFirstPair) {
       const float qs8 = p.qPreScale8;
 #pragma unroll
@@ -3607,7 +3618,10 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
         myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
       }
     }
-    if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) atomicExch(p.pvOvf8, 1u);
+    if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) {
+      const uint32_t liveOvfMask = ((a0 + wiw * 16 < p.A) ? 0x00008080u : 0u) | ((a0 + wiw * 16 + 8 < p.A) ? 0x80800000u : 0u);
+      if ((ovfBits & liveOvfMask) != 0u) atomicExch(p.pvOvf8, 1u);
+    }
     __syncwarp();
     const int col8 = lane & 7, sub = lane >> 3;
 #pragma unroll
@@ -4257,9 +4271,13 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
               const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
-              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1]);
-              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3]);
+              uint32_t uA, uB, hi4;
+              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1], uA);
+              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3], uB);
+              asm("prmt.b32 %0, %1, %2, 0x7531;\n" : "=r"(hi4) : "r"(uA), "r"(uB));
+              ovfBits |= (hi4 ^ 0x64646464u);
             }
+            ovfBits = ((ovfBits & 0x0000ffffu) ? 0x00008080u : 0u) | ((ovfBits & 0xffff0000u) ? 0x80800000u : 0u);
           } else if (isFirstPair) {
             const float qs8 = p.qPreScale8;
 #pragma unroll
@@ -4285,7 +4303,10 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
               myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
             }
           }
-          if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) atomicExch(p.pvOvf8, 1u);
+          if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) {
+            const uint32_t liveOvfMask = ((a0 + wiw * 16 < p.A) ? 0x00008080u : 0u) | ((a0 + wiw * 16 + 8 < p.A) ? 0x80800000u : 0u);
+            if ((ovfBits & liveOvfMask) != 0u) atomicExch(p.pvOvf8, 1u);
+          }
           __syncwarp();
           const int col8 = lane & 7, sub = lane >> 3;
 #pragma unroll
