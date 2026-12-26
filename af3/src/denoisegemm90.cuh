@@ -569,11 +569,13 @@ __device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const P& p
 // Packs float acc -> packed f16x2 yH0+yH1 right after wgmma_wait<0>() (bit-identical), halving accumulator
 // registers before global act/gate RMW. On BN=256 (168-reg cap), defers act/gate loads until after packing
 // to guarantee 0 B stack spills (REG=155..156, STK=0).
-template <int NW, int BN>
-__device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1, const ZeroYP& p,
+template <int NW, int BN, bool WAIT = true, class P>
+__device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1, const P& p,
                                              int m0, int n0, int wg, int wiw, int lane) {
-  static_assert(NW == 3 && (BN == 192 || BN == 256), "dgFuseResFp8 supports 3-WG BN=192 or 256");
+  static_assert(NW == 3 && (BN == 128 || BN == 192 || BN == 256),
+                "dgFuseResFp8 supports 3-WG BN=128, 192 or 256");
   constexpr int MLP = 2, NG = BN / 32, NC = NG / MLP;
+  static_assert(BN % (32 * MLP) == 0 && NC >= 1 && NC * MLP == NG, "dgFuseResFp8 NC");
   constexpr bool PRELOAD = (BN == 192);
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
@@ -600,7 +602,7 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
       }
     }
   }
-  wgmma_wait<0>();
+  if constexpr (WAIT) wgmma_wait<0>();
   uint32_t yH0[NG * 4];
   uint32_t yH1[NG * 4];
   if constexpr (BN == 256) {
@@ -7923,6 +7925,221 @@ inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, 
     else                                               launchFp8ZeroYTile<3, 256, 4, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha);
   }
 }
+// Weight-resident X-as-A whole-unit-turn persistent strip GEMM + FUSE_RES for FP8 (8a2) diffusion Out (K=768, N=768)
+// and Down (K=1536, N=768) at BN=128 (6x22=132 CTAs on 132 SMs, replacing the 111-CTA dark-SM 3-WG BN=256 grid at M>=6400):
+// - Out (K=768, NCH=6): NSX=6 full-unit sX ring (147,712 B SMEM), fully unrolled CH=0..5.
+// - Down (K=1536, NCH=12): 1-warp ordered monotonic 4-slot sX FIFO (229,632 B <= 232,448 B), peeled ch==0 + #pragma unroll 1.
+// Default-ON (AF3_OUTDOWN_XA=3: bit 0=Out, bit 1=Down; AF3_OUTDOWN_XA=0 restores stock BN=256).
+struct OutDownXaP {
+  CUtensorMap tmX, tmW;
+  half* act;
+  const half* gate;
+  const unsigned long long* dtOff;
+  uint64_t aProp;
+  float alpha;
+  int M, liveM, ldg, period, per, U;
+};
+
+template <int KFIX>
+__global__ void __launch_bounds__(512, 1)
+outDownXaFp8K(const __grid_constant__ OutDownXaP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  static_assert(KFIX == 768 || KFIX == 1536, "outDownXaFp8K KFIX");
+  constexpr int BN = 128, BK = 128, NCH = KFIX / BK;
+  constexpr int NSX = (NCH == 6) ? 6 : 4;
+  constexpr int BB = BN * BK, XB = 64 * BK;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sW = sm;
+  uint8_t* sX = sW + NCH * BB;
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(sX + NSX * XB);
+  uint64_t* xfull = wfull + NCH;
+  uint64_t* xempty = xfull + NSX;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int bid = (int)blockIdx.x;
+  const int col = bid / p.per, sj = bid - col * p.per;
+  const int n0 = col * BN;
+  const int ring = 3 * p.per;
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < NCH; ++s) mbar_init(wfull + s, 1);
+#pragma unroll
+    for (int s = 0; s < NSX; ++s) { mbar_init(xfull + s, 1); mbar_init(xempty + s, 1); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (wiw != 0 || lane != 0) return;
+    const bool any = sj < p.U;
+    if (any) {
+#pragma unroll
+      for (int wc = 0; wc < 4; ++wc) {
+        mbar_expect(wfull + wc, BB);
+        tma_load_2d(sW + wc * BB, &p.tmW, wfull + wc, wc * BK, n0);
+      }
+    }
+    PDL_WAIT();
+    PDL_TRIGGER();
+    if (!any) return;
+    if constexpr (NSX == NCH) {
+      int t = 0;
+      for (int u = sj; u < p.U; u += p.per, ++t) {
+        const int r0 = u * 64;
+        const uint32_t ph = (uint32_t)t & 1u;
+#pragma unroll
+        for (int ch = 0; ch < NCH; ++ch) {
+          if (t > 0) mbar_wait(xempty + ch, ph ^ 1u);
+          mbar_expect(xfull + ch, XB);
+          tma_load_2d(sX + ch * XB, &p.tmX, xfull + ch, ch * BK, r0);
+          if (t == 0 && ch + 4 < NCH) {
+            const int wc = ch + 4;
+            mbar_expect(wfull + wc, BB);
+            tma_load_2d(sW + wc * BB, &p.tmW, wfull + wc, wc * BK, n0);
+          }
+        }
+      }
+    } else {
+      int step = 0;
+      for (int u = sj; u < p.U; u += p.per) {
+        const int r0 = u * 64;
+#pragma unroll 1
+        for (int ch = 0; ch < NCH; ++ch, ++step) {
+          const int slot = step & 3;
+          const uint32_t ph = (uint32_t)(step >> 2) & 1u;
+          if (step >= 4) mbar_wait(xempty + slot, ph ^ 1u);
+          mbar_expect(xfull + slot, XB);
+          tma_load_2d(sX + slot * XB, &p.tmX, xfull + slot, ch * BK, r0);
+          if (u == sj && ch + 4 < NCH) {
+            const int wc = ch + 4;
+            mbar_expect(wfull + wc, BB);
+            tma_load_2d(sW + wc * BB, &p.tmW, wfull + wc, wc * BK, n0);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  if (sj + wg * p.per >= p.U) return;
+  const uint32_t sX_u = smem_u32(sX), sW_u = smem_u32(sW);
+  int turn = wg;
+  const int myBar = 1 + wg;
+  const bool rel = (wiw == 0 && lane == 0);
+  if (wg != 0) xa_bar_sync(myBar, 256);
+  for (int ub = sj; ub + wg * p.per < p.U; ub += ring, turn += 3) {
+    const int na = 1 + (ub + p.per < p.U ? 1 : 0) + (ub + 2 * p.per < p.U ? 1 : 0);
+    const bool lastWg = (wg + 1 == na);
+    const bool hasNext = (ub + wg * p.per + ring) < p.U;
+    const bool next0 = (ub + ring) < p.U;
+    const int nxtBar = 1 + (lastWg ? 0 : wg + 1);
+    const int un = ub + wg * p.per;
+    float acc[64];
+    auto issue4 = [&](auto sdTag, uint64_t da, uint64_t db) __attribute__((always_inline)) {
+      constexpr int SD = decltype(sdTag)::value;
+      wgmma_fence();
+      wgmma_fp8_n128<SD>(acc, da,        db);
+      wgmma_fp8_n128<1> (acc, da + 2ull, db + 2ull);
+      wgmma_fp8_n128<1> (acc, da + 4ull, db + 4ull);
+      wgmma_fp8_n128<1> (acc, da + 6ull, db + 6ull);
+      wgmma_commit();
+    };
+    if constexpr (NSX == NCH) {
+      const uint32_t ph = (uint32_t)turn & 1u;
+      auto runCh = [&](auto tag) __attribute__((always_inline)) {
+        constexpr int CH = decltype(tag)::value;
+        if (turn < 3) mbar_wait(wfull + CH, 0);
+        mbar_wait(xfull + CH, ph);
+        const uint64_t da = desc_sw128(sX_u + (uint32_t)(CH * XB));
+        const uint64_t db = desc_sw128(sW_u + (uint32_t)(CH * BB));
+        issue4(std::integral_constant<int, CH == 0 ? 0 : 1>{}, da, db);
+      };
+      runCh(std::integral_constant<int, 0>{});
+      runCh(std::integral_constant<int, 1>{});
+      wgmma_wait<1>();
+      if (rel) mbar_arrive(xempty + 0);
+      runCh(std::integral_constant<int, 2>{});
+      wgmma_wait<1>();
+      if (rel) mbar_arrive(xempty + 1);
+      runCh(std::integral_constant<int, 3>{});
+      wgmma_wait<1>();
+      if (rel) mbar_arrive(xempty + 2);
+      runCh(std::integral_constant<int, 4>{});
+      wgmma_wait<1>();
+      if (rel) mbar_arrive(xempty + 3);
+      runCh(std::integral_constant<int, 5>{});
+      wgmma_wait<1>();
+      if (rel) mbar_arrive(xempty + 4);
+      if (!lastWg || next0) xa_bar_arrive(nxtBar, 256);
+      wgmma_wait<0>();
+      if (rel) mbar_arrive(xempty + 5);
+    } else {
+      const int baseStep = turn * NCH;
+      {
+        const int slot = baseStep & 3;
+        const uint32_t ph = (uint32_t)(baseStep >> 2) & 1u;
+        if (turn < 3) mbar_wait(wfull + 0, 0);
+        mbar_wait(xfull + slot, ph);
+        const uint64_t da = desc_sw128(sX_u + (uint32_t)(slot * XB));
+        const uint64_t db = desc_sw128(sW_u);
+        issue4(std::integral_constant<int, 0>{}, da, db);
+      }
+#pragma unroll 1
+      for (int ch = 1; ch < NCH; ++ch) {
+        const int step = baseStep + ch;
+        const int slot = step & 3;
+        const uint32_t ph = (uint32_t)(step >> 2) & 1u;
+        if (turn < 3) mbar_wait(wfull + ch, 0);
+        mbar_wait(xfull + slot, ph);
+        const uint64_t da = desc_sw128(sX_u + (uint32_t)(slot * XB));
+        const uint64_t db = desc_sw128(sW_u + (uint32_t)(ch * BB));
+        issue4(std::integral_constant<int, 1>{}, da, db);
+        wgmma_wait<1>();
+        if (rel) mbar_arrive(xempty + ((step - 1) & 3));
+      }
+      if (!lastWg || next0) xa_bar_arrive(nxtBar, 256);
+      wgmma_wait<0>();
+      if (rel) mbar_arrive(xempty + ((baseStep + NCH - 1) & 3));
+    }
+
+    dgFuseResFp8<3, BN, false>(acc, nullptr, p, 64 * un, n0, 0, wiw, lane);
+    if (hasNext) xa_bar_sync(myBar, 256);
+  }
+#endif
+}
+
+template <int KFIX>
+inline bool launchOutDownXaFp8(const uint8_t* x8, const uint8_t* w8Perm32, int M, float alpha, const FuseResP& fr, bool allowHighU = false) {
+  static_assert(KFIX == 768 || KFIX == 1536, "launchOutDownXaFp8 KFIX");
+  constexpr int BN = 128, BK = 128, NCH = KFIX / BK, NSX = (NCH == 6) ? 6 : 4, nStrips = 768 / BN;
+  constexpr int smem = NCH * BN * BK + NSX * 64 * BK + 256;
+  static_assert(smem <= 232448, "outDownXaFp8K smem");
+  static const int minM = getenv("AF3_OUTDOWN_XA_MINM") ? atoi(getenv("AF3_OUTDOWN_XA_MINM")) : 6400;
+  if (!perm32On() || M < minM) return false;
+  if (fr.liveM <= 0 || fr.liveM > M || fr.period <= 0 || fr.liveM > 5 * fr.period) return false;
+  if (!fr.act || !fr.gate || (fr.ldg & 7) != 0) return false;
+  if ((((uintptr_t)x8 | (uintptr_t)w8Perm32 | (uintptr_t)fr.act | (uintptr_t)fr.gate) & 15u) != 0) return false;
+  const int sms = smCount();
+  if (sms < 60) return false;
+  const int U = (fr.liveM + 63) / 64;
+  const int per = std::min(sms / nStrips, (U + 2) / 3);
+  if (per < 1) return false;
+  // Upper-edge cliff guard (U=110->111 at L=1408->1409 on 132 SMs jumps 5->6 turns, dropping coverage 100%->84.1%).
+  if (!allowHighU && U > 5 * per) return false;
+  const int grid = nStrips * per;
+  OutDownXaP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, KFIX, M, (size_t)KFIX, BK, 64);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, KFIX, 768, (size_t)KFIX, BK, BN);
+  p.act = fr.act; p.gate = fr.gate; p.dtOff = fr.dtOff; p.aProp = fr.aProp;
+  p.alpha = alpha; p.M = M; p.liveM = fr.liveM; p.ldg = fr.ldg; p.period = fr.period; p.per = per; p.U = U;
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(outDownXaFp8K<KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  pdlLaunch(outDownXaFp8K<KFIX>, dim3((unsigned)grid), dim3(512), smem, p);
+  return true;
+}
+
 template <int KFIX>
 inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, const FuseResP& fr) {
   if (zy8N96(M) || M <= 1408 || use522Ct8(M)) return false;
@@ -7939,6 +8156,10 @@ inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* ou
   }
   if (z8_4192 > 0 && ((M + 255) / 256) * 4 <= sms) return false;
   if (!(mask & 0x80)) return false;
+  static const int outDownXa = getenv("AF3_OUTDOWN_XA") ? (int)strtol(getenv("AF3_OUTDOWN_XA"), nullptr, 0) : 3;
+  if ((outDownXa & (KFIX == 768 ? 1 : 2)) &&
+      launchOutDownXaFp8<KFIX>(x8, w8Perm32, M, alpha, fr, (outDownXa & 4) != 0))
+    return true;
   if (!(mask & 0x100) && ((M + 191) / 192) * 3 > sms) return false;
   launchFp8ZeroYTileFuseRes<3, 256, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
   return true;
