@@ -1541,7 +1541,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool inpl = inplEnv && !fuseTin && tc16::inPlaceOk(np8, np8);
           __nv_bfloat16* pb16 = inpl ? (outgoing ? a16 : b16) : scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : 0;    // (the padded row stride: trianglePlaneSize)
-          // (16a2 pb8, AF3_TRI16_PB8: 0=off, 1=default Incoming all L>=384 + Outgoing L<=640, 2=Incoming only, 3=both all L>=384)
+          // (16a2 pb8, AF3_TRI16_PB8: 0=off, 1=default Incoming+Outgoing L=384..640, 2=Incoming only L=384..640)
           static const int pb8Cfg = getenv("AF3_TRI16_PB8") ? atoi(getenv("AF3_TRI16_PB8")) : 1;
           struct Tri16P8State {
             float *dAmax = nullptr, *dScale = nullptr, *dEpsScaled = nullptr;
@@ -1607,6 +1607,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                     st16.dScale + pb8Slot, fl90::pvOvfPtr(), 0)) {
               pb8Step = 0;
               triContractTN(np8, cs8, C, alpha, cA16, cB16, pb16, false, 0, wroteHalf, mC);
+            } else {
+              fl90::PV_HACC_USED = true;
             }
           } else {
             triContractTN(np8, cs8, C, alpha, cA16, cB16, pb16, false, 0, wroteHalf, mC);
