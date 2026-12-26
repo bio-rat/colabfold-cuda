@@ -83,6 +83,7 @@ inline int tokDeviceSms();
 inline int tok5s3qGenEnv() { static const int v = getenv("AF3_TOK_5S3Q_GEN") ? atoi(getenv("AF3_TOK_5S3Q_GEN")) : 1; return v; }
 inline bool tok5s3qB8G8Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_B8G8") && !atoi(getenv("AF3_TOK_5S3Q_B8G8"))); return v; }
 inline bool tok5s3qLw32Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_LW32") && !atoi(getenv("AF3_TOK_5S3Q_LW32"))); return v; }
+inline bool tokG8ShortOn() { static const bool v = !(getenv("AF3_TOK_G8_SHORT") && !atoi(getenv("AF3_TOK_G8_SHORT"))); return tokG8Env() && v; }
 inline bool tokB8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
@@ -613,11 +614,12 @@ inline bool tokUseR3_400(int n, int heads, size_t rows, int sms) {
 inline bool tokR4FullEnv()     { static const bool v = !(getenv("AF3_TOK_R4_FULL") && !atoi(getenv("AF3_TOK_R4_FULL"))); return v; }
 inline bool tokR4FullS192Env() { static const bool v = !getenv("AF3_TOK_R4_FULL_S192") || atoi(getenv("AF3_TOK_R4_FULL_S192")) > 0; return v; }
 inline bool tokR4_128Env()     { static const bool v = !(getenv("AF3_TOK_R4_128") && atoi(getenv("AF3_TOK_R4_128")) <= 0); return v; }
-// (#1095 / #1119a: S192 anchor in 16a2, and opt-in AF3_TOK_S192_8A2=1 in 8a2 short-length R3/R4 one-wave kernels)
-inline float tokS192DVal(float e8, bool allow8a2 = false) {
-  static const bool on8a2 = getenv("AF3_TOK_S192_8A2") && atoi(getenv("AF3_TOK_S192_8A2")) != 0;
+// (#1095 / #1119a: S192 anchor in 16a2, default ON in 8a2 R3 385..400 (AF3_TOK_S192_8A2=0 off), opt-in at L=200 R4)
+inline float tokS192DVal(float e8, bool defaultOn8a2 = false) {
+  static const int env8a2 = getenv("AF3_TOK_S192_8A2") ? atoi(getenv("AF3_TOK_S192_8A2")) : -1;
+  const bool on8a2 = defaultOn8a2 ? (env8a2 != 0) : (env8a2 > 0);
   const bool ok = lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                  ((e8 == 0.f && !fp8TriHopper()) || (allow8a2 && on8a2 && fp8TriHopper()));
+                  ((e8 == 0.f && !fp8TriHopper()) || (on8a2 && fp8TriHopper()));
   if (!ok) return 18.f;
   static const int d = getenv("AF3_TOK_S192_D") ? atoi(getenv("AF3_TOK_S192_D")) : 10;
   return (d == 12) ? 12.f : ((d == 18 || d == 0) ? 18.f : 10.f);
@@ -2539,9 +2541,9 @@ static_assert(LayR400_128E8<true>::STAGE % 1024 == 0 && LayR400_128E8<false>::ST
               LayR400_128E8<true>::K80_SZ % 1024 == 0 && LayR400_128E8<true>::V80_SZ % 1024 == 0,
               "tok90R400_128E8K: SW64/SW128 K/V bases must be 1024-B aligned");
 
-// (#843 v3, Gemini; inspired by ramithuh colabfold-agents issue 2: 128-CTA 5-WG 1-wave 8a2 E8+QK8+B8 with
+// (#843 v3, Gemini; inspired by ramithuh colabfold-agents issue 2: 128-CTA 5-WG 1-wave 8a2 E8+QK8+B8+G8 with
 //  merged 80-key last stage (keys 320..399 in slot 2), 6 total stages, 147.1 KiB <= 164 KiB carveout.)
-template <bool B8>
+template <bool B8, bool G8 = false>
 __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8K(const __grid_constant__ R2TailParams p) {
 #if LF_FL90
   using L = LayR400_128E8<B8>;
@@ -2759,9 +2761,9 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   if (tid == 0) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); issueFull(3, 0, true); }
   if (tid == 32) {
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    barExpect(qFull + 1, (uint32_t)(nAct * KV_B));
+    barExpect(qFull + 1, (uint32_t)(nAct * (G8 ? (KV_B / 2) : KV_B)));
     for (int w = 0; w < nAct; ++w)
-      tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull + 1, 3 * Wd + h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
+      tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull + 1, G8 ? (h * D) : (3 * Wd + h * D), bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
   }
   wgWait0();
   doPV64(S1, st1, 1, std::integral_constant<int, 0>{});
@@ -2795,10 +2797,22 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   barWait(qFull + 1, 0);
   const uint32_t gSu = su(smem) + (uint32_t)(L::QGS + wg * KV_B);
   uint32_t ga[6], gb[6];
+  uint16_t g8a[6], g8b[6];
+  if constexpr (G8) {
+    const uint8_t* Gs8 = smem + L::QGS + wg * KV_B;
+    const int ql = warp * 16 + g;
 #pragma unroll
-  for (int ks = 0; ks < 3; ++ks) {
-    uint32_t r4[4]; ldsm4x(r4, gSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
-    ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
+    for (int et = 0; et < 6; ++et) {
+      const int e = et * 8 + tig * 2;
+      g8a[et] = *reinterpret_cast<const uint16_t*>(Gs8 + ql * D + e);
+      g8b[et] = *reinterpret_cast<const uint16_t*>(Gs8 + (ql + 8) * D + e);
+    }
+  } else {
+#pragma unroll
+    for (int ks = 0; ks < 3; ++ks) {
+      uint32_t r4[4]; ldsm4x(r4, gSu + (uint32_t)(brow * 96 + 32 * ks + 16 * bkb));
+      ga[2 * ks] = r4[0]; gb[2 * ks] = r4[1]; ga[2 * ks + 1] = r4[2]; gb[2 * ks + 1] = r4[3];
+    }
   }
   wgWait0(); acc.fence();
   acc.checkOvf(ovfBad, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
@@ -2806,8 +2820,19 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   tokCheckApproxOvf<true>(peaks, l0, l1, q0 + warp * 16 + g, q0 + warp * 16 + g + 8, n);
   const float inv0 = p.e8 / l0, inv1 = p.e8 / l1;
   __syncwarp();
-  uint8_t* Ys = smem + L::QGS + wg * KV_B + (size_t)warp * 16 * D * 2;
-  if (p.halfEpi) {
+  uint8_t* Ys = smem + L::QGS + wg * KV_B + (size_t)warp * 16 * D * (G8 ? 1 : 2);
+  if constexpr (G8) {
+    const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+#pragma unroll
+    for (int et = 0; et < 6; ++et) {
+      const int e = et * 8 + tig * 2;
+      const __half2 sA = tokDecG8H2(g8a[et]), sB = tokDecG8H2(g8b[et]);
+      const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
+      const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
+      *reinterpret_cast<uint16_t*>(Ys + g * D + e)       = tokPackE8H2(__hmul2(__hmul2(opA, inv0h), sA));
+      *reinterpret_cast<uint16_t*>(Ys + (g + 8) * D + e) = tokPackE8H2(__hmul2(__hmul2(opB, inv1h), sB));
+    }
+  } else if (p.halfEpi) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
@@ -2858,7 +2883,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   p.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = tokS192DVal(p.e8, true); TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.halfEpi = tokH2EpiOn(); p.s192D = tokS192DVal(p.e8, n > 384 && n <= 400); TOK90_RAN = true;
   p.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   p.biasPre = biasPre && TOK90_BIASPRE;
@@ -2925,10 +2950,17 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
                                { 64u, 80u, 1u }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
           pt80.mqT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides,
                                { 48u, 80u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
-          auto launchE8 = [&](auto b8Tag) {
-            constexpr bool B8 = decltype(b8Tag)::value;
+          const bool useG8 = (TOK90_G8 != nullptr) && tokG8ShortOn() && tokH2EpiOn();
+          if (useG8) {
+            pt80.mg = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_G8,
+                              { W, (uint64_t)n, rows }, { W, (uint64_t)n * W },
+                              { (uint32_t)D, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
+            TOK90_G8_RAN = true;
+          }
+          auto launchE8 = [&](auto b8Tag, auto g8Tag) {
+            constexpr bool B8 = decltype(b8Tag)::value, G8 = decltype(g8Tag)::value;
             using LE = LayR400_128E8<B8>;
-            auto ke = tok90R400_128E8K<B8>;
+            auto ke = tok90R400_128E8K<B8, G8>;
             static LF_TLS bool readyE8 = false;
             if (!readyE8) {
               CK(cudaFuncSetAttribute(ke, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LE::BYTES));
@@ -2936,8 +2968,8 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
             }
             pdlLaunch(ke, dim3(16u, 8u, 1u), dim3(LE::THREADS), (size_t)LE::BYTES, pt80);
           };
-          if (useB8) launchE8(std::true_type{});
-          else       launchE8(std::false_type{});
+          if (useB8) { if (useG8) launchE8(std::true_type{},  std::true_type{}); else launchE8(std::true_type{},  std::false_type{}); }
+          else       { if (useG8) launchE8(std::false_type{}, std::true_type{}); else launchE8(std::false_type{}, std::false_type{}); }
           return;
         }
         auto k = useB8 ? tok90R3OneWaveK<true, R2TailParams, true, 7, 102, true>
@@ -4635,7 +4667,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
   pt.out = out; pt.qBias = qBias; pt.outRowStride = (size_t)n * W; pt.outPosStride = W;
-  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.halfEpi = tokH2EpiOn(); pt.s192D = tokS192DVal(pt.e8, true); TOK90_RAN = true;
+  pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; pt.halfEpi = tokH2EpiOn(); pt.s192D = tokS192DVal(pt.e8, false); TOK90_RAN = true;
   pt.splitRel = false;
   static const bool biasPre = !(getenv("AF3_TOK_BPRE") && !atoi(getenv("AF3_TOK_BPRE")));
   pt.biasPre = biasPre && TOK90_BIASPRE;

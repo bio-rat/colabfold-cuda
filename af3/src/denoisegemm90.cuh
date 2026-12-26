@@ -52,6 +52,7 @@ struct ZeroYP {
   int blkN;
   int ldOut;             // (BLK: the output's row stride)
   uint8_t* qk8;          // (QK8: [row][2048] e4m3 Q/K with qBias & logit scale folded in, layout at MixP::qk8)
+  uint8_t* g8;           // (#815 / #1119b: [row][blkN] u8 round_even(255 * sigmoid(gate)) for n0 >= 3 * blkN, nullptr = f16)
   const float* qBias;
   float qkS;
   const void* warm;      // (#643: any byte of this kernel's weights, read once before the PDL wait to warm the constant bank; may be null)
@@ -5600,6 +5601,48 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
         if constexpr (LATE) { PDL_WAIT(); }
         return;
       }
+      if (p.g8 && n0 >= 3 * p.blkN) {
+        const float ah = 0.5f * p.alphaBlk[n0 / p.blkN];
+        const uint32_t ahH2 = pack_h2(ah, ah);
+        constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
+        auto enc2H = [&](uint32_t xh) __attribute__((always_inline)) -> uint32_t {
+          uint32_t h = dg90_hmul2(xh, ahH2), th, sv, u;
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
+          asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
+          asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
+          return u;
+        };
+        auto storeG8H = [&](const uint32_t* a, uint8_t* dst8, int gg, int o) __attribute__((always_inline)) {
+          const int bh = gg * 8;
+          uint32_t u01 = enc2H(a[bh + o + 0]);
+          uint32_t u45 = enc2H(a[bh + o + 2]);
+          uint32_t u89 = enc2H(a[bh + o + 4]);
+          uint32_t ucd = enc2H(a[bh + o + 6]);
+          uint32_t w0, w1;
+          asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w0) : "r"(u01), "r"(u45));
+          asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w1) : "r"(u89), "r"(ucd));
+          *reinterpret_cast<uint2*>(dst8 + gg * 32) = make_uint2(w0, w1);
+        };
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const int row = side ? r1 : r0, o = side ? 1 : 0;
+          if (row < p.M) {
+            uint8_t* dst8 = p.g8 + (size_t)row * p.blkN + (n0 - 3 * p.blkN) + tig * 8;
+            if constexpr (BN == 256) {
+#pragma unroll
+              for (int gg = 0; gg < 4; ++gg) storeG8H(accH, dst8, gg, o);
+#pragma unroll
+              for (int gg = 0; gg < 4; ++gg) storeG8H(acc1H, dst8 + 128, gg, o);
+            } else {
+              constexpr int NG = BN / 32;
+#pragma unroll
+              for (int gg = 0; gg < NG; ++gg) storeG8H(accH, dst8, gg, o);
+            }
+          }
+        }
+        if constexpr (LATE) { PDL_WAIT(); }
+        return;
+      }
     }
     const float alpha = BLK ? p.alphaBlk[n0 / p.blkN] : p.alpha;
     const uint32_t alphaH2 = pack_h2(alpha, alpha);
@@ -5710,6 +5753,47 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
         constexpr int NG = BN / 32;
 #pragma unroll
         for (int gg = 0; gg < NG; ++gg) storeGrp(acc, gg, 0);
+      }
+      if constexpr (LATE) { PDL_WAIT(); }
+      return;
+    }
+    if (p.g8 && n0 >= 3 * p.blkN) {
+      const float ah = 0.5f * p.alphaBlk[n0 / p.blkN];
+      constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
+      auto enc2 = [&](float x0, float x1) __attribute__((always_inline)) -> uint32_t {
+        uint32_t h = pack_h2(x0 * ah, x1 * ah), th, sv, u;
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
+        asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
+        asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
+        return u;
+      };
+      auto storeG8 = [&](const float* a, uint8_t* dst8, int gg, int o) __attribute__((always_inline)) {
+        const int b = gg * 16;
+        uint32_t u01 = enc2(a[b+o+0],  a[b+o+1]);
+        uint32_t u45 = enc2(a[b+o+4],  a[b+o+5]);
+        uint32_t u89 = enc2(a[b+o+8],  a[b+o+9]);
+        uint32_t ucd = enc2(a[b+o+12], a[b+o+13]);
+        uint32_t w0, w1;
+        asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w0) : "r"(u01), "r"(u45));
+        asm("prmt.b32 %0, %1, %2, 0x6420;\n" : "=r"(w1) : "r"(u89), "r"(ucd));
+        *reinterpret_cast<uint2*>(dst8 + gg * 32) = make_uint2(w0, w1);
+      };
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        const int row = side ? r1 : r0, o = side ? 2 : 0;
+        if (row < p.M) {
+          uint8_t* dst8 = p.g8 + (size_t)row * p.blkN + (n0 - 3 * p.blkN) + tig * 8;
+          if constexpr (BN == 256) {
+#pragma unroll
+            for (int gg = 0; gg < 4; ++gg) storeG8(acc, dst8, gg, o);
+#pragma unroll
+            for (int gg = 0; gg < 4; ++gg) storeG8(acc1, dst8 + 128, gg, o);
+          } else {
+            constexpr int NG = BN / 32;
+#pragma unroll
+            for (int gg = 0; gg < NG; ++gg) storeG8(acc, dst8, gg, o);
+          }
+        }
       }
       if constexpr (LATE) { PDL_WAIT(); }
       return;
@@ -5856,7 +5940,7 @@ inline void launchFp8ZeroYTileBlk(const uint8_t* x8, const uint8_t* w8Perm32, ha
 // (zero-padded 48->64 per head, qBias + logit scale folded in) while keeping [V | G] f16 in out.
 template <int NW, int BN, int ST, int KFIX = 0>
 inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, int N, int K,
-                                     const float* alphaBlk, int blkN, uint8_t* qk8, const float* qBias, float qkS, int ldOut = 0, int liveM = -1) {
+                                     const float* alphaBlk, int blkN, uint8_t* qk8, const float* qBias, float qkS, int ldOut = 0, int liveM = -1, uint8_t* g8 = nullptr) {
   constexpr int BM = 64 * NW, BK = 128;
   constexpr int smem = ST * (BM + BN) * BK + 128 + BN * 4;   // (+ #540's staged q bias)
   static_assert(smem <= 232448, "fp8ZeroYTileK smem");
@@ -5867,7 +5951,7 @@ inline void launchFp8ZeroYTileBlkQk8(const uint8_t* x8, const uint8_t* w8Perm32,
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, hacc8 ? lm : M, (size_t)K, BK, (NW == 2 || NW == 4) ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8Perm32, K, N, (size_t)K, BK, BN == 256 ? 128 : 96);
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = alphaBlk[0]; p.blkN = blkN; p.ldOut = ldOut > 0 ? ldOut : N; p.liveM = lm;
-  p.qk8 = qk8; p.qBias = qBias; p.qkS = qkS;
+  p.qk8 = qk8; p.g8 = g8; p.qBias = qBias; p.qkS = qkS;
   for (int q = 0; q < N / blkN && q < 4; ++q) p.alphaBlk[q] = alphaBlk[q];
   const dim3 gr((unsigned)((M + BM - 1) / BM), (unsigned)(N / BN));
   if (hacc8) {

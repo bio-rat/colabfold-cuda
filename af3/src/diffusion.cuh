@@ -4733,16 +4733,30 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               }
             } else if (qkvg8Mode == 6 && useO8 && tokV256 && heads == 16 && D == 48 && q8Tile == 0 && tk90::qk8R3Takes(n, NS, heads)) {
               uint8_t* qk8 = allocQk8();
+              uint8_t* g8 = nullptr;
+              static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
+              static const bool r400E8On = !(getenv("AF3_TOK_R400_E8") && !atoi(getenv("AF3_TOK_R400_E8")));
+              if (qkExpandEnv == 0 && !shardedQ && tk90::tokG8ShortOn() && tk90::tokH2EpiOn() &&
+                  r400E8On && n > 384 && n <= 400 && heads == 16 && NS == 5 && tk90::tokDeviceSms() >= 128) {
+                const size_t g8Bytes = prows * Wd;
+                g8 = scratch<uint8_t>("dt.g8", g8Bytes);
+                static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, size_t, int>> g8Shape;
+                auto& was = g8Shape[g8];
+                const auto now = std::make_tuple(SCRATCH_RELEASES + 1, g8Bytes, n);
+                if (was != now) { CK(cudaMemsetAsync(g8, 0, g8Bytes, STREAM)); was = now; }
+              }
               half* o16 = at(qkvg, 4 * Wd);
               static const int qkv8Nw4 = getenv("AF3_QKVG8_NW4") ? atoi(getenv("AF3_QKVG8_NW4")) : 1;
               if (qkv8Nw4 && grows > 1920 && grows <= 2048)
-                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows);
+                dgemm90::launchFp8ZeroYTileBlkQk8<4, 192, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows, g8);
               else
-                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows);
-              static const int qkExpandEnv = getenv("AF3_QK8_EXPAND") ? atoi(getenv("AF3_QK8_EXPAND")) : 0;
+                dgemm90::launchFp8ZeroYTileBlkQk8<3, 256, 4, 768>(x8, w8.w, o16, (int)grows, 4 * Wd, C, w8.a, Wd, qk8, W(qBiasKey), QK8_S, 0, liveRows, g8);
               if (qkExpandEnv > 0)
                 pdlLaunch(qk8ExpandK, dim3((unsigned)krows), dim3(192), 0, (const uint8_t*)qk8, o16, 4 * Wd, heads, (const float*)W(qBiasKey), 1.f / QK8_S, (int)(qkExpandEnv > 1));
-              else { qkBlk = qk8; qkMustRun = true; }
+              else {
+                qkBlk = qk8; qkMustRun = true;
+                if (g8) { g8Blk = g8; g8MustRun = true; }
+              }
             } else
             if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
             else if (q8Tile == 1) dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);

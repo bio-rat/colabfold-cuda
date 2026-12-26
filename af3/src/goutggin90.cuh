@@ -1393,8 +1393,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const float vs = blk == 2 ? p.vs : 1.f;
       auto rndW = [](uint32_t w) -> uint32_t {
         if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
-        else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
-        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
+        else if constexpr (KVRND && !K8 && blk == 2) { uint32_t _x = (w + 0x000f000fu + ((w >> 5) & 0x00010001u)) & 0xffe0ffe0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
+        else if constexpr (KVRND && !K8 && blk == 0) { uint32_t _x = (w + 0x001f001fu + ((w >> 6) & 0x00010001u)) & 0xffc0ffc0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
         else return w;
       };
       const bool qh = blk == 0 && p.qhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
@@ -1705,14 +1705,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         auto xformH = [&](uint32_t w) -> uint32_t {
           if constexpr (blk == 0) {
             if (qh) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhsH));
-            if constexpr (!K8 && KVRND) return kvRndConst<6>(w);
+            if constexpr (!K8 && KVRND) { uint32_t _x = (w + 0x001f001fu + ((w >> 6) & 0x00010001u)) & 0xffc0ffc0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
             return w;
           } else if constexpr (blk == 1) {
             if constexpr (!K8 && KVRND) return w & 0xfff0fff0u;
             else return w;
           } else {
             if (vsOn) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
-            if constexpr (!K8 && KVRND) return kvRndConst<5>(w);
+            if constexpr (!K8 && KVRND) { uint32_t _x = (w + 0x000f000fu + ((w >> 5) & 0x00010001u)) & 0xffe0ffe0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
             else return w;
           }
         };
@@ -1720,12 +1720,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         const bool skipOld16 = (b32k && p.blk32kOnly);
         if (!skipOld16) {
           if constexpr (QPK16 && !K8 && blk == 0 && !EDGE) {
-            const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
+            const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
+            const uint32_t sSw = (sRow >> 1) & 3u, sHi = (uint32_t)(lane >> 4), sRb = su(Ys) + sRow * 64u;
 #pragma unroll
-            for (int nb = 0; nb < 16; ++nb) {
-              const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-              *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u)       = xformH(accH[2 * nb]);
-              *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = xformH(accH[2 * nb + 1]);
+            for (int k = 0; k < 8; ++k) {
+              const uint32_t ch = (uint32_t)(2 * (k & 1)) + sHi;
+              asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                           :: "r"(sRb + (uint32_t)(k >> 1) * 4096u + ((ch ^ sSw) << 4)),
+                              "r"(xformH(accH[4 * k + 0])), "r"(xformH(accH[4 * k + 1])),
+                              "r"(xformH(accH[4 * k + 2])), "r"(xformH(accH[4 * k + 3])) : "memory");
             }
           } else {
             uint32_t e0[16], e1[16];
@@ -1777,12 +1780,15 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + cw);
           }
-          const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
+          const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
+          const uint32_t sSw = (sRow >> 1) & 3u, sHi = (uint32_t)(lane >> 4), sRb = su(Ys) + sRow * 64u;
 #pragma unroll
-          for (int nb = 0; nb < 16; ++nb) {
-            const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u)       = xformH(accH[2 * nb]);
-            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = xformH(accH[2 * nb + 1]);
+          for (int k = 0; k < 8; ++k) {
+            const uint32_t ch = (uint32_t)(2 * (k & 1)) + sHi;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(sRb + (uint32_t)(k >> 1) * 4096u + ((ch ^ sSw) << 4)),
+                            "r"(xformH(accH[4 * k + 0])), "r"(xformH(accH[4 * k + 1])),
+                            "r"(xformH(accH[4 * k + 2])), "r"(xformH(accH[4 * k + 3])) : "memory");
           }
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + cw);

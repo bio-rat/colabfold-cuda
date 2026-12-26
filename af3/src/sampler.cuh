@@ -1122,23 +1122,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // body (~2.3 ms of host time at 4 steps) hides behind them as the one-step capture hides behind step 1.
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
-      auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
-      cudaGraph_t outer = nullptr;
-      CK(cudaGraphCreate(&outer, 0));
-      cudaGraphConditionalHandle condH{};
-      CK(cudaGraphConditionalHandleCreate(&condH, outer, 1, cudaGraphCondAssignDefault));
-      cudaGraphNodeParams np{};
-      np.type = cudaGraphNodeTypeConditional;
-      np.conditional.handle = condH;
-      np.conditional.type = cudaGraphCondTypeWhile;
-      np.conditional.size = 1;
-      cudaGraphNode_t condNode = nullptr;
-#if CUDART_VERSION >= 13000
-      CK(cudaGraphAddNode(&condNode, outer, nullptr, nullptr, 0, &np));
-#else
-      CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
-#endif
-      cudaGraph_t bodyGraph = np.conditional.phGraph_out[0];
+      auto captureBody = [&](cudaGraph_t bodyGraph, cudaGraphConditionalHandle condH, int stopAt, int bodySteps) {
       const size_t nS4 = nSingle >> 2, nP4 = nSnProj >> 2, mx4 = std::max(nS4, nP4);
       const unsigned augPerSample = (unsigned)((atoms + 255) / 256);
       const unsigned augBlocks = augPerSample * (unsigned)ns;
@@ -1215,10 +1199,63 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         CK(cudaMemsetAsync(fl90::pvOvfPtr(), 1, 1, STREAM));
       }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
-      cudaGraphExec_t exec = nullptr;
-      CK(cudaGraphInstantiate(&exec, outer, 0));
-      CK(cudaGraphDestroy(outer));
-      return exec;
+      };
+      auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
+        cudaGraph_t outer = nullptr;
+        CK(cudaGraphCreate(&outer, 0));
+        cudaGraphConditionalHandle condH{};
+        CK(cudaGraphConditionalHandleCreate(&condH, outer, 1, cudaGraphCondAssignDefault));
+        cudaGraphNodeParams np{};
+        np.type = cudaGraphNodeTypeConditional;
+        np.conditional.handle = condH;
+        np.conditional.type = cudaGraphCondTypeWhile;
+        np.conditional.size = 1;
+        cudaGraphNode_t condNode = nullptr;
+#if CUDART_VERSION >= 13000
+        CK(cudaGraphAddNode(&condNode, outer, nullptr, nullptr, 0, &np));
+#else
+        CK(cudaGraphAddNode(&condNode, outer, nullptr, 0, &np));
+#endif
+        captureBody(np.conditional.phGraph_out[0], condH, stopAt, bodySteps);
+        cudaGraphExec_t exec = nullptr;
+        CK(cudaGraphInstantiate(&exec, outer, 0));
+        CK(cudaGraphDestroy(outer));
+        return exec;
+      };
+      // (ChatGPT #405 follow-up: join both long WHILE nodes in one outer graph with a dependency edge so there is
+      //  only one instantiate, one launch, zero mid-run stall between step p0End and step p0End+1, and one exec to destroy)
+      auto buildJoinedLoop = [&](int p0StopAt, int p0BodySteps, int p1StopAt, int p1BodySteps) -> cudaGraphExec_t {
+        cudaGraph_t outer = nullptr;
+        CK(cudaGraphCreate(&outer, 0));
+        cudaGraphConditionalHandle condH0{}, condH1{};
+        CK(cudaGraphConditionalHandleCreate(&condH0, outer, 1, cudaGraphCondAssignDefault));
+        CK(cudaGraphConditionalHandleCreate(&condH1, outer, 1, cudaGraphCondAssignDefault));
+        cudaGraphNodeParams np0{}, np1{};
+        np0.type = cudaGraphNodeTypeConditional;
+        np0.conditional.handle = condH0;
+        np0.conditional.type = cudaGraphCondTypeWhile;
+        np0.conditional.size = 1;
+        np1.type = cudaGraphNodeTypeConditional;
+        np1.conditional.handle = condH1;
+        np1.conditional.type = cudaGraphCondTypeWhile;
+        np1.conditional.size = 1;
+        cudaGraphNode_t condNode0 = nullptr, condNode1 = nullptr;
+#if CUDART_VERSION >= 13000
+        CK(cudaGraphAddNode(&condNode0, outer, nullptr, nullptr, 0, &np0));
+        CK(cudaGraphAddNode(&condNode1, outer, &condNode0, nullptr, 1, &np1));
+#else
+        CK(cudaGraphAddNode(&condNode0, outer, nullptr, 0, &np0));
+        CK(cudaGraphAddNode(&condNode1, outer, &condNode0, 1, &np1));
+#endif
+        lfmath::DIFF_LATE_1A = false;
+        captureBody(np0.conditional.phGraph_out[0], condH0, p0StopAt, p0BodySteps);
+        lfmath::DIFF_LATE_1A = true;
+        captureBody(np1.conditional.phGraph_out[0], condH1, p1StopAt, p1BodySteps);
+        lfmath::DIFF_LATE_1A = false;
+        cudaGraphExec_t exec = nullptr;
+        CK(cudaGraphInstantiate(&exec, outer, 0));
+        CK(cudaGraphDestroy(outer));
+        return exec;
       };
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
@@ -1238,10 +1275,32 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         return positions;
       }
       // Two-phase captured loop: Phase 0 (steps 2..cutStep-1, sigma >= lateSigma) then Phase 1 (steps cutStep..steps, sigma < lateSigma).
-      // Every body is whole-body aligned (never stops mid-body, never launches a 0-step WHILE), and Phase 1 capture hides behind Phase 0 GPU execution.
+      // Every body is whole-body aligned (never stops mid-body, never launches a 0-step WHILE).
       const int p0End = cutStep - 1;
       const int p0N = p0End - 1;       // >= 1
       const int p1N = steps - p0End;   // >= 1
+      const int p1Rem = (unroll > 1 && p1N >= unroll) ? (p1N % unroll) : p1N;
+      const int p1Main = p1N - p1Rem;
+      static const bool join2On = !(getenv("AF3_LOOP_JOIN2") && !atoi(getenv("AF3_LOOP_JOIN2")));
+      static const int join2HeadExtra = getenv("AF3_LOOP_JOIN2_HEAD") ? std::clamp(atoi(getenv("AF3_LOOP_JOIN2_HEAD")), 0, 4) : 0;
+      if (join2On && p1Rem == 0 && p1Main > 0) {
+        cudaGraphExec_t p0HeadExec = nullptr;
+        int p0BodySteps = 1;
+        const int headMult = 2 + join2HeadExtra;
+        if (unroll > 1 && p0N >= (headMult + 1) * unroll) {
+          const int p0Head = p0N % unroll + headMult * unroll;
+          lfmath::DIFF_LATE_1A = false;
+          p0HeadExec = buildLoop(1 + p0Head, 1);
+          CK(cudaGraphLaunch(p0HeadExec, STREAM));
+          p0BodySteps = unroll;
+        }
+        dfOpt->graph = buildJoinedLoop(p0End, p0BodySteps, steps, unroll);
+        dfOpt->graphInput = nullptr;
+        CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+        std::vector<float> positions = download(dX, all3);
+        if (p0HeadExec) CK(cudaGraphExecDestroy(p0HeadExec));
+        return positions;
+      }
       cudaGraphExec_t p0HeadExec = nullptr, p0MainExec = nullptr, p1HeadExec = nullptr, p1MainExec = nullptr;
       lfmath::DIFF_LATE_1A = false;
       if (unroll > 1 && p0N >= 3 * unroll) {
@@ -1255,8 +1314,6 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         CK(cudaGraphLaunch(p0MainExec, STREAM));
       }
       lfmath::DIFF_LATE_1A = true;
-      const int p1Rem = (unroll > 1 && p1N >= unroll) ? (p1N % unroll) : p1N;
-      const int p1Main = p1N - p1Rem;
       if (p1Rem > 0) {
         p1HeadExec = buildLoop(p0End + p1Rem, 1);
         CK(cudaGraphLaunch(p1HeadExec, STREAM));

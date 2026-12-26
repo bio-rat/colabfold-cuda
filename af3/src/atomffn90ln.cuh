@@ -2459,7 +2459,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   const uint32_t slot0 = su(smem) + (uint32_t)Ln2Lay::O_S0, slot1 = su(smem) + (uint32_t)Ln2Lay::O_S1;
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tm_up), "l"(&p.tm_dn));
-    barInit(full, 1); barInit(full + 1, 1); barInit(hf, 4); barInit(hf + 1, 4);
+    barInit(full, 1); barInit(full + 1, 1); barInit(hf, E8 ? 1u : 4u); barInit(hf + 1, E8 ? 1u : 4u);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -2469,15 +2469,18 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
     tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 0);
   }
   constexpr uint32_t CH_B = E8 ? 24576u : (uint32_t)STG_B;       // a chunk's up + down tiles
-  if (tid == 128) {          // chunk 0 -> slot 1
-    barExpect(full + 1, CH_B);
+  if (tid == 128) {          // chunk 0 -> slot 1 (E8 sym: W_up[0..1] -> [80..112 KiB))
     if constexpr (E8) {
-      tma3(slot1, &p.tm_u, full + 1, 0, 0, 0);
+      const uint32_t regD = su(smem) + 81920u;
+      barExpect(full + 1, WUP_B);
+      tma3(regD, &p.tm_u, full + 1, 0, 0, 0);
+      tma3(regD + 16384u, &p.tm_u, full + 1, 0, 0, 1);
     } else {
+      barExpect(full + 1, CH_B);
       tma3(slot1, &p.tm_up, full + 1, 0, 0, 1);
       tma3(slot1 + 16384u, &p.tm_up, full + 1, 64, 0, 1);
+      tma3(slot1 + WUP_B, &p.tm_dn, full + 1, 0, 0, 0);
     }
-    tma3(slot1 + WUP_B, &p.tm_dn, full + 1, 0, 0, 0);
   }
   const float invU = E8 ? __ldg(p.e8sc) : 1.f, invD = E8 ? __ldg(p.e8sc + 1) : 1.f;
   const float cU = 0.5f * invU, kH = 0.5f * invU * invU * p.e8h;
@@ -2607,11 +2610,13 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
       sAtt32[rB * 64 + ((u2_idx ^ (rB & 7)) << 1) + (q & 1)] = pack2h(att_acc[4 * c + 2], att_acc[4 * c + 3]);
     }
     __syncthreads();
-    if (tid == 128) {        // every warp is past TR2's products: chunk 1's up weights over TR2's (its down tile follows the residual)
-      barExpect(full, CH_B);
+    if (tid == 128) {        // every warp is past TR2's products: chunk 1's up weights over TR2's (E8 sym: W_up[2..3])
       if constexpr (E8) {
-        tma3(slot0, &p.tm_u, full, 0, 0, 1);
+        barExpect(full, WUP_B);
+        tma3(slot0, &p.tm_u, full, 0, 0, 2);
+        tma3(slot0 + 16384u, &p.tm_u, full, 0, 0, 3);
       } else {
+        barExpect(full, CH_B);
         tma3(slot0, &p.tm_up, full, 0, 0, 2);
         tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 2);
       }
@@ -2694,7 +2699,9 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
-  if (tid == 128) tma3(slot0 + WUP_B, &p.tm_dn, full, 0, 0, 1);   // chunk 1's down weights over the dead TR2 result
+  if constexpr (!E8) {
+    if (tid == 128) tma3(slot0 + WUP_B, &p.tm_dn, full, 0, 0, 1);   // chunk 1's down weights over the dead TR2 result
+  }
   if constexpr (S5 && COND16) {
     if ((p.lnI & 2) && !p.out && (lane & 15) == 0) {
 #pragma unroll
@@ -2710,6 +2717,85 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   float* sO0 = reinterpret_cast<float*>(smem);
   const int wiwE = cwarp & 3, gE = lane >> 2, qE = lane & 3;
   const int rAE = wiwE * 16 + gE, rBE = rAE + 8;
+  if constexpr (E8) {
+    // Symmetric 2-Phase N-Split E8 FFN: Phase 1 parallel Up+SwiGLU (wg0: c0,c1; wg1: c2,c3 -> sH[48..64 KiB)),
+    // Phase 2 symmetric N-split Down (c=0..3 in exact ((c0+c1)+c2)+c3 order, wg0: cols 0..63, wg1: cols 64..127).
+    {
+      float gv[64];
+      barWait(full + (1 - wg), (uint32_t)wg);
+#pragma unroll 1
+      for (int ci = 0; ci < 2; ++ci) {
+        uint32_t sx = su(smem);
+        asm volatile("" : "+r"(sx));
+        const uint32_t st = sx + (wg ? 16384u : 81920u) + (uint32_t)ci * 16384u;
+        fenceF(gv);
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        mmaQ128<0>(gv, desc128(sx + 0u),  desc128(st + 0u));
+        mmaQ128<1>(gv, desc128(sx + 32u), desc128(st + 32u));
+        mmaQ128<1>(gv, desc128(sx + 64u), desc128(st + 64u));
+        mmaQ128<1>(gv, desc128(sx + 96u), desc128(st + 96u));
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceF(gv);
+        if (tid == 128) {
+          barExpect(hf + ci, 16384u);
+          tma3(slot0 + (uint32_t)ci * 16384u,         &p.tm_dn, hf + ci, 0, 0, ci * 2);
+          tma3(slot0 + (uint32_t)ci * 16384u + 8192u, &p.tm_dn, hf + ci, 0, 0, ci * 2 + 1);
+        }
+        uint8_t* hS = smem + Ln2Lay::O_ATT + (wg * 2 + ci) * 4096;
+#pragma unroll
+        for (int cc = 0; cc < 8; ++cc) {
+          auto sw = [&](int k) {
+            const float G = gv[4 * cc + k];
+            float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(cU * G));
+            return G * fmaf(kH, th, kH) * gv[32 + 4 * cc + k];
+          };
+          *reinterpret_cast<uint16_t*>(hS + rAE * 64 + (((cc >> 1) ^ ((rAE >> 1) & 3)) << 4) + (cc & 1) * 8 + qE * 2) = (uint16_t)pack2q(sw(0), sw(1));
+          *reinterpret_cast<uint16_t*>(hS + rBE * 64 + (((cc >> 1) ^ ((rBE >> 1) & 3)) << 4) + (cc & 1) * 8 + qE * 2) = (uint16_t)pack2q(sw(2), sw(3));
+        }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    }
+    __syncthreads();
+    {
+      float o[32];
+#pragma unroll
+      for (int i = 0; i < 32; ++i) o[i] = 0.f;
+      barWait(hf, 0); barWait(hf + 1, 0);
+      fenceF(o);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      auto mmaQ64_1 = [&](float (&d)[32], uint64_t da, uint64_t db) __attribute__((always_inline)) {
+        asm volatile(
+          "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+          "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+          "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 1, 1, 1;\n"
+          : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+            "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+            "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+            "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+          : "l"(da), "l"(db));
+      };
+      uint32_t sBase = su(smem);
+      asm volatile("" : "+r"(sBase));
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const uint32_t h_u = sBase + (uint32_t)Ln2Lay::O_ATT + (uint32_t)c * 4096u;
+        const uint32_t w_u = sBase + (uint32_t)Ln2Lay::O_S0 + (uint32_t)c * 8192u + (uint32_t)wg * 4096u;
+        mmaQ64_1(o, desc64q(h_u + 0u),  desc64q(w_u + 0u));
+        mmaQ64_1(o, desc64q(h_u + 32u), desc64q(w_u + 32u));
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      fenceF(o);
+      __syncthreads();  // both WGs finished reading W_dn before sO0 [0..33792) overwrites [16..33 KiB)
+#pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        const int col = wg * 64 + 8 * c + 2 * qE;
+        *reinterpret_cast<float2*>(sO0 + rAE * OSTR + col) = make_float2(o[4 * c + 0] * invD, o[4 * c + 1] * invD);
+        *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2] * invD, o[4 * c + 3] * invD);
+      }
+    }
+  } else {
   if (wg == 0) {
     float gv[64];
 #pragma unroll 1
@@ -2810,6 +2896,7 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
         *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2], o[4 * c + 3]);
       }
     }
+  }
   }
   __syncthreads();
     if (!p.out) {
@@ -3690,7 +3777,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tm_up), "l"(&p.tm_dn));
     asm volatile("prefetch.tensormap [%0];\n" :: "l"(&p.tm_w));
-    barInit(full, 1); barInit(full + 1, 1); barInit(hf, 4); barInit(hf + 1, 4); barInit(fullQ, 1); barInit(fullQ + 1, 1);
+    barInit(full, 1); barInit(full + 1, 1); barInit(hf, E8 ? 1u : 4u); barInit(hf + 1, E8 ? 1u : 4u); barInit(fullQ, 1); barInit(fullQ + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -3700,15 +3787,18 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
     tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 0);
   }
   constexpr uint32_t CH_B = E8 ? 24576u : (uint32_t)STG_B;       // a chunk's up + down tiles
-  if (tid == 128) {          // chunk 0 -> slot 1
-    barExpect(full + 1, CH_B);
+  if (tid == 128) {          // chunk 0 -> slot 1 (E8 sym: W_up[0..1] -> [80..112 KiB))
     if constexpr (E8) {
-      tma3(slot1, &p.tm_u, full + 1, 0, 0, 0);
+      const uint32_t regD = su(smem) + (uint32_t)QA_O;
+      barExpect(full + 1, WUP_B);
+      tma3(regD, &p.tm_u, full + 1, 0, 0, 0);
+      tma3(regD + 16384u, &p.tm_u, full + 1, 0, 0, 1);
     } else {
+      barExpect(full + 1, CH_B);
       tma3(slot1, &p.tm_up, full + 1, 0, 0, 1);
       tma3(slot1 + 16384u, &p.tm_up, full + 1, 64, 0, 1);
+      tma3(slot1 + WUP_B, &p.tm_dn, full + 1, 0, 0, 0);
     }
-    tma3(slot1 + WUP_B, &p.tm_dn, full + 1, 0, 0, 0);
   }
   const float invU = E8 ? __ldg(p.e8sc) : 1.f, invD = E8 ? __ldg(p.e8sc + 1) : 1.f;
   const float cU = 0.5f * invU, kH = 0.5f * invU * invU * p.e8h;
@@ -3838,11 +3928,13 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
       sAtt32[rB * 64 + ((u2_idx ^ (rB & 7)) << 1) + (q & 1)] = pack2h(att_acc[4 * c + 2], att_acc[4 * c + 3]);
     }
     __syncthreads();
-    if (tid == 128) {        // every warp is past TR2's products: chunk 1's up weights over TR2's (its down tile follows the residual)
-      barExpect(full, CH_B);
+    if (tid == 128) {        // every warp is past TR2's products: chunk 1's up weights over TR2's (E8 sym: W_up[2..3])
       if constexpr (E8) {
-        tma3(slot0, &p.tm_u, full, 0, 0, 1);
+        barExpect(full, WUP_B);
+        tma3(slot0, &p.tm_u, full, 0, 0, 2);
+        tma3(slot0 + 16384u, &p.tm_u, full, 0, 0, 3);
       } else {
+        barExpect(full, CH_B);
         tma3(slot0, &p.tm_up, full, 0, 0, 2);
         tma3(slot0 + 16384u, &p.tm_up, full, 64, 0, 2);
       }
@@ -3925,7 +4017,9 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
-  if (tid == 128) tma3(slot0 + WUP_B, &p.tm_dn, full, 0, 0, 1);   // chunk 1's down weights over the dead TR2 result
+  if constexpr (!E8) {
+    if (tid == 128) tma3(slot0 + WUP_B, &p.tm_dn, full, 0, 0, 1);   // chunk 1's down weights over the dead TR2 result
+  }
   // (#947: CUDA 13 CCTL.E.PF1 of epilogue tg16 & fused QKV qScSh16/kScSh16 before FFN loop; 0 extra regs, 0 spills, bit-exact)
   if ((p.lnI & 2) && (lane & 7) == 0) {
 #pragma unroll
@@ -3944,6 +4038,97 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
   float* sO0 = reinterpret_cast<float*>(smem);
   const int wiwE = cwarp & 3, gE = lane >> 2, qE = lane & 3;
   const int rAE = wiwE * 16 + gE, rBE = rAE + 8;
+  if constexpr (E8) {
+    // Symmetric 2-Phase N-Split E8 FFN (QKV-fused): Phase 1 parallel Up+SwiGLU (wg0: c0,c1; wg1: c2,c3 -> sH[48..64 KiB)),
+    // Phase 2 symmetric N-split Down (c=0..3 in exact ((c0+c1)+c2)+c3 order, wg0: cols 0..63, wg1: cols 64..127).
+    {
+      float gv[64];
+      barWait(full + (1 - wg), (uint32_t)wg);
+#pragma unroll 1
+      for (int ci = 0; ci < 2; ++ci) {
+        uint32_t sx = su(smem);
+        asm volatile("" : "+r"(sx));
+        const uint32_t st = sx + (wg ? 16384u : (uint32_t)QA_O) + (uint32_t)ci * 16384u;
+        fenceF(gv);
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        mmaQ128<0>(gv, desc128(sx + 0u),  desc128(st + 0u));
+        mmaQ128<1>(gv, desc128(sx + 32u), desc128(st + 32u));
+        mmaQ128<1>(gv, desc128(sx + 64u), desc128(st + 64u));
+        mmaQ128<1>(gv, desc128(sx + 96u), desc128(st + 96u));
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fenceF(gv);
+        if (tid == 128) {
+          barExpect(hf + ci, 16384u);
+          tma3(slot0 + (uint32_t)ci * 16384u,         &p.tm_dn, hf + ci, 0, 0, ci * 2);
+          tma3(slot0 + (uint32_t)ci * 16384u + 8192u, &p.tm_dn, hf + ci, 0, 0, ci * 2 + 1);
+        }
+        if (tid == 0 && ci == 1) {
+          const uint32_t wq0 = su(smem) + (uint32_t)QA_O;
+          barExpect(fullQ, WUP_B);
+          tma3(wq0,          &p.tm_w, fullQ, 0, 0, 0);
+          tma3(wq0 + 16384u, &p.tm_w, fullQ, 0, 0, 2);
+        }
+        uint8_t* hS = smem + Ln2Lay::O_ATT + (wg * 2 + ci) * 4096;
+#pragma unroll
+        for (int cc = 0; cc < 8; ++cc) {
+          auto sw = [&](int k) {
+            const float G = gv[4 * cc + k];
+            float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(cU * G));
+            return G * fmaf(kH, th, kH) * gv[32 + 4 * cc + k];
+          };
+          *reinterpret_cast<uint16_t*>(hS + rAE * 64 + (((cc >> 1) ^ ((rAE >> 1) & 3)) << 4) + (cc & 1) * 8 + qE * 2) = (uint16_t)pack2q(sw(0), sw(1));
+          *reinterpret_cast<uint16_t*>(hS + rBE * 64 + (((cc >> 1) ^ ((rBE >> 1) & 3)) << 4) + (cc & 1) * 8 + qE * 2) = (uint16_t)pack2q(sw(2), sw(3));
+        }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    }
+    __syncthreads();
+    {
+      float o[32];
+#pragma unroll
+      for (int i = 0; i < 32; ++i) o[i] = 0.f;
+      barWait(hf, 0); barWait(hf + 1, 0);
+      fenceF(o);
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      auto mmaQ64_1 = [&](float (&d)[32], uint64_t da, uint64_t db) __attribute__((always_inline)) {
+        asm volatile(
+          "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+          "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+          "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 1, 1, 1;\n"
+          : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+            "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+            "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+            "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+          : "l"(da), "l"(db));
+      };
+      uint32_t sBase = su(smem);
+      asm volatile("" : "+r"(sBase));
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const uint32_t h_u = sBase + (uint32_t)Ln2Lay::O_ATT + (uint32_t)c * 4096u;
+        const uint32_t w_u = sBase + (uint32_t)Ln2Lay::O_S0 + (uint32_t)c * 8192u + (uint32_t)wg * 4096u;
+        mmaQ64_1(o, desc64q(h_u + 0u),  desc64q(w_u + 0u));
+        mmaQ64_1(o, desc64q(h_u + 32u), desc64q(w_u + 32u));
+      }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+      fenceF(o);
+      __syncthreads();  // both WGs finished reading sH & W_dn before sO0 [0..33792) & QKV weight TMA [48..80 KiB)
+      if (tid == 0) {
+        const uint32_t wq1 = su(smem) + (uint32_t)QB_O;
+        barExpect(fullQ + 1, WUP_B);
+        tma3(wq1,          &p.tm_w, fullQ + 1, 0, 0, 1);
+        tma3(wq1 + 16384u, &p.tm_w, fullQ + 1, 0, 0, 3);
+      }
+#pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        const int col = wg * 64 + 8 * c + 2 * qE;
+        *reinterpret_cast<float2*>(sO0 + rAE * OSTR + col) = make_float2(o[4 * c + 0] * invD, o[4 * c + 1] * invD);
+        *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2] * invD, o[4 * c + 3] * invD);
+      }
+    }
+  } else {
   if (wg == 0) {
     float gv[64];
 #pragma unroll 1
@@ -4056,6 +4241,7 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
         *reinterpret_cast<float2*>(sO0 + rBE * OSTR + col) = make_float2(o[4 * c + 2], o[4 * c + 3]);
       }
     }
+  }
   }
   __syncthreads();
     if (!HAS_OUT) {

@@ -1530,15 +1530,16 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
         }
-        // 4) Residual into sP AND keep rounded bf16 pair_new directly in ax[KS][4] for LN_gin
+        // 4) Residual into sP via ldmatrix/stmatrix.x4 AND keep rounded bf16 pair_new directly in ax[KS][4] for LN_gin
+        const uint32_t spRow = (uint32_t)(16 * wiw + (lane & 15));
+        const uint32_t spRsw = spRow & 7u, spHi = (uint32_t)(lane >> 4), spRb = st + 16384u + spRow * 128u;
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
           const int nb0 = 2 * ks, nb1 = nb0 + 1;
-          const uint32_t off0 = (uint32_t)(nb0 >> 3) * 8192u + swz(rl, (uint32_t)((nb0 & 7) * 16)) + 4u * q;
-          const uint32_t off1 = (uint32_t)(nb1 >> 3) * 8192u + swz(rl, (uint32_t)((nb1 & 7) * 16)) + 4u * q;
-          uint32_t* p0a = reinterpret_cast<uint32_t*>(sP + off0); uint32_t* p0b = p0a + 256;
-          uint32_t* p1a = reinterpret_cast<uint32_t*>(sP + off1); uint32_t* p1b = p1a + 256;
-          const uint32_t x0a = *p0a, x0b = *p0b, x1a = *p1a, x1b = *p1b;
+          const uint32_t spAddr = spRb + (uint32_t)(ks >> 2) * 8192u + (((uint32_t)(2 * (ks & 3) + spHi) ^ spRsw) << 4);
+          uint32_t x0a, x0b, x1a, x1b;
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(x0a), "=r"(x0b), "=r"(x1a), "=r"(x1b) : "r"(spAddr) : "memory");
           const uint32_t bo0 = sObH[4 * nb0 + q], bo1 = sObH[4 * nb1 + q];
           uint32_t u0, u1, u2, u3, d0, d1, d2, d3;
           if constexpr (E8) {
@@ -1556,17 +1557,14 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d1) : "r"(u1), "r"(g16[2 * nb0 + 1]));
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d2) : "r"(u2), "r"(g16[2 * nb1]));
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d3) : "r"(u3), "r"(g16[2 * nb1 + 1]));
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d0));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d1));
-          const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&d2));
-          const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&d3));
           uint32_t b0 = zs::fromH2(d0), b1 = zs::fromH2(d1), b2 = zs::fromH2(d2), b3 = zs::fromH2(d3);
           uint32_t n0, n1, n2, n3;
           asm("add.rn." ZS_X2 " %0, %1, %2;\n" : "=r"(n0) : "r"(b0), "r"(x0a));
           asm("add.rn." ZS_X2 " %0, %1, %2;\n" : "=r"(n1) : "r"(b1), "r"(x0b));
           asm("add.rn." ZS_X2 " %0, %1, %2;\n" : "=r"(n2) : "r"(b2), "r"(x1a));
           asm("add.rn." ZS_X2 " %0, %1, %2;\n" : "=r"(n3) : "r"(b3), "r"(x1b));
-          *p0a = n0; *p0b = n1; *p1a = n2; *p1b = n3;
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                       :: "r"(spAddr), "r"(n0), "r"(n1), "r"(n2), "r"(n3) : "memory");
           ax[ks][0] = n0; ax[ks][1] = n1; ax[ks][2] = n2; ax[ks][3] = n3;
           if constexpr (QKV8) {
             if (ks == 0) {
@@ -2025,37 +2023,41 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
           if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;
-          else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
-          else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
+          else if constexpr (KVRND && !K8 && blk == 2) { uint32_t _x = (w + 0x000f000fu + ((w >> 5) & 0x00010001u)) & 0xffe0ffe0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
+          else if constexpr (KVRND && !K8 && blk == 0) { uint32_t _x = (w + 0x001f001fu + ((w >> 6) & 0x00010001u)) & 0xffc0ffc0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
           else return w;
         };
         const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
         const bool skipOld16 = (b32k && sB32o);
+        auto stMat64 = [&]() {
+          const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
+          const uint32_t sSw = (sRow >> 1) & 3u, sHi = (uint32_t)(lane >> 4), sRb = su(Ys) + sRow * 64u;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const uint32_t ch = (uint32_t)(2 * (k & 1)) + sHi;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(sRb + (uint32_t)(k >> 1) * 4096u + ((ch ^ sSw) << 4)),
+                            "r"(xformW(accH[4 * k + 0])), "r"(xformW(accH[4 * k + 1])),
+                            "r"(xformW(accH[4 * k + 2])), "r"(xformW(accH[4 * k + 3])) : "memory");
+          }
+        };
+        auto stMat128 = [&]() {
+          const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
+          const uint32_t sSw = sRow & 7u, sHi = (uint32_t)(lane >> 4), sRb = su(Ys) + sRow * 128u;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const uint32_t ch = (uint32_t)(2 * (k & 3)) + sHi;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(sRb + (uint32_t)(k >> 2) * 8192u + ((ch ^ sSw) << 4)),
+                            "r"(xformW(accH[4 * k + 0])), "r"(xformW(accH[4 * k + 1])),
+                            "r"(xformW(accH[4 * k + 2])), "r"(xformW(accH[4 * k + 3])) : "memory");
+          }
+        };
         if (!skipOld16) {
           if constexpr (QPK16 && !K8 && blk == 0) {
-            if (!isEdge) {
-              const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
-#pragma unroll
-              for (int nb = 0; nb < 16; ++nb) {
-                const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-                *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u)       = xformW(accH[2 * nb]);
-                *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = xformW(accH[2 * nb + 1]);
-              }
-            } else {
-#pragma unroll
-              for (int nb = 0; nb < 16; ++nb) {
-                const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-                *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = xformW(accH[2 * nb]);
-                *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = xformW(accH[2 * nb + 1]);
-              }
-            }
+            if (!isEdge) stMat64(); else stMat128();
           } else {
-#pragma unroll
-            for (int nb = 0; nb < 16; ++nb) {
-              const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-              *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = xformW(accH[2 * nb]);
-              *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = xformW(accH[2 * nb + 1]);
-            }
+            stMat128();
           }
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + wg);
@@ -2094,13 +2096,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
             barSync(1 + wg);
           }
-          const uint32_t sw64 = (uint32_t)((rl >> 1) & 3);
-#pragma unroll
-          for (int nb = 0; nb < 16; ++nb) {
-            const uint32_t off = (uint32_t)(nb >> 2) * 4096u + (((uint32_t)(nb & 3) ^ sw64) << 4) + 4u * q;
-            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)rl * 64u)       = xformW(accH[2 * nb]);
-            *reinterpret_cast<uint32_t*>(Ys + off + (uint32_t)(rl + 8) * 64u) = xformW(accH[2 * nb + 1]);
-          }
+          stMat64();
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + wg);
           if (issuer) {
@@ -2776,8 +2772,8 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
       auto rndW = [](uint32_t w) -> uint32_t {
         if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
-        else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
-        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
+        else if constexpr (KVRND && !K8 && blk == 2) { uint32_t _x = (w + 0x000f000fu + ((w >> 5) & 0x00010001u)) & 0xffe0ffe0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
+        else if constexpr (KVRND && !K8 && blk == 0) { uint32_t _x = (w + 0x001f001fu + ((w >> 6) & 0x00010001u)) & 0xffc0ffc0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
         else return w;
       };
       const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
