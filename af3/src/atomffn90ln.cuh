@@ -57,6 +57,20 @@ __device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
 #endif
   return r;
 }
+// #815 u8 sigmoid(x) pair: s = 0.5 * tanh.approx.f16x2(0.5 * x) + 0.5, u = fma.rn.f16x2(s, 255, 1024), low bytes -> u16
+__device__ __forceinline__ uint16_t pack2g8(float lo, float hi) {
+  uint16_t r = 0;
+#if LF_TRI90
+  constexpr uint32_t kHalf = 0x38003800u, k255 = 0x5bf85bf8u, k1024 = 0x64006400u;
+  uint32_t h = pack2h(lo * 0.5f, hi * 0.5f), th, sv, u, p;
+  asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(th) : "r"(h));
+  asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(sv) : "r"(th), "r"(kHalf));
+  asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(u) : "r"(sv), "r"(k255), "r"(k1024));
+  asm("prmt.b32 %0, %1, %1, 0x0020;\n" : "=r"(p) : "r"(u));
+  r = (uint16_t)p;
+#endif
+  return r;
+}
 
 static constexpr int Q4LN_SMEM = 2 * SX_B + 4 * WUP_B + 256; // 164,096 <= 232,448 (sOut overlaps sW after wgmma)
 static_assert(Q4LN_SMEM <= 232448, "atomQkv90LnK shared memory");
@@ -76,6 +90,9 @@ struct QkvLnParams {
   int A, q1; unsigned invQ; float eps;
   int lnI;                          // FULL T kernels: the LayerNorm rows' reductions interleaved (AF3_ATOM_LNI=0: a row at a time)
   // atomQkv90Ln2K<E8> (level 2): tm_w = the four weights e4m3 [128 k][128 n][4], at scale 1 as the normed rows are
+  const float* qBias8;              // AF3_ATOM_E8 bit 1: non-null => write qg8/kv8 (256 B/atom) instead of f16 (512 B/atom)
+  unsigned* pvOvf8;                 // &fl90::LF_FL_PVOVF for E4M3 saturation guard
+  float qPreScale8;                 // (1/sqrt(32)) * log2(e)
 };
 
 struct LnParams {
@@ -1606,6 +1623,9 @@ struct LnQParams : LnParams {
   const uint4 *qScSh16, *kScSh16;   // its [q1][32] packed AdaLN rows
   half *qg, *kv;                    // its outputs [A][256] f16
   float qEps;
+  const float* qBias8;              // AF3_ATOM_E8 bit 1: non-null => write qg8/kv8 (256 B/atom) instead of f16 (512 B/atom)
+  unsigned* pvOvf8;                 // &fl90::LF_FL_PVOVF for E4M3 saturation guard
+  float qPreScale8;                 // (1/sqrt(32)) * log2(e)
 };
 // (fable #538) atomFfn90LnK<false, true, true, true, true, true, ACT16_IN, true> on the fold path (p.out == nullptr), followed on
 // the same 64 rows by the NEXT block's atomQkv90LnK<false, true, true, true, true, true>: the bf16 rows this kernel has just
@@ -3165,6 +3185,61 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     }
   };
 
+  auto stageAndStore8 = [&](uint8_t* dstBase, bool isFirstPair) __attribute__((always_inline)) {
+    const int colOff = tid & 128;
+    uint16_t* myOut16 = reinterpret_cast<uint16_t*>(stg);
+    const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
+    uint32_t ovfBits = 0u;
+    if (isFirstPair && (colOff != 0)) {
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1]);
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3]);
+      }
+    } else if (isFirstPair) {
+      const float qs8 = p.qPreScale8;
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const float2 qb = __ldg(reinterpret_cast<const float2*>(p.qBias8 + 8 * c + 2 * q));
+        const uint32_t eA = pack2q((acc[4 * c + 0] + qb.x) * qs8, (acc[4 * c + 1] + qb.y) * qs8);
+        const uint32_t eB = pack2q((acc[4 * c + 2] + qb.x) * qs8, (acc[4 * c + 3] + qb.y) * qs8);
+        const uint32_t pr = eA | (eB << 16);
+        ovfBits |= ((pr & 0x7f7f7f7fu) + 0x02020202u);
+        const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = (uint16_t)eA;
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
+      }
+    } else {
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const uint32_t eA = pack2q(acc[4 * c + 0], acc[4 * c + 1]);
+        const uint32_t eB = pack2q(acc[4 * c + 2], acc[4 * c + 3]);
+        const uint32_t pr = eA | (eB << 16);
+        ovfBits |= ((pr & 0x7f7f7f7fu) + 0x02020202u);
+        const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = (uint16_t)eA;
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
+      }
+    }
+    if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) atomicExch(p.pvOvf8, 1u);
+    __syncwarp();
+    const int col8 = lane & 7, sub = lane >> 3;
+#pragma unroll
+    for (int jg = 0; jg < 4; jg += 2) {
+      if (a0 + wiw * 16 + 4 * jg < p.A) {
+        uint4 v[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) { const int srow = wiw * 16 + 4 * (jg + j) + sub; v[j] = myOutU4[srow * 8 + (col8 ^ (srow & 7))]; }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int idx = a0 + wiw * 16 + 4 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col8 * 16) = v[j];
+        }
+      }
+    }
+  };
+
   // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
   barWait(full + wg, 0);
   product(su(sXq), 0u);
@@ -3176,12 +3251,14 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
     }
   }
   __syncthreads();             // Xq is dead in both warpgroups
-  stageAndStore(p.qg);
+  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true); else stageAndStore(p.qg); }
+  else stageAndStore(p.qg);
   // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
   if constexpr (!E8) barWait(full + wg, 1);
   product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
-  stageAndStore(p.kv);
+  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false); else stageAndStore(p.kv); }
+  else stageAndStore(p.kv);
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -3493,6 +3570,61 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     }
   };
 
+  auto stageAndStore8 = [&](uint8_t* dstBase, bool isFirstPair) __attribute__((always_inline)) {
+    const int colOff = tid & 128;
+    uint16_t* myOut16 = reinterpret_cast<uint16_t*>(stg);
+    const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
+    uint32_t ovfBits = 0u;
+    if (isFirstPair && (colOff != 0)) {
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1]);
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3]);
+      }
+    } else if (isFirstPair) {
+      const float qs8 = p.qPreScale8;
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const float2 qb = __ldg(reinterpret_cast<const float2*>(p.qBias8 + 8 * c + 2 * q));
+        const uint32_t eA = pack2q((acc[4 * c + 0] + qb.x) * qs8, (acc[4 * c + 1] + qb.y) * qs8);
+        const uint32_t eB = pack2q((acc[4 * c + 2] + qb.x) * qs8, (acc[4 * c + 3] + qb.y) * qs8);
+        const uint32_t pr = eA | (eB << 16);
+        ovfBits |= ((pr & 0x7f7f7f7fu) + 0x02020202u);
+        const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = (uint16_t)eA;
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
+      }
+    } else {
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const uint32_t eA = pack2q(acc[4 * c + 0], acc[4 * c + 1]);
+        const uint32_t eB = pack2q(acc[4 * c + 2], acc[4 * c + 3]);
+        const uint32_t pr = eA | (eB << 16);
+        ovfBits |= ((pr & 0x7f7f7f7fu) + 0x02020202u);
+        const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+        myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = (uint16_t)eA;
+        myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
+      }
+    }
+    if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) atomicExch(p.pvOvf8, 1u);
+    __syncwarp();
+    const int col8 = lane & 7, sub = lane >> 3;
+#pragma unroll
+    for (int jg = 0; jg < 4; jg += 2) {
+      if (a0 + wiw * 16 + 4 * jg < p.A) {
+        uint4 v[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) { const int srow = wiw * 16 + 4 * (jg + j) + sub; v[j] = myOutU4[srow * 8 + (col8 ^ (srow & 7))]; }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int idx = a0 + wiw * 16 + 4 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
+          *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col8 * 16) = v[j];
+        }
+      }
+    }
+  };
+
   // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
   barWait(full + wg, 0);
   product(su(sXq), 0u);
@@ -3504,12 +3636,14 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     }
   }
   __syncthreads();             // Xq is dead in both warpgroups
-  stageAndStore(p.qg);
+  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true); else stageAndStore(p.qg); }
+  else stageAndStore(p.qg);
   // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
   if constexpr (!E8) barWait(full + wg, 1);
   product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
-  stageAndStore(p.kv);
+  if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false); else stageAndStore(p.kv); }
+  else stageAndStore(p.kv);
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -4114,6 +4248,61 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           }
         };
 
+        auto stageAndStore8 = [&](uint8_t* dstBase, bool isFirstPair) __attribute__((always_inline)) {
+          const int colOff = tid & 128;
+          uint16_t* myOut16 = reinterpret_cast<uint16_t*>(stg);
+          const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
+          uint32_t ovfBits = 0u;
+          if (isFirstPair && (colOff != 0)) {
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+              const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 0], acc[4 * c + 1]);
+              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = pack2g8(acc[4 * c + 2], acc[4 * c + 3]);
+            }
+          } else if (isFirstPair) {
+            const float qs8 = p.qPreScale8;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+              const float2 qb = __ldg(reinterpret_cast<const float2*>(p.qBias8 + 8 * c + 2 * q));
+              const uint32_t eA = pack2q((acc[4 * c + 0] + qb.x) * qs8, (acc[4 * c + 1] + qb.y) * qs8);
+              const uint32_t eB = pack2q((acc[4 * c + 2] + qb.x) * qs8, (acc[4 * c + 3] + qb.y) * qs8);
+              const uint32_t pr = eA | (eB << 16);
+              ovfBits |= ((pr & 0x7f7f7f7fu) + 0x02020202u);
+              const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = (uint16_t)eA;
+              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
+            }
+          } else {
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+              const uint32_t eA = pack2q(acc[4 * c + 0], acc[4 * c + 1]);
+              const uint32_t eB = pack2q(acc[4 * c + 2], acc[4 * c + 3]);
+              const uint32_t pr = eA | (eB << 16);
+              ovfBits |= ((pr & 0x7f7f7f7fu) + 0x02020202u);
+              const int ch = c >> 1, sub2 = ((c & 1) << 2) + q;
+              myOut16[rA * 64 + ((ch ^ (rA & 7)) << 3) + sub2] = (uint16_t)eA;
+              myOut16[rB * 64 + ((ch ^ (rB & 7)) << 3) + sub2] = (uint16_t)eB;
+            }
+          }
+          if ((ovfBits & 0x80808080u) != 0u && p.pvOvf8) atomicExch(p.pvOvf8, 1u);
+          __syncwarp();
+          const int col8 = lane & 7, sub = lane >> 3;
+#pragma unroll
+          for (int jg = 0; jg < 4; jg += 2) {
+            if (a0 + wiw * 16 + 4 * jg < p.A) {
+              uint4 v[2];
+#pragma unroll
+              for (int j = 0; j < 2; ++j) { const int srow = wiw * 16 + 4 * (jg + j) + sub; v[j] = myOutU4[srow * 8 + (col8 ^ (srow & 7))]; }
+#pragma unroll
+              for (int j = 0; j < 2; ++j) {
+                const int idx = a0 + wiw * 16 + 4 * (jg + j) + sub, pos = idx / 5, samp = idx - pos * 5, row = samp * p.q1 + pos;
+                *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col8 * 16) = v[j];
+              }
+            }
+          }
+        };
+
         // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
         barWait(fullQ + wg, 0);
         product(su(sXq), 0u);
@@ -4125,12 +4314,14 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           }
         }
         __syncthreads();             // Xq is dead in both warpgroups
-        stageAndStore(p.qg);
+        if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.qg), true); else stageAndStore(p.qg); }
+        else stageAndStore(p.qg);
         // second pair: k and v from Xk (E8: their weights are the slot's second half, there since the start)
         if constexpr (!E8) barWait(fullQ + wg, 1);
         product(su(sXk), E8 ? 16384u : 0u);
         __syncwarp();   // the warp's row stores of the first output are issued
-        stageAndStore(p.kv);
+        if constexpr (E8) { if (p.qBias8) stageAndStore8(reinterpret_cast<uint8_t*>(p.kv), false); else stageAndStore(p.kv); }
+        else stageAndStore(p.kv);
       }
     } else {
 #pragma unroll
@@ -4642,10 +4833,15 @@ struct FuseQRec {
   const half* wq = nullptr; const uint4 *qScSh16 = nullptr, *kScSh16 = nullptr;
   half *qg = nullptr, *kv = nullptr; const __nv_bfloat16* act16 = nullptr;
   int A = 0, q1 = 0, route = 0; float eps = 0.f;
+  bool out8 = false;
 };
 struct FuseQ {
   bool armed = false, done = false; int age = 0;
   FuseQRec a, f;                    // a: the Qkv armed for the block now running; f: the one a launched Ffn has fused
+  bool reqOut8 = false, nextOut8 = false, lastOut8 = false;
+  const float *reqQBias = nullptr, *nextQBias = nullptr;
+  unsigned *reqOvf = nullptr, *nextOvf = nullptr;
+  float reqQScale = 0.f, nextQScale = 0.f;
 };
 inline LF_TLS FuseQ FUSEQ;
 inline LF_TLS std::map<const half*, half*>* QKV_PACKED = nullptr;
@@ -4675,6 +4871,7 @@ inline int fuseQkvRoute(int A, int q1, const half* qg, const half* kv) {
 }
 inline void fuseAfterBlock() {
   FUSEQ.armed = false;
+  FUSEQ.nextOut8 = false;
   if (FUSEQ.done && ++FUSEQ.age > 1) { fprintf(stderr, "atom Ffn + Qkv fusion: the fused Qkv was never claimed\n"); lfExit(1); }
 }
 
@@ -4757,9 +4954,14 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
     FUSEQ.done = false;
     const FuseQRec& f = FUSEQ.f;
     if (f.wq == wq && f.qg == qg && f.kv == kv && f.qScSh16 == qScSh16 && f.kScSh16 == kScSh16 && f.act16 == act16 &&
-        f.A == A && f.q1 == q1 && f.eps == eps && !prevY && !preNormed && f.route == fuseQkvRoute(A, q1, qg, kv)) return;
+        f.A == A && f.q1 == q1 && f.eps == eps && !prevY && !preNormed && f.route == fuseQkvRoute(A, q1, qg, kv)) {
+      FUSEQ.lastOut8 = f.out8;
+      FUSEQ.reqOut8 = false;
+      return;
+    }
     fuseMismatch();
   }
+  FUSEQ.lastOut8 = false;
   half*& pw = packed[wq];
   const bool fresh = !pw;   // (packed just now: launched the ordinary way, the weight TMA must not run ahead of the pack)
   if (!pw) {
@@ -4876,6 +5078,11 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
           attr8 = true;
         }
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        if (FUSEQ.reqOut8 && FUSEQ.reqQBias) {
+          p.qBias8 = FUSEQ.reqQBias; p.pvOvf8 = FUSEQ.reqOvf; p.qPreScale8 = FUSEQ.reqQScale;
+          FUSEQ.lastOut8 = true;
+        }
+        FUSEQ.reqOut8 = false;
         if (useCond16 && useAct16 && fuseQkvRoute(A, q1, qg, kv) != 3) fuseMismatch();
         auto k8 = useCond16 ? (useAct16 ? atomQkv90Ln2K<false, true,  true,  true> : atomQkv90Ln2K<false, true,  false, true>)
                             : (useAct16 ? atomQkv90Ln2K<false, false, true,  true> : atomQkv90Ln2K<false, false, false, true>);
@@ -4918,7 +5125,12 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
             tri90::transW1e4K<<<(unsigned)(4 * 16384 / 256), 256, 0, STREAM>>>(pw, w8, 1.f, (size_t)4 * 16384);
           }
           ps.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+          if (FUSEQ.reqOut8 && FUSEQ.reqQBias) {
+            ps.qBias8 = FUSEQ.reqQBias; ps.pvOvf8 = FUSEQ.reqOvf; ps.qPreScale8 = FUSEQ.reqQScale;
+            FUSEQ.lastOut8 = true;
+          }
         }
+        FUSEQ.reqOut8 = false;
         ps.stQ = r.stQ; ps.stSkip16 = r.stSkip16; ps.stActOut16 = useSt16 ? stActOut16 : nullptr;
         ps.stX = r.stX; ps.stIdx = r.idx; ps.stGmask = r.gmask; ps.stQMask = r.qMask; ps.stWp = r.Wp; ps.stN = r.n; ps.stDense = r.dense;
         if (useSt16 && didStAct16) *didStAct16 = true;
@@ -5241,9 +5453,15 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
             static_cast<LnParams&>(pq) = p;
             pq.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, (*QKV_PACKED8)[FUSEQ.a.wq], {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
             pq.qScSh16 = FUSEQ.a.qScSh16; pq.kScSh16 = FUSEQ.a.kScSh16; pq.qg = FUSEQ.a.qg; pq.kv = FUSEQ.a.kv; pq.qEps = eps;
+            bool didOut8 = false;
+            if (FUSEQ.nextOut8 && FUSEQ.nextQBias) {
+              pq.qBias8 = FUSEQ.nextQBias; pq.pvOvf8 = FUSEQ.nextOvf; pq.qPreScale8 = FUSEQ.nextQScale;
+              didOut8 = true;
+            }
+            FUSEQ.nextOut8 = false;
             if (useAct16In) pdlLaunch(atomFfnQkv90Ln2K<true, true>, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
             else            pdlLaunch(atomFfnQkv90Ln2K<false, true>, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
-            FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 3; FUSEQ.f.eps = eps; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
+            FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 3; FUSEQ.f.eps = eps; FUSEQ.f.out8 = didOut8; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
             return;
           }
           auto k8 = useAct16In ? (useAct16Out ? atomFfn90Ln2K<true, true, true,  true,  true> : atomFfn90Ln2K<true, true, true,  false, true>)
@@ -5267,9 +5485,10 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           static_cast<LnParams&>(pq) = p;
           pq.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, (*QKV_PACKED)[FUSEQ.a.wq], {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
           pq.qScSh16 = FUSEQ.a.qScSh16; pq.kScSh16 = FUSEQ.a.kScSh16; pq.qg = FUSEQ.a.qg; pq.kv = FUSEQ.a.kv; pq.qEps = eps;
+          FUSEQ.nextOut8 = false;
           if (useAct16In) pdlLaunch(atomFfnQkv90Ln2K<true, false>, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
           else            pdlLaunch(atomFfnQkv90Ln2K<false, false>, dim3(grid), dim3(Ln2Lay::THREADS), (size_t)Ln2Lay::SMEM, pq);
-          FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 2; FUSEQ.f.eps = eps; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
+          FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 2; FUSEQ.f.eps = eps; FUSEQ.f.out8 = false; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
           return;
         }
         auto k2 = useCond16
@@ -5308,9 +5527,10 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         static_cast<LnParams&>(pq) = p;
         pq.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, (*QKV_PACKED)[FUSEQ.a.wq], {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         pq.qScSh16 = FUSEQ.a.qScSh16; pq.kScSh16 = FUSEQ.a.kScSh16; pq.qg = FUSEQ.a.qg; pq.kv = FUSEQ.a.kv; pq.qEps = eps;
+        FUSEQ.nextOut8 = false;
         if (useAct16In) pdlLaunch(atomFfnQkv90LnK<true>, dim3(grid), dim3(384), (size_t)SM0_1, pq);
         else            pdlLaunch(atomFfnQkv90LnK<false>, dim3(grid), dim3(384), (size_t)SM0_1, pq);
-        FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 1; FUSEQ.f.eps = eps; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
+        FUSEQ.f = FUSEQ.a; FUSEQ.f.A = A; FUSEQ.f.q1 = q1; FUSEQ.f.route = 1; FUSEQ.f.eps = eps; FUSEQ.f.out8 = false; FUSEQ.armed = false; FUSEQ.done = true; FUSEQ.age = 0;
         return;
       }
       const size_t sm = hasTr2 ? (size_t)SM0_1 : (size_t)SM0_0;
