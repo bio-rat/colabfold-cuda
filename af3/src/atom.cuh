@@ -846,6 +846,11 @@ __device__ __forceinline__ uint16_t packE8H2(uint32_t h2) {
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(h2));
   return e;
 }
+__device__ __forceinline__ uint32_t unpackE8H2(uint16_t e) {
+  uint32_t h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h) : "h"(e));
+  return h;
+}
 __device__ __forceinline__ uint32_t decGate2(uint16_t u) {
   uint32_t h;
   asm("prmt.b32 %0, %1, 0x00640064, 0x6140;\n" : "=r"(h) : "r"((uint32_t)u));
@@ -956,26 +961,28 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
   constexpr uint32_t k256 = 0x5c005c00u; // (256.f, 256.f) in f16
   float l0 = 0.f, l1 = 0.f;
   uint32_t pa8[4][4];
+  auto addE8 = [&](uint16_t e, float& acc) __attribute__((always_inline)) {
+    const float2 f = __half22float2(toH2(unpackE8H2(e)));
+    acc += f.x + f.y;
+  };
 #pragma unroll
   for (int t = 0; t < 4; ++t) {
-    uint32_t p0 = ex2h2(hsub2(sh[8 * t + 0], mh0));
-    uint32_t p2 = ex2h2(hsub2(sh[8 * t + 2], mh0));
-    pa8[t][0] = (uint32_t)packE8H2(hmul2(p0, k256)) | ((uint32_t)packE8H2(hmul2(p2, k256)) << 16);
-    __half2 s0 = __hadd2(toH2(p0), toH2(p2));
-    p0 = ex2h2(hsub2(sh[8 * t + 4], mh0));
-    p2 = ex2h2(hsub2(sh[8 * t + 6], mh0));
-    pa8[t][2] = (uint32_t)packE8H2(hmul2(p0, k256)) | ((uint32_t)packE8H2(hmul2(p2, k256)) << 16);
-    const float2 f0 = __half22float2(__hadd2(s0, __hadd2(toH2(p0), toH2(p2))));
-    l0 += f0.x + f0.y;
-    uint32_t p1 = ex2h2(hsub2(sh[8 * t + 1], mh1));
-    uint32_t p3 = ex2h2(hsub2(sh[8 * t + 3], mh1));
-    pa8[t][1] = (uint32_t)packE8H2(hmul2(p1, k256)) | ((uint32_t)packE8H2(hmul2(p3, k256)) << 16);
-    __half2 s1 = __hadd2(toH2(p1), toH2(p3));
-    p1 = ex2h2(hsub2(sh[8 * t + 5], mh1));
-    p3 = ex2h2(hsub2(sh[8 * t + 7], mh1));
-    pa8[t][3] = (uint32_t)packE8H2(hmul2(p1, k256)) | ((uint32_t)packE8H2(hmul2(p3, k256)) << 16);
-    const float2 f1 = __half22float2(__hadd2(s1, __hadd2(toH2(p1), toH2(p3))));
-    l1 += f1.x + f1.y;
+    uint16_t e0 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 0], mh0)), k256));
+    uint16_t e2 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 2], mh0)), k256));
+    pa8[t][0] = (uint32_t)e0 | ((uint32_t)e2 << 16);
+    addE8(e0, l0); addE8(e2, l0);
+    e0 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 4], mh0)), k256));
+    e2 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 6], mh0)), k256));
+    pa8[t][2] = (uint32_t)e0 | ((uint32_t)e2 << 16);
+    addE8(e0, l0); addE8(e2, l0);
+    uint16_t e1 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 1], mh1)), k256));
+    uint16_t e3 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 3], mh1)), k256));
+    pa8[t][1] = (uint32_t)e1 | ((uint32_t)e3 << 16);
+    addE8(e1, l1); addE8(e3, l1);
+    e1 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 5], mh1)), k256));
+    e3 = packE8H2(hmul2(ex2h2(hsub2(sh[8 * t + 7], mh1)), k256));
+    pa8[t][3] = (uint32_t)e1 | ((uint32_t)e3 << 16);
+    addE8(e1, l1); addE8(e3, l1);
   }
   barWait(bV, 0);
   // Transpose sV8 [128 keys][64 d] (SWIZZLE_64B) -> sVT8 [64 d][128 keys] (SWIZZLE_128B + PERM16)
@@ -1023,8 +1030,8 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
   }
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-  const float inv0 = fdividef(p.outScale * (1.f / 256.f), l0);
-  const float inv1 = fdividef(p.outScale * (1.f / 256.f), l1);
+  const float inv0 = fdividef(p.outScale, l0);
+  const float inv1 = fdividef(p.outScale, l1);
   wgWait0();
 #pragma unroll
   for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(o[i]));
