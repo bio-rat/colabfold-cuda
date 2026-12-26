@@ -1047,8 +1047,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
   struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
-  const bool lateEligible = lateSigma > 0.0 && fp8TriHopper() && lfmath::allowApprox2() &&
-                            (atomAttE8Env() || affn90::atomFfnLate1AOn()) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
+                             (!fp8TriHopper() && atomAttE8_16a2Env() && atomAttE8_16a2LateEnv()));
   auto isLate = [&](int step) -> bool {
     return lateEligible && levels[step] < lateSigma;
   };
