@@ -235,6 +235,8 @@ inline LF_TLS bool Q_COMPACT = false;
 // 1480.5 ms; level at 1,000. Set by the producer beside Q_COMPACT, taken and cleared by runR; only the 4x4 V^T stream
 // kernel reads it - any other reader of a packed buffer exits)
 inline LF_TLS bool Q_PACKED = false;
+inline LF_TLS bool Q8_16_ARMED = false;
+inline unsigned* pvOvfPtr();
 // (the gate: from LO tokens up - AF3_Q_PACKED=0 off, =n another first length, 1 = every length the layout can serve.
 // Whole 8-row groups only: a head's rows follow the previous head's at once, so the reader's second 4-row box must
 // never run past row n. No edge tiles (tail 0 or > 32), the 4x4 reader's lengths (key tiles % 4 != 1, 961..1,408))
@@ -342,6 +344,20 @@ inline bool q16PackedOn(int n) {
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD &&
          ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
          n <= 1408 && n <= flFastMax(false) && (n & 7) == 0 && ((qt1 % 4) != 1 || fl4x3B32On(n));
+}
+// (#1122 BIO-RAT Q8E4, 16-bit --approx=2 --no-fp8: store pre-scaled Q in E4M3, decoded to FP16 before every product;
+//  AF3_Q8_E4M3=0 disables. Set by toutGin90K/goutgGin90K when HACC writes E4M3 Q, consumed and cleared by flash90::runR.)
+inline int q8_16Env() { static const int v = getenv("AF3_Q8_E4M3") ? atoi(getenv("AF3_Q8_E4M3")) : 1; return v; }
+inline bool q8On16(int n) {
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_QH", "AF3_FL_S16_HOLE", "AF3_FL_600_4X2" })
+      if (getenv(e)) return false;
+    int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+    return s >= 114;
+  }();
+  if (q8_16Env() <= 0 || !ok || !lfmath::allowApprox2() || PV_HACC_OFF || PV_HACC_HOLD) return false;
+  if (n < 577 || n > flFastMax(false) || (n >= 705 && n <= 768)) return false;
+  return true;
 }
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {

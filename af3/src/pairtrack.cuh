@@ -2771,7 +2771,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         !(getenv("AF3_TOUT_FOLD") && !atoi(getenv("AF3_TOUT_FOLD")));
     const bool toutTin16_3wgOn = (toutTin16_3wgEnv >= 0 ? toutTin16_3wgEnv != 0 : (tri90::smCount() >= 132 && n >= toutTin16MinN)) &&
                                  (toutTin16Env != 0) && tin16P16Ok && tin16_3wgFlagsOk;
-    // toutgTin90K16 (2-WG) wins on 114-SM PCIe; on >=132-SM H100 SXM, shared-slot 3-WG toutgTin90K16_3WG wins >=769 (800..1400) in both 16p & 16a!
+    // toutgTin90K16 (2-WG) wins on 114-SM PCIe; on >=132-SM H100 SXM, shared-slot 3-WG toutgTin90K16_3WG wins >=640 (800..1400) in both 16p & 16a!
     const bool toutTin16On = (toutTin16Env >= 0 ? toutTin16Env != 0 : (tri90::smCount() < 132)) && tin16P16Ok;
     if ((toutTin16_3wgOn || toutTin16On) && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
         C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&

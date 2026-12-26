@@ -86,6 +86,8 @@ struct ParamsGG {
   uint32_t v8sc = 0x4c004c00u;
   int x8 = 0;           // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
   CUtensorMap mv8t;
+  bool q8_16 = false;   // (#1122 BIO-RAT Q8E4: store pre-scaled 16a2 Q in E4M3, decoded to FP16 in flash90)
+  unsigned* pvOvf = nullptr;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -1707,6 +1709,49 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
           // Non-v8Direct in 8a2 (EDGE or !p.v8t): fall through to half2 stTile128 store (untrimmed)
         }
+        if constexpr (!K8 && blk == 0) {
+          if (p.q8_16 && !(EDGE && isEdge)) {
+            const uint32_t scH = packH(p.qhs, p.qhs);
+            const uint32_t sw = (uint32_t)(rl & 7);
+            const bool pkQ = p.qPk;
+            const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
+            uint32_t ov0 = 0u, ov1 = 0u;
+#pragma unroll
+            for (int nb = 0; nb < 16; ++nb) {
+              const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
+                                       : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
+              uint32_t h0, h1; uint16_t e0, e1;
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(accH[2 * nb]),     "r"(scH));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(accH[2 * nb + 1]), "r"(scH));
+              ov0 |= (h0 & 0x7c007c00u) + 0x04000400u;
+              ov1 |= (h1 & 0x7c007c00u) + 0x04000400u;
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(h0));
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(h1));
+              *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
+              *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
+            }
+            if (((((b0 + rl < p.n) ? ov0 : 0u) | ((b0 + rl + 8 < p.n) ? ov1 : 0u)) & 0x80008000u) && p.pvOvf)
+              atomicExch(p.pvOvf, 1u);
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            barSync(1 + cw);
+            if (issuer) {
+              if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4, %5}], [%1], %6;\n"
+                                    :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(p.tt ? b0 : ar), "r"(p.tt ? ar : b0), "r"(0), "l"(qkvPol) : "memory");
+              else tma3StoreHint(&p.mo8, su(Ys), 0, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+              if constexpr (DYN) {
+                if (startNextP && tNxt < p.tiles) {
+                  asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+                  issuePId(tNxt);
+                }
+              } else if (startNextP && k + 1 < nIter) {
+                asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+                issueP(k + 1);
+              }
+            }
+            return;
+          }
+        }
         // !K8 (16a2 HACC16) or K8 EDGE/!v8t fallback for blk == 2
         const bool qh = !K8 && blk == 0 && p.qhs > 0.f;
         const uint32_t qhsH = qh ? packH(p.qhs, p.qhs) : 0x3c003c00u;
@@ -2057,6 +2102,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   fl90::V8T_BUF = nullptr;   // (PV8T: only this call's own V^T reaches the column flash)
   fl90::Q_COMPACT = false;   // (#342: likewise its own dense Q)
   fl90::Q_PACKED = false;
+  fl90::Q8_16_ARMED = false;
   fl90::V8T_ONLY = false;
   fl90::V8T_BIAST = false;
   fl90::BIAST16 = false;
@@ -2675,6 +2721,21 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       fl90::GATE_OUT.out8 = false;
     }
     if (ggFold && ggK136) {
+      if (ggHacc && p.qhs > 0.f && fl90::q8On16(n)) {
+        if (p.qPk) {
+          p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)n, (uint64_t)n, 4 },
+                             { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+        } else if (fl90::Q_COMPACT) {
+          p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)n, (uint64_t)n },
+                             { 128, (uint64_t)n * 128 }, { 128, p.tt ? 64u : 1u, p.tt ? 1u : 64u }, CU_TENSOR_MAP_SWIZZLE_128B);
+        } else {
+          p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
+                             { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 }, { 128, p.tt ? 64u : 1u, p.tt ? 1u : 64u }, CU_TENSOR_MAP_SWIZZLE_128B);
+        }
+        p.q8_16 = true;
+        p.pvOvf = fl90::pvOvfPtr();
+        fl90::Q8_16_ARMED = true;
+      }
       static const int gg3Wg16Env = getenv("AF3_GG_3WG16") ? atoi(getenv("AF3_GG_3WG16")) : 0;   // (SXM 8-fold ABBA BAAB: 2-WG beats 3-WG at 1200 -8.0/-3.0 trk and 1400 -13.0/-11.9 trk; 200 edge gate at :2309 preserved)
       auto goGgK136 = [&](auto qpkTag) {
         constexpr bool QPK = decltype(qpkTag)::value;
