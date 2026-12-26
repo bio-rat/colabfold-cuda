@@ -3697,7 +3697,8 @@ encodeBiasCode1K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) 
 // What of the packed 8-bit bias plane's admission (encodeAllBias8) is known before a fold's buffers exist: mode, card, shape
 inline bool diffusionBias8Static(int n) {
   static const bool tokB8On = !(getenv("AF3_TOK_B8") && !atoi(getenv("AF3_TOK_B8")));
-  return tokB8On && DIFF_HALF && hopperKernels() && fp8TriHopper() && lfmath::allowApprox2() && tk90::tokB8Takes(n, 16);
+  return tokB8On && DIFF_HALF && hopperKernels() && lfmath::allowApprox2() &&
+         (fp8TriHopper() ? tk90::tokB8Takes(n, 16) : tk90::tok16B8Takes(n, 16));
 }
 // The row pitch, in halves, of the f16 pair-bias planes the token attention reads ([heads][n][pitch], one plane a block).
 // To 288 tokens: rows padded to 32 halves (AF3_DBIAS_SHORT, as before).
