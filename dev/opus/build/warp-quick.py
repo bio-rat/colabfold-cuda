@@ -2748,8 +2748,12 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     require("#define LF_TLS\n" in c, "Unexpected driver storage model for STREAM")
     src = zy16_host(s) + "#include <type_traits>\n#include <array>\n#include <cstddef>\n"
     shift = "inline float tokPv8Shift()" in s and not (short or r4 or full)
-    # C287's S192 gate also reaches R4, which does not pull in tokPv8Shift.
+    # C289 moved the gates out of runR4OneWave and into the shared R3/R4 anchor.
     guards = block(s, "inline void runR4OneWave(", "\n}") if r4 else s
+    anchor = ""
+    if (short or r4) and "tokS192DVal(" in guards:
+        anchor = block(s, "inline float tokS192DVal(", "\n}")
+        guards += anchor
     if shift or (not vt and "lfmath::allowApprox2" in guards):
         src += level2_guard(c)
     if not vt and "fp8TriHopper(" in guards:
@@ -2764,6 +2768,7 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         + "}\n"
     )
     src += s[s.index("namespace tk90 {") : s.index("inline LF_TLS bool TOK90_BIASPRE")]
+    src += anchor
     if shift:
         src += block(s, "inline float tokPv8Shift()", "\n}")
     src += (
@@ -2925,6 +2930,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     if "inline bool tok5s3qLw32Env(" in s:
         src += block(s, "inline bool tok5s3qLw32Env(", "}").replace("inline bool tok5s3qLw32Env(", "static inline bool tok5s3qLw32Env(", 1)
     fun = block(s, "inline void run2x2(", "\n}")
+    if "tokPv8E5On(" in fun:
+        src += block(s, "inline bool tokPv8E5On()", "\n}")
     src += tok_epi_decl(s, fun)
     decl = fun.split("{", 1)[0].removeprefix("inline ")
     src += (
@@ -3062,6 +3069,9 @@ def affn_output_args(s, qkv):
     return names
 
 
+AFFN_FLAGS = ("DIFF_LATE_1A", "ATOM_FFN_E8_USED")
+
+
 def affn_host(files, qkv=False):
     """Preserve the public launcher ABI and isolate all of its local static variables."""
     s = get(files, "atomffn90ln")
@@ -3089,6 +3099,10 @@ namespace tri90 {int smCount();}
 """
     )
     launchers = fun + (block(s, "inline void runQkvLn(", "\n}") if qkv else "")
+    for flag in AFFN_FLAGS:
+        if "lfmath::" + flag in launchers:
+            require(c.count(f"inline LF_TLS bool {flag} = false;") == 1, "Unknown atom flag " + flag)
+            src += f"namespace lfmath {{ extern LF_TLS bool {flag}; }}\n"
     if "lfmath::allowApprox2" in launchers:
         require("#define LF_TLS\n" in c and allow_approx_definition(c), "Unknown atom approximation flags")
         src += "namespace lfmath { extern int APPROX_MODE; }\n" + level2_guard(c)
@@ -3117,6 +3131,9 @@ namespace tri90 {int smCount();}
     )
     if "inline bool atomPf1On(" in s:
         src += "static " + block(s, "inline bool atomPf1On(", "\n}")
+    if "atomFfnLate1AOn(" in launchers:
+        # The driver reads this same cached environment switch. Keep external inline linkage.
+        src += block(s, "inline bool atomFfnLate1AOn()", "\n}")
     src += affn_fusion_declarations(s, launchers)
     # Reuse the split's atom-path policy, including its precision guard.
     for helper in ("atomsAsNRule", "atomFfnKeepsF16"):
@@ -3339,6 +3356,9 @@ def affn_list(base, inp, p0, exe, args, flags, wd, bank):
     state = {"STREAM", "FORGET_HOOKS"}
     if "lfmath::allowApprox2" in host:
         state.add("_ZN6lfmath11APPROX_MODEE")
+    for flag in AFFN_FLAGS:
+        if "lfmath::" + flag in host:
+            state.add(f"_ZN6lfmath{len(flag)}{flag}E")
     for name in ("FUSEQ", "STARTQ", "QKV_PACKED", "QKV_PACKED8"):
         if re.search(r"\b" + name + r"\b", host):
             state.add("_ZN6affn90" + str(len(name)) + name + "E")
