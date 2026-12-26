@@ -1074,25 +1074,24 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
 }
 // Bank-conflict-free SMEM E4M3 (8 KiB SWIZZLE_64B, 128x64) -> FP16 (16 KiB SWIZZLE_128B, 128x64) decode for 16a2 WGMMA.
 // Uses uint2 halves + per-half compiler barrier so ptxas stays at REG:80 STACK:0 LDL=0 STL=0 while sh[32] is live.
+// Swapping the two 8-byte halves by (tid >> 3) & 1 removes 2-way LDS.64 bank conflicts while keeping STS.128 1-way.
 __device__ __forceinline__ void decode8to16Tile(const uint8_t* __restrict__ src8, uint8_t* __restrict__ dst16, int tid) {
   const int c = tid & 3;
   const int rBase = tid >> 2;
-  const int d0 = c << 1, d1 = d0 | 1;
 #pragma unroll
   for (int p = 0; p < 4; ++p) {
     const int r = rBase + (p << 5);
-    const uint8_t* sp = src8 + (r << 6) + ((c ^ ((r >> 1) & 3)) << 4);
     const int r7 = r & 7;
-    const uint2 v0 = *reinterpret_cast<const uint2*>(sp);
-    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d0 ^ r7) << 4)) = make_uint4(
-        unpackE8H2((uint16_t)(v0.x & 0xffffu)), unpackE8H2((uint16_t)(v0.x >> 16)),
-        unpackE8H2((uint16_t)(v0.y & 0xffffu)), unpackE8H2((uint16_t)(v0.y >> 16)));
-    asm volatile("" ::: "memory");
-    const uint2 v1 = *reinterpret_cast<const uint2*>(sp + 8);
-    *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((d1 ^ r7) << 4)) = make_uint4(
-        unpackE8H2((uint16_t)(v1.x & 0xffffu)), unpackE8H2((uint16_t)(v1.x >> 16)),
-        unpackE8H2((uint16_t)(v1.y & 0xffffu)), unpackE8H2((uint16_t)(v1.y >> 16)));
-    asm volatile("" ::: "memory");
+    const int sBase = (r << 6) + ((c ^ ((r >> 1) & 3)) << 4);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int j = i ^ ((tid >> 3) & 1);
+      const uint2 v = *reinterpret_cast<const uint2*>(src8 + sBase + (j << 3));
+      *reinterpret_cast<uint4*>(dst16 + (r << 7) + ((((c << 1) | j) ^ r7) << 4)) = make_uint4(
+          unpackE8H2((uint16_t)(v.x & 0xffffu)), unpackE8H2((uint16_t)(v.x >> 16)),
+          unpackE8H2((uint16_t)(v.y & 0xffffu)), unpackE8H2((uint16_t)(v.y >> 16)));
+      asm volatile("" ::: "memory");
+    }
   }
 }
 // 16a2 (--no-fp8 --approx=2 multi-wave) atom attention: reads 512 B/atom qg8/kv8 (8 KiB sK8 + 8 KiB sV8 TMA SW64B),
@@ -1171,6 +1170,7 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8Dec16K(const __gri
                     "l"(p.qg8 + (size_t)(i0 + 8u) * 256 + 128 + hBase * 32));
   }
   wgWait0();
+  __syncthreads();
   barWait(bV, 0);
   decode8to16Tile(sV8, sBuf16, tid);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");

@@ -5355,7 +5355,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
             ps.qBias8 = FUSEQ.reqQBias; ps.pvOvf8 = FUSEQ.reqOvf; ps.qPreScale8 = FUSEQ.reqQScale;
             FUSEQ.lastOut8 = true; didStOut8 = true;
           }
-        } else if (useSt16 && FUSEQ.reqOut8 && FUSEQ.reqQBias) {
+        } else if (!fp8TriHopper() && useSt16 && FUSEQ.reqOut8 && FUSEQ.reqQBias) {
           ps.qBias8 = FUSEQ.reqQBias; ps.pvOvf8 = FUSEQ.reqOvf; ps.qPreScale8 = FUSEQ.reqQScale;
           FUSEQ.lastOut8 = true; didStOut8 = true;
         }
@@ -5384,7 +5384,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
         return;
       }
       bool didOut8_16 = false;
-      if (!preNormed && FUSEQ.reqOut8 && FUSEQ.reqQBias) {
+      if (!fp8TriHopper() && !preNormed && FUSEQ.reqOut8 && FUSEQ.reqQBias) {
         p.qBias8 = FUSEQ.reqQBias; p.pvOvf8 = FUSEQ.reqOvf; p.qPreScale8 = FUSEQ.reqQScale;
         FUSEQ.lastOut8 = true; didOut8_16 = true;
       }
@@ -5738,7 +5738,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
           pq.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, (*QKV_PACKED)[FUSEQ.a.wq], {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
           pq.qScSh16 = FUSEQ.a.qScSh16; pq.kScSh16 = FUSEQ.a.kScSh16; pq.qg = FUSEQ.a.qg; pq.kv = FUSEQ.a.kv; pq.qEps = eps;
           bool didOut8 = false;
-          if (FUSEQ.nextOut8 && FUSEQ.nextQBias) {
+          if (!fp8TriHopper() && FUSEQ.nextOut8 && FUSEQ.nextQBias) {
             pq.qBias8 = FUSEQ.nextQBias; pq.pvOvf8 = FUSEQ.nextOvf; pq.qPreScale8 = FUSEQ.nextQScale;
             didOut8 = true;
           }
