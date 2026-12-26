@@ -2807,6 +2807,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
             )
             src += "extern " + declaration.split(" = ")[0] + ";\n"
     src += "bool tokPvHaccEnv();\nbool tok192aEnv();\nint tok2x2PipeEnv();\nbool tok7wg600Env();\nint tokDeviceSms();\nbool vt8_7wgOn();\nbool vt8Takes(int,int,int);\nCUtensorMapL2promotion tokKvL2p(int);\nCUtensorMapL2promotion tokBL2p(int);\n"
+    if "tok16B8Env(" in s:
+        src += "bool tok16B8Env();\n"
     src += block(s, "inline CUtensorMap tokMap3(", "\n}") + block(s, "inline bool tokMap4(", "\n}")
     if full:
         # Keep the split's existing Params ABI and both layouts in the fingerprint.
@@ -2897,6 +2899,11 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
             require(s.count("\n" + signature + " {") == 1 and "tok90R400_128ctaK<" not in fun,
                     "Expected the C209 single-instance 400-token kernel")
             src += block(s, "struct LayR400_128 {") + signature + ";\n"
+        if "tok90R400_128ctaB8K" in fun:
+            sig_b8 = "__global__ void __launch_bounds__(LayR400_128B8::THREADS, 1) tok90R400_128ctaB8K(const __grid_constant__ R2TailParams p)"
+            require(s.count("\n" + sig_b8 + " {") == 1 and "tok90R400_128ctaB8K<" not in fun,
+                    "Expected the 16a2 B8 400-token kernel")
+            src += block(s, "struct LayR400_128B8 {") + sig_b8 + ";\n"
         if "tok90R400_128E8K" in fun:
             ea, eb, _ = span(s, "tok90R400_128E8K")
             src += block(s, "template <bool B8>\nstruct LayR400_128E8 {") + s[ea:eb].rstrip() + ";\n"
