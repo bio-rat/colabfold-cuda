@@ -252,13 +252,12 @@ inline bool long4x2Enabled() {
   static const bool on = !(getenv("AF3_LONG_4X2") && !atoi(getenv("AF3_LONG_4X2")));
   return on;
 }
-// (off-grid, 2026-12-20) The keepKV carve-out at 705..768 tokens in the 16-bit stream window dated from a measurement at
-// other lengths; the stream forms are 13-17% of the trunk faster there (GH200, C156, --approx=2 --no-fp8, two passes: 720 tokens
-// 367 -> 317 ms, 760 419 -> 351 ms). Gone at level 2 (the arm it was measured in: plain and --approx=1 jobs keep it and their
-// bytes); AF3_S16_HOLE=1 keeps it, =0 removes it at every level
+// (off-grid, 2026-12-20; PR #473 tlpinney) The keepKV carve-out at 705..768 tokens in the 16-bit stream window dated from a
+// measurement at other lengths; the stream forms are 11-17% faster there at both --approx=1 and --approx=2. Gone whenever
+// allowApprox() is on (plain jobs keep it and their bytes); AF3_S16_HOLE=1 keeps it, =0 removes it at every level.
 inline bool s16Hole() {
   static const int v = getenv("AF3_S16_HOLE") ? atoi(getenv("AF3_S16_HOLE")) : -1;
-  return v >= 0 ? v != 0 : !lfmath::allowApprox2();
+  return v >= 0 ? v != 0 : !lfmath::allowApprox();
 }
 // (off-grid, claude q270 / q276, 2026-12-20) AF3_S16_LO: the lower bound of the 16-bit stream window, 401 at level 2 (577
 // below, the 600 window's own bound), where the mixed (odd query tiles) and generic flash90K forms ran instead - GH200, C157 +
@@ -298,6 +297,21 @@ inline bool fl90Hacc16(int n, int sms) {
     return erel >= 1;
   }();
   return okEnv && fl90Hacc16Cl2Ok(sms);
+}
+inline bool q8On16(int n) {
+  static const bool ok = [] {
+    for (const char* e : { "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_QH", "AF3_S16_HOLE",
+                           "AF3_FL_600_4X2", "AF3_FL_MIXED", "AF3_FL_Q6FOLD", "AF3_FL_200_QQ", "AF3_FL_RB", "AF3_S16_LO" })
+      if (getenv(e)) return false;
+    int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+    return s >= 114;
+  }();
+  if (q8_16Env() <= 0 || !ok || !lfmath::allowApprox2() || PV_HACC_OFF || PV_HACC_HOLD || n > flFastMax(false)) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (n >= 577) return !(n >= 705 && n <= 768 && s16Hole());
+  // Short window: L=200 (shortBias200, >=114 SM, runs across all slices and CONF_LAST_BLOCK)
+  if (n >= 193 && n <= 256) return sms >= 114;
+  return false;
 }
 inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool whole = true) {
   PvHaccPlan pl{};
@@ -760,6 +774,22 @@ FL90_DEVI void fenceH2(uint32_t (&d)[2]) { asm volatile("" : "+r"(d[0]), "+r"(d[
 // bits 15 and 31 set where a packed pair's half is not finite: a half is inf or NaN when its five exponent bits are
 // all set - + 0x0400 then carries into its sign bit, and the low half's carry stops at bit 15, which the mask cleared
 FL90_DEVI uint32_t expCarry2(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
+// (#1122 BIO-RAT PR #468: direct-register unpack of 16x32 E4M3 ldsm4x -> 2x4 FP16 HGMMA_RS A-fragments, +0 B SMEM)
+FL90_DEVI void unpackQ8Reg(const uint32_t (&q8)[4], uint32_t (&qReg)[2][4], int g, int tig) {
+  const int srcLo = (g << 2) | (tig >> 1), srcHi = srcLo | 2;
+  const bool hi16 = (tig & 1) != 0;
+#pragma unroll
+  for (int kq = 0; kq < 2; ++kq) {
+    const uint32_t w0 = __shfl_sync(~0u, q8[2 * kq],     srcLo);
+    const uint32_t w1 = __shfl_sync(~0u, q8[2 * kq + 1], srcLo);
+    const uint32_t w2 = __shfl_sync(~0u, q8[2 * kq],     srcHi);
+    const uint32_t w3 = __shfl_sync(~0u, q8[2 * kq + 1], srcHi);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][0]) : "h"((uint16_t)(hi16 ? (w0 >> 16) : (w0 & 0xffffu))));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][1]) : "h"((uint16_t)(hi16 ? (w1 >> 16) : (w1 & 0xffffu))));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][2]) : "h"((uint16_t)(hi16 ? (w2 >> 16) : (w2 & 0xffffu))));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(qReg[kq][3]) : "h"((uint16_t)(hi16 ? (w3 >> 16) : (w3 & 0xffffu))));
+  }
+}
 template <bool HACC> struct PVAcc;
 template <> struct PVAcc<false> {
   float o[16] = {}, l[4] = {};
@@ -1499,6 +1529,17 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
         const int qs = (QSLOTS == 1) ? 0 : (int)(kk & 1);
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
+        if constexpr (!MIXED && !K8 && !Q8 && !GATED && NO_GATE && RB && !L::STREAM_HALF && D == 32) {
+          if (p.q8_16) {
+            barExpect(qFull + qs, (uint32_t)(R * 2048));
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+              const int dq = paired ? r / 2 : r / RR, dr = paired ? r % 2 : r % RR;
+              tma3(qg + (uint32_t)r * 2048u, &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+            }
+            return;
+          }
+        }
         barExpect(qFull + qs, (GATED || (!K8 && !NO_GATE && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
         if constexpr (L::STREAM_HALF) {
 #pragma unroll
@@ -1795,10 +1836,26 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_G
         }
       }
     } else {
+      if constexpr (!MIXED && !K8 && !Q8 && !GATED && NO_GATE && RB && !L::STREAM_HALF && D == 32) {
+        if (p.q8_16) {
+          const uint32_t q8Base = su(smem) + L::O_QGS + (uint32_t)qsl * QGB + (uint32_t)wg * 2048u;
+          const int rr = warp * 16 + (lane & 15), sw = (rr >> 2) & 1;
+          uint32_t q8[4];
+          ldsm4x(q8, q8Base + (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw)));
+          unpackQ8Reg(q8, qa, g, tig);
+        } else {
 #pragma unroll
-      for (int ks = 0; ks < D / 16; ++ks) {
-        const int e = ks * 16 + tig * 2;
-        qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+          for (int ks = 0; ks < D / 16; ++ks) {
+            const int e = ks * 16 + tig * 2;
+            qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < D / 16; ++ks) {
+          const int e = ks * 16 + tig * 2;
+          qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+        }
       }
     }
     uint32_t ga[D / 8], gb[D / 8];
@@ -3965,7 +4022,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
         const int qs = kk & 1;
         if (kk >= QSLOTS) barWait(qEmpty + qs, ((uint32_t)(kk >> 1) - 1u) & 1u);
         const uint32_t dst = su(smem) + O_Q + (uint32_t)qs * Q_PAIR;
-        const uint32_t qOff = p.q8_16 ? (uint32_t)(Q_TILE / 2) : 0u;
+        constexpr bool BS4X2_P = (PV_HACC && EF == 24 && AF3_BS16);
+        const uint32_t qOff = (p.q8_16 && !(BS4X2_P && !ODD_SOLO)) ? (uint32_t)(Q_TILE / 2) : 0u;
         const uint32_t qB   = p.q8_16 ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
         if constexpr (ODD_SOLO) {
           const bool soloQ = (q0 + BQ >= n);
@@ -4263,7 +4321,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       }
     }
     constexpr bool BS4X2 = (PV_HACC && EF == 24 && AF3_BS16);
-    if (p.q8_16) {
+    if (p.q8_16 && !(BS4X2 && !ODD_SOLO)) {
       const uint32_t tb0 = O_Q + (uint32_t)qSlot * Q_PAIR;
       uint2 e0[2], e1[2];
       loadQ8Row(e0, tb0, wg);
@@ -4273,7 +4331,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       storeQ8Row(e1, tb0 + Q_TILE, wg);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       asm volatile("barrier.cta.sync 5, 512;\n" ::: "memory");
-    } else if (!p.qPre) {       // (QH)
+    } else if (!p.q8_16 && !p.qPre) {       // (QH)
       scaleQTile(q0Off);
       scaleQTile(q0Off + Q_TILE);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -4392,9 +4450,23 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       wgCommit();
     };
     if constexpr (BS4X2) {
-      // #623a (gemini, adapted from fable #622): hold both Q rows in registers (16 regs) -> 100% register-A HGMMA_RS QK + immediate qEmpty release (bit-exact, 0 spills, 0 C7512).
+      // #623a (gemini, adapted from fable #622) + #1122 BIO-RAT PR #468 direct-register Q8 unpack: hold both Q rows in registers (16 regs) -> 100% register-A HGMMA_RS QK + immediate qEmpty release.
       uint32_t qRegA[2][4], qRegB[2][4];
-      {
+      if (p.q8_16 && !ODD_SOLO) {
+        const uint32_t qAAddr8 = __shfl_sync(~0u, smBase + O_Q + (uint32_t)qSlot * Q_PAIR + (uint32_t)bsTq * Q_TILE + (uint32_t)rA * 2048u, 0);
+        const uint32_t qBAddr8 = qAAddr8 + 2048u;
+        const int rr = warp * 16 + (lane & 15), sw = (rr >> 2) & 1;
+        const uint32_t off8 = (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw));
+        uint32_t qa8[4], qb8[4];
+        ldsm4x(qa8, qAAddr8 + off8);
+        ldsm4x(qb8, qBAddr8 + off8);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncwarp();
+        if (lane == 0) barArrive(qEmpty + qSlot);
+        unpackQ8Reg(qa8, qRegA, g, tig);
+        unpackQ8Reg(qb8, qRegB, g, tig);
+        fenceR(qRegA[0]); fenceR(qRegA[1]); fenceR(qRegB[0]); fenceR(qRegB[1]);
+      } else {
         const int rr = warp * 16 + (lane & 15);
         const int sw = (rr >> 1) & 3;
         ldsm4x(qRegA[0], qAAddr + (uint32_t)(rr * 64 + 16 * ((0 + (lane >> 4)) ^ sw)));
@@ -10370,6 +10442,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (s200Qq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
           const int last = (n - 1) % BK + 1;
           const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
+          if (q8_16) {
+            p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 4 * W * 2,
+                           { (uint64_t)4 * W * 2, (uint64_t)n, r }, { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 },
+                           { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2pGlob);
+            p.q8_16 = true;
+            ++q8g.taken;
+          }
           if (at == 0 && r == rows) armOut8_16();
           if (last <= 16) shortBias200<16>(p, blocks);
           else if (last <= 32) shortBias200<32>(p, blocks);

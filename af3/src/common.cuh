@@ -346,19 +346,10 @@ inline bool q16PackedOn(int n) {
          n <= 1408 && n <= flFastMax(false) && (n & 7) == 0 && ((qt1 % 4) != 1 || fl4x3B32On(n));
 }
 // (#1122 BIO-RAT Q8E4, 16-bit --approx=2 --no-fp8: store pre-scaled Q in E4M3, decoded to FP16 before every product;
-//  AF3_Q8_E4M3=0 disables. Set by toutGin90K/goutgGin90K when HACC writes E4M3 Q, consumed and cleared by flash90::runR.)
+//  AF3_Q8_E4M3=0 disables. Set by toutGin90K/goutgGin90K when HACC writes E4M3 Q, consumed and cleared by flash90::runR.
+//  Defined in flash90.cuh beside fl90Hacc16() and s16Hole() so writer and reader share the exact same predicates.)
 inline int q8_16Env() { static const int v = getenv("AF3_Q8_E4M3") ? atoi(getenv("AF3_Q8_E4M3")) : 1; return v; }
-inline bool q8On16(int n) {
-  static const bool ok = [] {
-    for (const char* e : { "AF3_FL_S16_4X2", "AF3_FL_LB", "AF3_FL_PV_HACC", "AF3_FL_QH", "AF3_FL_S16_HOLE", "AF3_FL_600_4X2" })
-      if (getenv(e)) return false;
-    int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
-    return s >= 114;
-  }();
-  if (q8_16Env() <= 0 || !ok || !lfmath::allowApprox2() || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (n < 577 || n > flFastMax(false) || (n >= 705 && n <= 768)) return false;
-  return true;
-}
+inline bool q8On16(int n);
 // (ChatGPT's preflight for V^T-only: the flash's stock dispatch, no override of its kernel choice or V scale, a #195 V/256 producer)
 inline bool v8onlySafe(float vs) {
   static const bool ok = [] {
@@ -2854,7 +2845,8 @@ __device__ __forceinline__ half wRoundH(half h, int rnd) {
 inline int rnd16Min() { static const int v = getenv("AF3_RND16_MIN") ? atoi(getenv("AF3_RND16_MIN")) : 400; return v; }
 inline bool kvRnd16On(int n) {
   static const bool on = !(getenv("AF3_KVRND16") && !atoi(getenv("AF3_KVRND16")));
-  return on && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  static const bool pvOff = (getenv("AF3_FL_PV_HACC") && !atoi(getenv("AF3_FL_PV_HACC")));
+  return on && !pvOff && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 inline bool pTrim16On(int n) {
   static const bool on = !(getenv("AF3_PTRIM16") && !atoi(getenv("AF3_PTRIM16")));

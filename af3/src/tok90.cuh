@@ -2823,25 +2823,41 @@ __global__ void __launch_bounds__(LayR400_128E8<B8>::THREADS, 1) tok90R400_128E8
   uint8_t* Ys = smem + L::QGS + wg * KV_B + (size_t)warp * 16 * D * (G8 ? 1 : 2);
   if constexpr (G8) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+    uint32_t ov0 = 0u, ov1 = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
       const __half2 sA = tokDecG8H2(g8a[et]), sB = tokDecG8H2(g8b[et]);
       const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
       const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
-      *reinterpret_cast<uint16_t*>(Ys + g * D + e)       = tokPackE8H2(__hmul2(__hmul2(opA, inv0h), sA));
-      *reinterpret_cast<uint16_t*>(Ys + (g + 8) * D + e) = tokPackE8H2(__hmul2(__hmul2(opB, inv1h), sB));
+      const __half2 y0 = __hmul2(opA, inv0h), y1 = __hmul2(opB, inv1h);
+      ov0 |= fl90::expCarry2(asU32(y0));
+      ov1 |= fl90::expCarry2(asU32(y1));
+      *reinterpret_cast<uint16_t*>(Ys + g * D + e)       = tokPackE8H2(__hmul2(y0, sA));
+      *reinterpret_cast<uint16_t*>(Ys + (g + 8) * D + e) = tokPackE8H2(__hmul2(y1, sB));
+    }
+    if ((((q0 + warp * 16 + g < n ? ov0 : 0u) | (q0 + warp * 16 + g + 8 < n ? ov1 : 0u)) & 0x80008000u)) {
+      atomicOr(&TOK_S192_OVF_MASK, 32u);
+      atomicExch(&fl90::LF_FL_PVOVF, 1u);
     }
   } else if (p.halfEpi) {
     const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+    uint32_t ov0 = 0u, ov1 = 0u;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
       const __half2 sA = tokSigH2(asH2(ga[et])), sB = tokSigH2(asH2(gb[et]));
       const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
       const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
-      *reinterpret_cast<uint16_t*>(Ys + g * D + e)       = tokPackE8H2(__hmul2(__hmul2(opA, inv0h), sA));
-      *reinterpret_cast<uint16_t*>(Ys + (g + 8) * D + e) = tokPackE8H2(__hmul2(__hmul2(opB, inv1h), sB));
+      const __half2 y0 = __hmul2(opA, inv0h), y1 = __hmul2(opB, inv1h);
+      ov0 |= fl90::expCarry2(asU32(y0));
+      ov1 |= fl90::expCarry2(asU32(y1));
+      *reinterpret_cast<uint16_t*>(Ys + g * D + e)       = tokPackE8H2(__hmul2(y0, sA));
+      *reinterpret_cast<uint16_t*>(Ys + (g + 8) * D + e) = tokPackE8H2(__hmul2(y1, sB));
+    }
+    if ((((q0 + warp * 16 + g < n ? ov0 : 0u) | (q0 + warp * 16 + g + 8 < n ? ov1 : 0u)) & 0x80008000u)) {
+      atomicOr(&TOK_S192_OVF_MASK, 32u);
+      atomicExch(&fl90::LF_FL_PVOVF, 1u);
     }
   } else {
 #pragma unroll

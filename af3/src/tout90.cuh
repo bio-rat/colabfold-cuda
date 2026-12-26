@@ -2016,10 +2016,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           }
         }
         if constexpr (!K8 && blk == 0) {
-          if (p.q8_16 && !isEdge) {
+          if (p.q8_16) {
             const uint32_t scH = packH(sQhs, sQhs);
             const uint32_t sw = (uint32_t)(rl & 7);
-            const bool pkQ = p.qPk;
+            const bool pkQ = p.qPk && !isEdge;
             const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
             uint32_t ov0 = 0u, ov1 = 0u;
 #pragma unroll
@@ -2036,15 +2036,25 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
               *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
             }
-            if (((((j0 + rl < p.L) ? ov0 : 0u) | ((j0 + rl + 8 < p.L) ? ov1 : 0u)) & 0x80008000u) && p.pvOvf)
+            const bool live0 = isEdge ? (i + (rl >> 4) < p.L && j0 + (rl & 15) < p.L) : (j0 + rl < p.L);
+            const bool live1 = isEdge ? (i + ((rl + 8) >> 4) < p.L && j0 + ((rl + 8) & 15) < p.L) : (j0 + rl + 8 < p.L);
+            if ((((live0 ? ov0 : 0u) | (live1 ? ov1 : 0u)) & 0x80008000u) && p.pvOvf)
               atomicExch(p.pvOvf, 1u);
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             barSync(1 + wg);
             if (issuer) {
-              if (pkQ) asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
-                                    :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
-              else     asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                                    :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i) : "memory");
+              if (isEdge) {
+#pragma unroll
+                for (int w = 0; w < 4; ++w)
+                  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                               :: "l"(&p.mo8E), "r"(su(Ys) + w * 2048u), "r"(0), "r"(j0), "r"(i + w) : "memory");
+              } else if (pkQ) {
+                asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                             :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
+              } else {
+                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                             :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i) : "memory");
+              }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
             return;
@@ -2060,8 +2070,8 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
           if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;
-          else if constexpr (KVRND && !K8 && blk == 2) { uint32_t _x = (w + 0x000f000fu + ((w >> 5) & 0x00010001u)) & 0xffe0ffe0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
-          else if constexpr (KVRND && !K8 && blk == 0) { uint32_t _x = (w + 0x001f001fu + ((w >> 6) & 0x00010001u)) & 0xffc0ffc0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
+          else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
+          else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
           else return w;
         };
         const bool b32k = !K8 && (blk == 1 || blk == 2) && sB32 && !isEdge;
@@ -2809,8 +2819,8 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
       const float vs = blk == 2 ? p.vs : 1.f;   // (V only: an exact power of two, 1 = the bytes as before)
       auto rndW = [](uint32_t w) -> uint32_t {
         if constexpr (KVRND && !K8 && blk == 1) return w & 0xfff0fff0u;   // (claude #460: K4 truncation - drops four low fraction bits. Only a common K offset cancels in softmax; the error differs per key, even within a binade. Zero low bits cut MMA operand energy, no guard ALU)
-        else if constexpr (KVRND && !K8 && blk == 2) { uint32_t _x = (w + 0x000f000fu + ((w >> 5) & 0x00010001u)) & 0xffe0ffe0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
-        else if constexpr (KVRND && !K8 && blk == 0) { uint32_t _x = (w + 0x001f001fu + ((w >> 6) & 0x00010001u)) & 0xffc0ffc0u; asm volatile("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(_x) : "r"(w), "r"(0u), "r"(_x)); return _x; }
+        else if constexpr (KVRND && !K8 && blk == 2) return kvRndConst<5>(w);
+        else if constexpr (KVRND && !K8 && blk == 0) return kvRndConst<6>(w);
         else return w;
       };
       const bool qh = blk == 0 && sQhs > 0.f;   // (QH: the queries rounded to f16, then times the attention's scale and rounded again - flash90's own arithmetic)
@@ -3545,16 +3555,19 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   static const bool neEnv = !(getenv("AF3_TG_NE") && !atoi(getenv("AF3_TG_NE")));   // (AF3_TG_NE=0: the generic kernel always)
   const bool ne = neEnv && p.edgeTiles == 0 && p.bodyTiles == p.tiles;
   const int tgH = (lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !((FUSE_GIN.k8 && FUSE_GIN.q8) && p.v8t && !p.v8only)) ? tgHaccEnv() : 0;
-  if (!FUSE_GIN.k8 && !FUSE_GIN.q8 && !useEdge && lm == 3 && tgH > 0 && p.qhs > 0.f && FUSE_GIN.heads == 4 && fl90::q8On16(L)) {
-    if (p.qPk) {
+  if (!FUSE_GIN.k8 && !FUSE_GIN.q8 && lm == 3 && tgH > 0 && p.qhs > 0.f && FUSE_GIN.heads == 4 && fl90::q8On16(L)) {
+    if (p.qPk && !useEdge) {
       p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
                          { 32, (uint64_t)L * 32, (uint64_t)L * L * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
-    } else if (fl90::Q_COMPACT) {
+    } else if (fl90::Q_COMPACT && !useEdge) {
       p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 128, (uint64_t)L, (uint64_t)L },
                          { 128, (uint64_t)L * 128 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     } else {
       p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)L, (uint64_t)L },
                          { (uint64_t)gin90::NQ * 2, (uint64_t)L * gin90::NQ * 2 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      if (useEdge)
+        p.mo8E = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)L, (uint64_t)L },
+                            { (uint64_t)gin90::NQ * 2, (uint64_t)L * gin90::NQ * 2 }, { 128, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
     p.q8_16 = true;
     p.pvOvf = fl90::pvOvfPtr();
