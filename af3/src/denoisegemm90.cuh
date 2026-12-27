@@ -416,6 +416,10 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n256(float (&d)[128]
 }
 
 __device__ __forceinline__ uint32_t dgExpCarry2(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
+// (#1131 follow-up) the check of a trimmed store, read from the RAW max-abs m: bit 15 of a lane is set when the raw value is
+// NaN/Inf or when trimming rounds it up to Inf ((m + add) >= 0x7c00). With add = 0 this is dgExpCarry2. Each lane tops out at
+// 0x7fff + 0x0400 + 0x0040 = 0x843f, so nothing carries between lanes. (KITE, BIO-RAT; every bit pattern checked on the CPU for t = 0..7)
+__device__ __forceinline__ uint32_t dgTrimCarry2(uint32_t m, uint32_t add) { return (m & 0x7fff7fffu) + 0x04000400u + add; }
 __device__ __forceinline__ void dgMarkOvf(uint32_t bad) {
 #ifdef LF_FL90
   if (bad & 0x80008000u) atomicExch(&fl90::LF_FL_PVOVF, 1u);
@@ -433,14 +437,14 @@ __device__ __forceinline__ __half2 dgStepMaxAbs(__half2 acc, uint32_t a, uint32_
 }
 template <int NG>
 __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, int o, int row, int liveM, uint32_t trim = 0u) {
-  const DTrim16 xt(trim);                        // (#1131; the checks below read the rounded words)
+  const DTrim16 xt(trim);                        // (#1131; the checks below read the raw words, dgTrimCarry2 adds the rounding)
   static_assert(NG == 3 || NG == 6 || NG == 8, "dgStoreAndCheck supports NG=3 (N=96), NG=6 (N=192), or NG=8 (N=256)");
   __half2 m0{}, m1{}, m2{};
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
-    const uint32_t w0 = xt(acc[b + o + 0]), w1 = xt(acc[b + o + 2]), w2 = xt(acc[b + o + 4]), w3 = xt(acc[b + o + 6]);
-    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+    const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
+    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
     if constexpr (NG == 3) {
       // 4 + 4 + 4 packed words = 6 ops + 2 final HMNMX2.NAN (depth 3)
       if (gg == 0)      { m0 = dgLeafMaxAbs(w0, w1); m0 = dgStepMaxAbs(m0, w2, w3); }
@@ -468,7 +472,7 @@ __device__ __forceinline__ void dgStoreAndCheck(half* dst, const uint32_t* acc, 
   }
   if (row < liveM) {
     const __half2 fin = __hmax2_nan(__hmax2_nan(m0, m1), m2);
-    dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&fin)));
+    dgMarkOvf(dgTrimCarry2(*reinterpret_cast<const uint32_t*>(&fin), xt.add));
   }
 }
 
@@ -551,12 +555,12 @@ __device__ __forceinline__ void dgStoreSlice(half* dst, const uint32_t* acc, int
 #pragma unroll
   for (int gg = 0; gg < NG; ++gg) {
     const int b = gg * 8;
-    const uint32_t w0 = xt(acc[b + o + 0]), w1 = xt(acc[b + o + 2]), w2 = xt(acc[b + o + 4]), w3 = xt(acc[b + o + 6]);
-    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(w0, w1, w2, w3);
+    const uint32_t w0 = acc[b + o + 0], w1 = acc[b + o + 2], w2 = acc[b + o + 4], w3 = acc[b + o + 6];
+    *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(xt(w0), xt(w1), xt(w2), xt(w3));
     m = gg == 0 ? dgLeafMaxAbs(w0, w1) : dgStepMaxAbs(m, w0, w1);
     m = dgStepMaxAbs(m, w2, w3);
   }
-  if (row < liveM) dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&m)));
+  if (row < liveM) dgMarkOvf(dgTrimCarry2(*reinterpret_cast<const uint32_t*>(&m), xt.add));
 }
 
 __device__ __forceinline__ uint32_t dgFuseSigmU32(uint32_t raw, __half2 h05, __half2 h05_64) {

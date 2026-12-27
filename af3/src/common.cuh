@@ -2865,7 +2865,8 @@ __device__ __forceinline__ uint32_t kvRndConst(uint32_t w) {
 // (#1131) the 16-bit diffusion products' other operand: low mantissa bits rounded away (half up in magnitude) where a kernel
 // STORES it as f16 - fewer switching bits at the power cap, products and sums unchanged. site 1: AdaLN rows (X of QKVG / Up),
 // 2: K, V (and Q where it is f16), 4: SwiGLU rows (X of Down), 8: the token attention's output (X of Out), 16: Q after its bias. AF3_DTRIM16 = T (0 off), AF3_DTRIM16_SITES a mask.
-// Values are far below the f16 limit where these kernels accept them (their own overflow check reads the unrounded sums).
+// Values are far below the f16 limit where these kernels accept them (their own overflow check reads the unrounded sums and adds the
+// rounding: dgTrimCarry2). DTrim16 itself has no exception for NaN/Inf, so never check the trimmed words.
 // The noise is far above any rounding in the early steps and the damage of a coarse operand is made below ~8 A (#1114), so the full T
 // holds while a step ends at AF3_DTRIM16_SIGMA (default 8.2 A) or above, and AF3_DTRIM16_LATE (default 3) after it.
 inline int dTrimLateT() { static const int v = [] { const char* e = getenv("AF3_DTRIM16_LATE"); const int x = e ? atoi(e) : 3; return x >= 0 && x <= 7 ? x : 0; }(); return v; }
