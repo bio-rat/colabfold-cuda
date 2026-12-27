@@ -1831,7 +1831,7 @@ inline std::string confidencesChainId(int a) {
 struct ConfidencesAhead {
   int fd = -1;                               // the temporary
   std::string path, temp;
-  size_t ctAt = 0, ctSize = 0;               // where the contact text stands in it, and how long it is
+  size_t ctAt = 0, ctSize = 0, preSize = 0;  // where the contact text stands, its length, and prefilled file length
   ConfidencesAhead() = default;
   ConfidencesAhead(const ConfidencesAhead&) = delete;
   ConfidencesAhead& operator=(const ConfidencesAhead&) = delete;
@@ -1839,7 +1839,7 @@ struct ConfidencesAhead {
   void drop() {
     if (fd >= 0) { ::close(fd); fd = -1; }
     if (!temp.empty()) { ::unlink(temp.c_str()); temp.clear(); }       // (only ever this sample's temporary)
-    ctSize = 0;
+    ctSize = 0; preSize = 0;
   }
   static bool put(int fd, const char* p, size_t len, size_t at) {
     while (len) {
@@ -1851,6 +1851,10 @@ struct ConfidencesAhead {
     return true;
   }
 };
+inline int postOptMode() {
+  static const int m = getenv("AF3_POST_OPT") ? atoi(getenv("AF3_POST_OPT")) : 11;
+  return m;
+}
 // 1 (default) on, 0 off; for tests: 2 / 4 = the head guessed three bytes long / short (the contact text is put twice),
 // 3 = the last step fails (dropped, and the file written the plain way)
 inline int confidencesAheadMode() {
@@ -1879,7 +1883,10 @@ inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, co
     size_t head = confidencesHeadGuess(order, n, dense, contacts);
     if (confidencesAheadMode() == 2) head += 3;
     if (confidencesAheadMode() == 4 && head > 3) head -= 3;
-    const size_t rest = (size_t)n * n * 7 + (size_t)n * 16 + 256;         // (the PAE's text and the tail, expected)
+    const bool noShrink = (postOptMode() & 1) != 0;
+    // Every formatted PAE entry is >= 6 bytes ("0.00, "), so 6*n*n never overshoots the final file length and avoids
+    // a shrinking ftruncate() extent-free stall (~12-24 ms on XFS/ext4 at L=1400) while still pre-allocating ~90% of pages.
+    const size_t rest = noShrink ? ((size_t)n * n * 6) : ((size_t)n * n * 7 + (size_t)n * 16 + 256);
     // (the pages made ahead reach past the file's end by a little: under a file-size limit that the file itself would
     // meet, the zeros would not - and a write over the limit is a signal, not an error to fall back from. The plain way)
     struct rlimit lim;
@@ -1901,6 +1908,7 @@ inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, co
     bool ok = fill(0, head);
     if (ok && contactText) { ok = ConfidencesAhead::put(a.fd, contactText->data(), contactText->size(), head); a.ctAt = head; a.ctSize = contactText->size(); }
     ok = ok && fill(head + a.ctSize, rest);
+    if (ok) a.preSize = head + a.ctSize + rest;
     if (!ok) a.drop();
   } catch (...) { a.drop(); }
 }
@@ -1973,7 +1981,9 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
     put(mid);
     for (const auto& part : pae()) put(part);
     put(tail);
-    ok = ok && ::ftruncate(ahead->fd, (off_t)at) == 0 && confidencesAheadMode() != 3;
+    const bool needTrunc = !(postOptMode() & 1) || (at < ahead->preSize);
+    if (needTrunc) ok = ok && ::ftruncate(ahead->fd, (off_t)at) == 0;
+    ok = ok && confidencesAheadMode() != 3;
     const int fd = ahead->fd;
     ahead->fd = -1;
     ok = ::close(fd) == 0 && ok;
@@ -2054,7 +2064,8 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
                                     const std::vector<float>& tmTerm, const std::vector<float>& contact,
                                     double ptm, double iptm, double ranking, double meanPlddt,
                                     bool hasClash, double fractionDisordered, const std::vector<double>* maxContactPre = nullptr,
-                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr) {
+                                    const ptm::Chains* csPre = nullptr, const std::vector<double>* paeMinPre = nullptr,
+                                    bool hasTmPre = false) {
   const std::string stem = confidencesStem(pdbPath);
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
@@ -2076,7 +2087,8 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
   fprintf(f, "{\n  \"chain_ids\": [");
   for (int a = 0; a < nc; ++a) fprintf(f, "%s\"%s\"", a ? ", " : "", chainId(chains[a]).c_str());
   fprintf(f, "],\n");
-  if (!tmTerm.empty()) {
+  const bool hasTm = !tmTerm.empty() || hasTmPre;
+  if (hasTm) {
     fprintf(f, "  \"chain_pair_iptm\": [");
     for (int a = 0; a < nc; ++a) {
       fprintf(f, "%s[", a ? ", " : "");
@@ -2123,7 +2135,7 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
     fprintf(f, "  \"chain_plddt\": [");
     for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(f, cnt[a] ? sum[a] / cnt[a] : NAN); }
     fprintf(f, "],\n");
-    if (!tmTerm.empty()) {
+    if (hasTm) {
       fprintf(f, "  \"chain_ptm\": [");
       for (int a = 0; a < nc; ++a) { if (a) fprintf(f, ", "); num(f, chainPtm[a]); }
       fprintf(f, "],\n");

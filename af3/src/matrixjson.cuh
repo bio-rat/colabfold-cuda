@@ -226,11 +226,53 @@ inline void forRanges(int n, int parts, Fn&& fn) {
   fn(0, 0, (int)((long long)n / parts));
   for (auto& t : th) t.join();
 }
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline size_t renderRowsDirect(char* base, size_t cap, const float* values, int n, int i0, int i1, bool openB, bool closeB) {
+  static const Fields fields;
+  char* out = base;
+  char* end = base + cap;
+  if (openB) *out++ = '[';
+  for (int i = i0; i < i1; ++i) {
+    if (out + 8 > end) return 0;
+    if (i) { out[0] = ','; out[1] = '\n'; out[2] = ' '; out[3] = ' '; out[4] = '['; out += 5; }
+    else *out++ = '[';
+    const float* row = values + (size_t)i * n;
+    for (int k = 0; k < n; ++k) {
+      if (__builtin_expect(out + 72 > end, 0)) return 0;
+      float v = row[k];
+      if (v >= 0 && v < 99.99f && !std::signbit(v)) {
+        double x = (double)v * 100;
+        unsigned q = (unsigned)(x + 0.5);
+        q -= (q - x == 0.5) & (q & 1);
+        unsigned skip = q < 1000;
+        std::memcpy(out, fields.text[q] + skip, 7);
+        out += 7 - skip;
+      } else {
+        out = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2).ptr;
+        *out++ = ','; *out++ = ' ';
+      }
+    }
+    out -= 2;
+    *out++ = ']';
+  }
+  if (closeB) { if (out + 1 > end) return 0; *out++ = ']'; }
+  return (size_t)(out - base);
+}
 inline std::vector<std::string> renderParts(const float* values, int n, int parts) {
   parts = std::max(1, std::min(parts, std::max(n, 1)));
+  static const bool directOn = ((getenv("AF3_POST_OPT") ? atoi(getenv("AF3_POST_OPT")) : 11) & 8) != 0;
   std::vector<std::string> piece(parts);
   auto rows = [&](int k) {
     const int i0 = (int)((long long)n * k / parts), i1 = (int)((long long)n * (k + 1) / parts);
+    if (directOn && n > 0) {
+      const size_t cap = (size_t)(i1 - i0) * ((size_t)n * 7 + 8) + 80;
+      piece[k].resize(cap);
+      const size_t written = renderRowsDirect(piece[k].data(), cap, values, n, i0, i1, k == 0, k == parts - 1);
+      if (written > 0) { piece[k].resize(written); return; }
+      piece[k].clear();
+    }
     piece[k].reserve((size_t)(i1 - i0) * n * 7 + 16);
     if (k == 0) piece[k] += '[';
     appendRows(piece[k], values, n, i0, i1);

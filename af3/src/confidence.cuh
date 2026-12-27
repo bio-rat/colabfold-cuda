@@ -1377,7 +1377,11 @@ inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
   out.plddt.assign(d.pin + nMat * p, d.pin + nMat * p + d.plddtN);
   finishConfidencePlddt(out, d.n, d.dense);
 }
-inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
+inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out, bool skipPairsCopy = false) {
+  if (skipPairsCopy) {
+    confidenceTm(out, d.pin, {}, d.seqMask, d.n, d.hostSeq);
+    return;
+  }
   const size_t p = d.pairs;
   auto planes = [&] {
     out.pae.assign(d.pin + 2 * p, d.pin + 3 * p);

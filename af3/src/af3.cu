@@ -1809,7 +1809,8 @@ static int foldMain(int argc, char** argv) {
         }
         return cifTpl.order;
       });
-      confidenceFinishPairs(*slot, dp->ck);
+      const bool skipPairsCopy = (postOptMode() & 2) != 0;
+      confidenceFinishPairs(*slot, dp->ck, skipPairsCopy);
       std::vector<size_t> written;
       if (!haveOrder) { written = structF.get(); confFile(written); }
       const ptm::Chains chainScores = chainsF.get();
@@ -1818,7 +1819,7 @@ static int foldMain(int argc, char** argv) {
       dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
       writeConfidencesSummary(dp->path, haveOrder ? knownOrder : written, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm,
                               contact, dp->ck.ptm, dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                              maxContactPtr, &chainScores, &paeMin);
+                              maxContactPtr, &chainScores, &paeMin, skipPairsCopy && confidenceChainTerm(*slot) != nullptr);
       if (fileF.valid()) fileF.get();
       if (haveOrder && structF.get() != knownOrder) {
         fprintf(stderr, "%s: the structure's record order is not the one its confidences were written in\n", dp->path.c_str()); lfExit(1);
@@ -1885,7 +1886,7 @@ static int foldMain(int argc, char** argv) {
                              triP8Mode() > 0 && hopperKernels();
       static const bool confOptForGraph = !(getenv("AF3_CONF_OPT") && !atoi(getenv("AF3_CONF_OPT")));
       static const int confGraphEnv = getenv("AF3_CONF_GRAPH") ? atoi(getenv("AF3_CONF_GRAPH")) : 1;
-      static const int confGraphMinN = getenv("AF3_CONF_GRAPH_MINN") ? atoi(getenv("AF3_CONF_GRAPH_MINN")) : 384;
+      static const int confGraphMinN = getenv("AF3_CONF_GRAPH_MINN") ? atoi(getenv("AF3_CONF_GRAPH_MINN")) : 192;
       const bool useConfGraph = confGraphOn() && confOptForGraph && GRAPHS && cn >= 3 && !STAGES && !shortHereAll &&
                                 (confGraphEnv >= 2 || t.n >= confGraphMinN) &&
                                 !M.flag("trunk.dialect.confidenceGlobalNorm") &&
@@ -2144,6 +2145,13 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > gBestScore || gX.empty()) {
         gBestScore = dp->score; gBest = dp->sk; gBestSeed = dp->sd; gConf = std::move(dp->ck); gX = std::move(dp->xk); gBestSS = dp->ss;
+        if ((postOptMode() & 2) && gConf.pae.empty() && dp->k >= 0 && dp->k < (int)confSlots.size() && confSlots[dp->k].pin) {
+          const auto& sl = confSlots[dp->k];
+          const size_t pp = sl.pairs;
+          gConf.pae.assign(sl.pin + 2 * pp, sl.pin + 3 * pp);
+          gConf.tmTerm.assign(sl.pin + pp, sl.pin + 2 * pp);
+          if (sl.hasPde) gConf.pde.assign(sl.pin + 3 * pp, sl.pin + 4 * pp);
+        }
       }
     }
     }

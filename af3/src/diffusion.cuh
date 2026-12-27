@@ -10,12 +10,12 @@
 
 constexpr float SIGMA_DATA = 16.f;
 
-// --host-gap=<bits> (af3.cu), default 1 (bit 1 only; bits 2/4/8 opt-in); 0 is the order before. 1: the trunk's two end looks read once the diffusion's
+// --host-gap=<bits> (af3.cu), default 11 (bits 1|2|8; bit 4 opt-in); 0 is the order before. 1: the trunk's two end looks read once the diffusion's
 // preparation is queued, the releases between them stream-ordered (AF3_PREP_STREAM_ALL's default), the contacts and the
 // atom tables on host pool workers; 2: the host pool's workers below the launching thread's priority; 4: the workers
 // that wait for the contacts' and the confidence heads' copies sleep on their events instead of polling; 8: the host
 // pool's workers started behind the diffusion
-inline LF_TLS int HOST_GAP = 1;
+inline LF_TLS int HOST_GAP = 11;
 
 // features2d = [trunk pair (Cz) | relative one-hot (139)] per pair; one-hot built in place
 // (pair rows p0 .. p0 + rows; out holds just those rows)
