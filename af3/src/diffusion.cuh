@@ -6933,13 +6933,20 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps) {
   const int keepEnds = tomaKeepEnds();
   const int bmode = tomaBmode();
   const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+  if (!idMode && !asymId) return false;
+  const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t seqMaskLen = seqMask ? M.len("batch.seqMask") : 0;
   const int* isLig  = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
   const int* isDna  = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
   const int* isRna  = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
   const int* isMod  = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
 
+  auto isLive = [&](int i) -> bool {
+    return !seqMask || (size_t)i >= seqMaskLen || seqMask[i] > 0.f;
+  };
   auto isStdProt = [&](int i) -> bool {
     if (idMode) return false;
+    if (!isLive(i)) return false;
     if (isLig && isLig[i]) return false;
     if (isDna && isDna[i]) return false;
     if (isRna && isRna[i]) return false;
