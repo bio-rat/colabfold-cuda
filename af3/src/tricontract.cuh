@@ -622,7 +622,7 @@ inline int triP8Slot(const std::string& pre, bool outgoing) {
   } else if (pre.rfind("trunk.msaBlocks.", 0) == 0) {
     const int k = atoi(pre.c_str() + 16);
     if (k >= 0 && k < 8) return 112 + k * 2 + (outgoing ? 0 : 1);
-  } else if (pre.rfind("confidence.blocks.", 0) == 0) {
+  } else if (triP8().inTrunk && pre.rfind("confidence.blocks.", 0) == 0) {
     const int k = atoi(pre.c_str() + 18);
     if (k >= 0 && k < 8) return k * 2 + (outgoing ? 0 : 1);
   }
