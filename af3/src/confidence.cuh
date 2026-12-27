@@ -57,7 +57,7 @@ inline bool confGraphOn()      { static const bool v = !(getenv("AF3_CONF_GRAPH"
 // Coalesced 16B (8xPT) direct trunkPair -> conf.pair initializer for C==128 (eliminates 4x502MB D2D memcpy).
 template <class PT>
 __global__ void __launch_bounds__(256)
-confidencePairInit128K(const PT* __restrict__ srcPair, PT* __restrict__ dstPair,
+confidencePairInit128K(const PT* srcPair, PT* dstPair,
                        const float* __restrict__ left, const float* __restrict__ right,
                        const int* __restrict__ binOf, const float* __restrict__ sqOf,
                        const float* __restrict__ pairMask, const float* __restrict__ Wd,
@@ -1025,7 +1025,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
   const bool globalNorm = M.flag("trunk.dialect.confidenceGlobalNorm");
-  const bool directInit = confDirectInitOn() && !globalNorm && p16 && C == 128;
+  const bool directInit = confDirectInitOn() && !inPlace && !globalNorm && p16 && C == 128;
   if (!inPlace && !directInit) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
   if (!inPlace && !directInit && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
