@@ -95,6 +95,26 @@ inline bool capturingNow() {
   cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
   return cudaStreamIsCapturing(STREAM, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
 }
+struct PackStreamScope {
+  cudaStream_t st = STREAM;
+  bool relaxed = false;
+  cudaStreamCaptureMode saved = cudaStreamCaptureModeRelaxed;
+  PackStreamScope() {
+    if (capturingNow()) {
+      if (cudaThreadExchangeStreamCaptureMode(&saved) != cudaSuccess) { fprintf(stderr, "pack stream: exchange\n"); exit(1); }
+      relaxed = true;
+      static LF_TLS cudaStream_t side = nullptr;
+      if (!side && cudaStreamCreate(&side) != cudaSuccess) { fprintf(stderr, "pack stream: create\n"); exit(1); }
+      st = side;
+    }
+  }
+  ~PackStreamScope() {
+    if (relaxed) {
+      if (cudaStreamSynchronize(st) != cudaSuccess) { fprintf(stderr, "pack stream: sync\n"); exit(1); }
+      if (cudaThreadExchangeStreamCaptureMode(&saved) != cudaSuccess) { fprintf(stderr, "pack stream: restore\n"); exit(1); }
+    }
+  }
+};
 // whether this (captured) step may use the second stream: made in an EAGER step - cuBLAS cannot create a handle inside a
 // capture - so a step forks only once an eager one has run with the switch on
 inline LF_TLS bool SIDE_READY = false;
@@ -107,9 +127,25 @@ inline bool sideForCapture(bool wanted) {
 // synchronisation (cudaDeviceSynchronize, cudaFree, cudaMalloc) on one thread while another captures a graph breaks
 // the capture ("operation not permitted when stream is capturing"). A capture holds this; so does every such call
 inline std::recursive_mutex CAPTURE_MU;
-inline cudaError_t lfFree(void* p) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaFree(p); }
+inline cudaError_t lfFree(void* p) {
+  std::lock_guard<std::recursive_mutex> l(CAPTURE_MU);
+  cudaStreamCaptureMode saved = cudaStreamCaptureModeRelaxed;
+  const bool rel = capturingNow();
+  if (rel) cudaThreadExchangeStreamCaptureMode(&saved);
+  cudaError_t e = cudaFree(p);
+  if (rel) cudaThreadExchangeStreamCaptureMode(&saved);
+  return e;
+}
 inline cudaError_t lfDeviceSynchronize() { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaDeviceSynchronize(); }
-template <class T> inline cudaError_t lfMalloc(T** p, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaMalloc(p, n); }
+template <class T> inline cudaError_t lfMalloc(T** p, size_t n) {
+  std::lock_guard<std::recursive_mutex> l(CAPTURE_MU);
+  cudaStreamCaptureMode saved = cudaStreamCaptureModeRelaxed;
+  const bool rel = capturingNow();
+  if (rel) cudaThreadExchangeStreamCaptureMode(&saved);
+  cudaError_t e = cudaMalloc(p, n);
+  if (rel) cudaThreadExchangeStreamCaptureMode(&saved);
+  return e;
+}
 template <class T> inline cudaError_t lfMallocHost(T** p, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaMallocHost(p, n); }
 inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaFreeHost(p); }
 // ...and each thread's job log: serveJobs points a job's output at its log by dup2 on the process's stdout and stderr,
@@ -3509,10 +3545,10 @@ inline void buildConcat(const std::string& key) {
 inline half* buildConcatHalf(const std::string& key) {
   const auto& [C, parts] = CONCAT.at(key);
   size_t total = 0; for (auto& p : parts) total += p.width;
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(STREAM, &cap));
-  half* d = cap == cudaStreamCaptureStatusNone ? poolAllocT<half>((size_t)C * total) : dallocT<half>((size_t)C * total);
-  if (cap == cudaStreamCaptureStatusNone) WH_POOL.insert(d);
+  PackStreamScope ps;
+  const bool cap = ps.relaxed;
+  half* d = !cap ? poolAllocT<half>((size_t)C * total) : dallocT<half>((size_t)C * total);
+  if (!cap) WH_POOL.insert(d);
   if (parts.size() <= 4) {
     ConcatSpec<half> spec{};
     spec.np = (int)parts.size(); spec.C = C; spec.total = (int)total;
@@ -3537,14 +3573,14 @@ inline half* buildConcatHalf(const std::string& key) {
     }
     packMark();
     if (!anyTr && !anyScale && parts.size() == 2 && total == 16 && spec.src[0] && !spec.src[1]) {
-      concatPad16HK<<<blocks((size_t)C * 16), 256, 0, STREAM>>>(spec.src[0], d, C, spec.width[0]);
+      concatPad16HK<<<blocks((size_t)C * 16), 256, 0, ps.st>>>(spec.src[0], d, C, spec.width[0]);
     } else if (!anyTr && !anyScale && allVec8) {
       int t8 = (int)(total >> 3), shift = (t8 & (t8 - 1)) == 0 ? __builtin_ctz(t8) : -1;
-      concatRowsH8K<<<blocks((size_t)C * t8), 256, 0, STREAM>>>(spec, d, shift);
+      concatRowsH8K<<<blocks((size_t)C * t8), 256, 0, ps.st>>>(spec, d, shift);
     } else if (!anyScale && allVec64) {
-      concatIntoK<half, true><<<dim3((unsigned)(total / 64), (unsigned)((C + 63) / 64)), dim3(32, 8), 0, STREAM>>>(spec, d);
+      concatIntoK<half, true><<<dim3((unsigned)(total / 64), (unsigned)((C + 63) / 64)), dim3(32, 8), 0, ps.st>>>(spec, d);
     } else {
-      concatIntoK<half, false><<<dim3((unsigned)((total + 31) / 32), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(spec, d);
+      concatIntoK<half, false><<<dim3((unsigned)((total + 31) / 32), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, ps.st>>>(spec, d);
     }
     for (size_t i = 0; i < parts.size(); ++i) {
       const auto& p = parts[i];

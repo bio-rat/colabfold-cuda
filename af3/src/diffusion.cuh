@@ -788,6 +788,142 @@ __global__ void f32ToF16ScaleK(const float* __restrict__ src, __nv_bfloat16* __r
 }
 inline LF_TLS bool DT_PRE_ON = false;
 inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
+inline LF_TLS bool TOMA_ACTIVE = false;
+inline LF_TLS int DT_SCRATCH_N = 0;
+
+// Within-step 2:1 high-noise diffusion token merging (ToMA): contiguous same-chain standard protein pairs
+// merged around diffusionTransformer at sigma >= AF3_TOMA_SIGMA (default 256 A, steps 1..36 on T=200).
+// Ligands, DNA, RNA, modified residues, and chain N/C ends stay 1:1; key pair biases use exact LSE_2 pooling.
+inline bool tomaIdentity() {
+  static const bool v = getenv("AF3_TOMA_IDENTITY") && atoi(getenv("AF3_TOMA_IDENTITY")) != 0;
+  return v;
+}
+inline bool tomaEnabled() {
+  if (tomaIdentity()) return DIFF_HALF;
+  static const int env = getenv("AF3_TOMA") ? atoi(getenv("AF3_TOMA")) : -1;
+  if (env == 0) return false;
+  if (env > 0) return DIFF_HALF;
+  return DIFF_HALF && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+}
+inline double tomaSigma() {
+  static const double v = getenv("AF3_TOMA_SIGMA") ? atof(getenv("AF3_TOMA_SIGMA")) : 256.0;
+  return v;
+}
+inline int tomaKeepEnds() {
+  static const int v = getenv("AF3_TOMA_KEEP_ENDS") ? atoi(getenv("AF3_TOMA_KEEP_ENDS")) : 1;
+  return v;
+}
+inline int tomaBmode() {
+  static const int v = getenv("AF3_TOMA_BMODE") ? atoi(getenv("AF3_TOMA_BMODE")) : 1;
+  return v;
+}
+inline bool tomaTraceOn() {
+  static const bool v = getenv("AF3_TOMA_TRACE") && atoi(getenv("AF3_TOMA_TRACE")) != 0;
+  return v;
+}
+
+struct TomaBiasPack24 {
+  const half* src[24];
+  half* dst[24];
+};
+__global__ void __launch_bounds__(256)
+tomaPoolBias24K(TomaBiasPack24 bp, const int* __restrict__ m0, const int* __restrict__ m1,
+                int n, int srcStride, int nm, int dstStride, int bmode) {
+  const int mi = (int)blockIdx.x;
+  const int h  = (int)blockIdx.y;
+  const int b  = (int)blockIdx.z;
+  const int i0 = m0[mi], i1 = m1[mi];
+  const half* sh0 = bp.src[b] + ((size_t)h * n + i0) * srcStride;
+  const half* sh1 = (i1 >= 0) ? (bp.src[b] + ((size_t)h * n + i1) * srcStride) : nullptr;
+  half* dh = bp.dst[b] + ((size_t)h * nm + mi) * dstStride;
+  for (int mj = (int)threadIdx.x; mj < dstStride; mj += (int)blockDim.x) {
+    if (mj >= nm) { dh[mj] = __float2half(0.f); continue; }
+    const int j0 = m0[mj], j1 = m1[mj];
+    auto lseRow = [&](const half* row) -> float {
+      const float b0 = __half2float(row[j0]);
+      if (j1 < 0) return b0;
+      const float b1 = __half2float(row[j1]);
+      if (bmode == 0) return 0.5f * (b0 + b1);
+      if (bmode == 2) return 0.5f * (b0 + b1) + 1.0f;
+      const float hi = fmaxf(b0, b1), lo = fminf(b0, b1);
+      return hi + log2f(1.0f + exp2f(lo - hi));
+    };
+    const float out = sh1 ? 0.5f * (lseRow(sh0) + lseRow(sh1)) : lseRow(sh0);
+    dh[mj] = __float2half(out);
+  }
+}
+__global__ void tomaMergeTokensK(const float* __restrict__ src, float* __restrict__ dst,
+                                 const int* __restrict__ m0, const int* __restrict__ m1,
+                                 int n, int nm, int batches, int D) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)batches * nm * D;
+  if (idx >= total) return;
+  const int c = (int)(idx % D);
+  const size_t row = idx / D;
+  const int m = (int)(row % nm);
+  const int b = (int)(row / nm);
+  const int i0 = m0[m], i1 = m1[m];
+  const float v0 = src[((size_t)b * n + i0) * D + c];
+  dst[idx] = (i1 < 0) ? v0 : 0.5f * (v0 + src[((size_t)b * n + i1) * D + c]);
+}
+__global__ void tomaMergeMaskK(const float* __restrict__ src, float* __restrict__ dst,
+                               const int* __restrict__ m0, const int* __restrict__ m1, int nm) {
+  const int m = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (m >= nm) return;
+  const int i0 = m0[m], i1 = m1[m];
+  dst[m] = (i1 < 0) ? src[i0] : fmaxf(src[i0], src[i1]);
+}
+template <bool ACT_BF16, bool ACT_F16>
+__global__ void __launch_bounds__(192)
+tomaMergeAct768K(const float* __restrict__ src, float* __restrict__ dst0,
+                 float* __restrict__ dst32, __nv_bfloat16* __restrict__ dst16,
+                 const int* __restrict__ m0, const int* __restrict__ m1, int n, int nm) {
+  const int m = (int)blockIdx.x;
+  const int s = (int)blockIdx.y;
+  const int c = (int)threadIdx.x * 4;
+  const int i0 = m0[m], i1 = m1[m];
+  float4 v = *reinterpret_cast<const float4*>(src + ((size_t)s * n + i0) * 768 + c);
+  if (i1 >= 0) {
+    const float4 v1 = *reinterpret_cast<const float4*>(src + ((size_t)s * n + i1) * 768 + c);
+    v.x = 0.5f * (v.x + v1.x); v.y = 0.5f * (v.y + v1.y);
+    v.z = 0.5f * (v.z + v1.z); v.w = 0.5f * (v.w + v1.w);
+  }
+  const size_t dstOff = ((size_t)s * nm + m) * 768 + c;
+  *reinterpret_cast<float4*>(dst0 + dstOff) = v;
+  if constexpr (ACT_F16) {
+    const __half2 h0 = __floats2half2_rn(v.x * 0.015625f, v.y * 0.015625f);
+    const __half2 h1 = __floats2half2_rn(v.z * 0.015625f, v.w * 0.015625f);
+    uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&h0); u.y = *reinterpret_cast<const uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(reinterpret_cast<__half*>(dst16) + dstOff) = u;
+  } else if constexpr (ACT_BF16) {
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+    uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&b0); u.y = *reinterpret_cast<const uint32_t*>(&b1);
+    *reinterpret_cast<uint2*>(dst16 + dstOff) = u;
+  } else {
+    *reinterpret_cast<float4*>(dst32 + dstOff) = v;
+  }
+}
+__global__ void tomaUnmergeDeltaK(float* __restrict__ act, const float* __restrict__ actM,
+                                  const float* __restrict__ actM0, const int* __restrict__ tok2m,
+                                  int n, int nm, int ns, int C) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)ns * n * C;
+  if (idx >= total) return;
+  const int c = (int)(idx % C);
+  const size_t row = idx / C;
+  const int i = (int)(row % n);
+  const int s = (int)(row / n);
+  const int m = tok2m[i];
+  const size_t midx = ((size_t)s * nm + m) * C + c;
+  act[idx] += (actM[midx] - actM0[midx]);
+}
+__global__ void tomaTraceStepK(const int* __restrict__ dStepIdx, int sHost,
+                               int* __restrict__ dTraceMode, int* __restrict__ dTraceNm,
+                               int modeId, int nmVal, int maxSteps) {
+  const int s = dStepIdx ? dStepIdx[0] : sHost;
+  if (s >= 0 && s < maxSteps) { dTraceMode[s] = modeId; dTraceNm[s] = nmVal; }
+}
 inline void dtCondOffZero() {
   static const unsigned long long z[2] = {0, 0};
   CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
@@ -2389,17 +2525,18 @@ inline std::string qkHadWeight(const std::string& name, int rowsW, int heads, bo
   static const bool signsOk = qkHadSignsOk();
   if (!signsOk) { fprintf(stderr, "diffusion: the Hadamard sign table is not orthogonal\n"); lfExit(1); }
   const QkHadSigns& sg = QK_HAD_SIGNS;
-  const bool cap = capturingNow();
+  PackStreamScope ps;
+  const bool cap = ps.relaxed;
   packMark();
   if (f16) {
     half* d = cap ? dallocT<half>(n) : poolAllocT<half>(n);
     if (!cap) WH_POOL.insert(d);
-    qkHadMixK<half><<<dim3((unsigned)heads, (unsigned)rowsW), 48, 0, STREAM>>>(src, d, heads, sg);
+    qkHadMixK<half><<<dim3((unsigned)heads, (unsigned)rowsW), 48, 0, ps.st>>>(src, d, heads, sg);
     WH[key] = d; WLEN[key] = n;
   } else {
     float* d = cap ? dalloc(n) : poolAlloc(n);
     if (!cap) CONCAT_POOL.insert(d);
-    qkHadMixK<float><<<dim3((unsigned)heads, (unsigned)rowsW), 48, 0, STREAM>>>(src, d, heads, sg);
+    qkHadMixK<float><<<dim3((unsigned)heads, (unsigned)rowsW), 48, 0, ps.st>>>(src, d, heads, sg);
     deviceWeight(key, d, n);
   }
   return key;
@@ -2426,19 +2563,14 @@ inline const half* x8MixWeight(const std::string& wq, int C, int N) {
   if (it != WH.end()) return it->second;
   const half* src = Wh(wq);
   if ((C & 7) || lenW(wq) != (size_t)C * N) { fprintf(stderr, "x8MixWeight: %s is not %d x %d\n", wq.c_str(), C, N); lfExit(1); }
-  const bool cap = capturingNow();
+  PackStreamScope ps;
+  const bool cap = ps.relaxed;
   const size_t n = (size_t)C * N;
   half* d = cap ? dallocT<half>(n) : poolAllocT<half>(n);
   if (!cap) WH_POOL.insert(d);
   packMark();
   const unsigned nb = (unsigned)(((size_t)(C / 8) * N + 255) / 256);
-  if (!cap) x8MixRowsK<<<nb, 256, 0, STREAM>>>(src, d, C, N);
-  else {
-    static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
-    x8MixRowsK<<<nb, 256, 0, side>>>(src, d, C, N);
-    CK(cudaStreamSynchronize(side));
-  }
+  x8MixRowsK<<<nb, 256, 0, ps.st>>>(src, d, C, N);
   WH[key] = d; WLEN[key] = n;
   static const bool logOn = getenv("AF3_X8_MIX_LOG") != nullptr;
   if (logOn) fprintf(stderr, "x8MixWeight: %s built%s\n", key.c_str(), cap ? " (in capture)" : "");
@@ -3760,10 +3892,11 @@ inline int diffusionBiasStride(int n, int heads, int C) {
   else if (hop && n <= 1408 && heads == 16 && C == 768) a = dbLong == 0 ? (diffusionBias8Static(n) ? 8 : 64) : ok(dbLong) ? dbLong : 8;
   return (n + a - 1) / a * a;
 }
-inline void encodeAllBias8(TransformerCache& tc, int n) {
+inline void encodeAllBias8(TransformerCache& tc, int n, const char* prefix = "dt.b8.") {
   tc.bias8.clear(); tc.stride8 = 0;
+  const size_t prefLen = strlen(prefix);
   size_t held8 = 0;
-  for (auto& [k, v] : SCRATCH) if (!k.compare(0, 6, "dt.b8.")) held8 += v.second;
+  for (auto& [k, v] : SCRATCH) if (!k.compare(0, prefLen, prefix)) held8 += v.second;
   const bool eligible = diffusionBias8Static(n)
                         && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
                         && sh::DLO < 0 && tc.nblocks == 24 && tc.heads == 16 && !tc.oneBlock && tc.pn16 == nullptr
@@ -3771,7 +3904,7 @@ inline void encodeAllBias8(TransformerCache& tc, int n) {
                         && (tc.stride & 7) == 0;
   const int stride8 = (tc.stride + 63) & ~63;
   if (!eligible || stride8 > 1536) {
-    if (held8 > 0) releaseScratch({ "dt.b8." });
+    if (held8 > 0) releaseScratch({ prefix });
     return;
   }
   const size_t need8 = (size_t)24 * 16 * n * stride8;
@@ -3779,13 +3912,13 @@ inline void encodeAllBias8(TransformerCache& tc, int n) {
   // Reserve diffusionStep working headroom (~1.47 GB at 1,400) so the optional byte plane never triggers an OOM on tight cards.
   const size_t stepHeadroom = (size_t)n * 1024u * 1024u;
   if (!lever("diff.bias8", delta8 + stepHeadroom)) {
-    if (held8 > 0) releaseScratch({ "dt.b8." });
+    if (held8 > 0) releaseScratch({ prefix });
     return;
   }
   tc.bias8.assign(24, nullptr);
   Bias8Pack24 bp{};
   for (int b = 0; b < 24; ++b) {
-    tc.bias8[b] = scratch<uint8_t>("dt.b8." + std::to_string(b), (size_t)16 * n * stride8);
+    tc.bias8[b] = scratch<uint8_t>(std::string(prefix) + std::to_string(b), (size_t)16 * n * stride8);
     bp.in[b] = tc.biasHalf[b];
     bp.out[b] = tc.bias8[b];
   }
@@ -4224,12 +4357,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
   bool preG = false;
   if constexpr (std::is_same_v<T, half>) preG = DT_PRE_ON && DT_PRE_GN && !tok;
+  const int sN = std::max(n, DT_SCRATCH_N);
+  const size_t sRows = (size_t)sN * NS;
+  const size_t sProws = std::is_same_v<T, half> ? padRows16(sRows) : sRows;
   T* gNorm; T* gRaw;
   if constexpr (std::is_same_v<T, half>) { if (preG) { gNorm = DT_PRE_GN; gRaw = DT_PRE_GR; } }
-  if (!preG) { gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn); gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr); }
+  if (!preG) { gNorm = scratch<T>("dt.gNorm", (size_t)sN * ldn); gRaw = scratch<T>("dt.gRaw", (size_t)sN * ldr); }
   if (held && DT_PHASE != 2 && !preG) {
-    T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
-    T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
+    T* cn = scratch<T>("dt.cn", (size_t)sN * Ca);
+    T* condT = scratch<T>("dt.condT", (size_t)sN * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
     // (a Hopper card's FP8 forms: the step's two conditioning products - every block's adaptive-LayerNorm scale, shift and gates
     // from the tokens' conditioning, 384 -> 73,728 and 36,864 columns - as e4m3 GEMMs: both inputs converted by one kernel at x4,
@@ -4320,14 +4456,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const float* maskRows = mask;
   // (read only by the f16 flash path, and only when some token is masked: otherwise 5 copies a step never read)
   if (NS > 1 && !(std::is_same_v<T, half> && MASK_ALL_ONES)) {
-    float* mr = scratch<float>("dt.maskRows", rows);
+    float* mr = scratch<float>("dt.maskRows", sRows);
     for (int k = 0; k < NS; ++k) CK(cudaMemcpyAsync(mr + (size_t)k * n, mask, n * 4, cudaMemcpyDeviceToDevice, STREAM));
     maskRows = mr;
   }
   size_t prows = std::is_same_v<T, half> ? padRows16(rows) : rows;   // the fast path's GEMM rows
   const size_t grows = tok ? (size_t)(thi - tlo) : prows;              // ...this rank's
   const int krows = tok ? held : (int)rows;                            // the row-wise kernels' rows
-  T* x = scratch<T>("dt.x", prows * C);
+  T* x = scratch<T>("dt.x", sProws * C);
   // (split tokens: two shared qkvg buffers, block b's in b % 2 - a peer still reading block b's k and v when this rank
   // writes block b + 1's touches the other, and block b + 2's waits behind block b + 1's fence)
   mg::Shared* qS[2] = { nullptr, nullptr };
@@ -4336,7 +4472,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // reads: pushed straight into the peers' qkvg the k and v came out differently run to run - the fold 0.2-0.33 A apart)
   mg::Shared* kvS[2] = {};
   if (tok) for (int k = 0; k < 2; ++k) kvS[k] = &mg::shared("sh.dt.kv" + std::to_string(k), (size_t)n * 2 * Wd * sizeof(T));
-  T* qkvg = tok ? (T*)qS[0]->local : scratch<T>("dt.qkvg", (prows + 128) * 4 * Wd);
+  T* qkvg = tok ? (T*)qS[0]->local : scratch<T>("dt.qkvg", (sProws + 128) * 4 * Wd);
   // (the precise path's alone: the f16 path's flash kernel holds no [heads, n, n] logits)
   float* logits = std::is_same_v<T, half> ? nullptr : scratch<float>("dt.logits", (size_t)heads * pairs);
   T* P = std::is_same_v<T, half> ? nullptr : scratch<T>("dt.P", (size_t)heads * pairs);
@@ -4344,19 +4480,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool shardedQ = sh::DLO >= 0;
   if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); lfExit(1); }
   mg::Shared* oS = shardedQ && !tok ? &mg::shared("sh.dt.o", (std::is_same_v<T, half> ? padRows16((size_t)n * 10) : (size_t)n * 10) * Wd * sizeof(T)) : nullptr;
-  T* o = oS ? (T*)oS->local : scratch<T>("dt.o", prows * Wd);
-  T* att = scratch<T>("dt.att", prows * C);
+  T* o = oS ? (T*)oS->local : scratch<T>("dt.o", sProws * Wd);
+  T* att = scratch<T>("dt.att", sProws * C);
   // rf3's block wiring: the transition reads the block's INPUT (both still add to act)
   bool noResidual = M.flag(Tn + ".noResidual");
-  T* tn = noResidual ? scratch<T>("dt.tn", prows * C) : x;
+  T* tn = noResidual ? scratch<T>("dt.tn", sProws * C) : x;
   int I = C * factor;
   bool anyUp = hasW(Tn + ".superBlocks.0.blocks.0.ffwAToB");
-  T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
-  T* gated = scratch<T>("dt.gated", prows * I);
-  T* proj = scratch<T>("dt.proj", prows * C);
-  zeroOnce(x, prows * C * sizeof(T)); zeroOnce(o, prows * Wd * sizeof(T));
-  if (noResidual) zeroOnce(tn, prows * C * sizeof(T));
-  zeroOnce(gated, prows * I * sizeof(T));
+  T* wide = scratch<T>("dt.wide", sProws * (anyUp ? 3 : 2) * I);
+  T* gated = scratch<T>("dt.gated", sProws * I);
+  T* proj = scratch<T>("dt.proj", sProws * C);
+  zeroOnce(x, sProws * C * sizeof(T)); zeroOnce(o, sProws * Wd * sizeof(T));
+  if (noResidual) zeroOnce(tn, sProws * C * sizeof(T));
+  zeroOnce(gated, sProws * I * sizeof(T));
   if (tok) for (int k = 0; k < 2; ++k) zeroOnce(qS[k]->local, (prows + 128) * 4 * Wd * sizeof(T));
 
   const float one = 1.f, zero = 0.f;
@@ -4376,7 +4512,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   if (ENC_ACT32_SKIPPED && !actBf16Shape) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without actBf16Shape\n"); lfExit(1); }
   DT_ACT_BF16 = nullptr; DT_ACT_F16 = false;
   if (actBf16Shape) {
-    DT_ACT_BF16 = scratch<__nv_bfloat16>("dt.act16", (size_t)krows * C);
+    DT_ACT_BF16 = scratch<__nv_bfloat16>("dt.act16", (size_t)std::max((size_t)krows, sRows) * C);
     DT_ACT_F16 = actF16Shape;
     if (actF16Shape) fl90::PV_HACC_USED = true;
     if (!(ENC_ACT16 == DT_ACT_BF16 && ENC_ACT16_N == (size_t)krows * C && ENC_ACT16_IS_F16 == actF16Shape)) {
@@ -4402,7 +4538,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                              && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))) && !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
       nr8 = on && noResidual && !tok && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
-      if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
+      if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", sProws * C); zeroOnce(nrTn8, sProws * C); }
     }
     // (fable, AF3_QKVG8, default 0 = off; 8-bit --approx only; 384+ tokens, blocks 1-23.
     //  =1: V and the gate from e4m3 operands, Q and K f16. The block's first adaptive LN writes x twice (f16, and e4m3 at x16
@@ -4461,13 +4597,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             && hopperKernels() && tri90::smCount() >= 114 && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768
             && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW && b > 0
             && (((uintptr_t)at(qkvg, 4 * Wd)) & 15) == 0 && dgemm90::perm32On();
-      if (vg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
+      if (vg8) { x8 = scratch<uint8_t>("dt.x8", sProws * C); zeroOnce(x8, sProws * C); }
       // (=6, fable + gemini 12-19, level 2: =4 with Q and K stored e4m3 [row][2048] with qBias and logit scale folded in for
       //  e4m3 Q K^T in tok90_{7wg600,5s3q,6wg,5wg}_pv8tK; AF3_QK8_EXPAND=1/2 expands back to f16 / checks zero pads)
       qkvg8 = (qkvg8Mode == 2 || ((qkvg8Mode == 4 || qkvg8Mode == 6) && af3OwnQ8 == 1)) && !fl90::PV_HACC_HOLD && (int)grows >= qkvg8Min && fp8TriHopper() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && hopperKernels() && tri90::smCount() >= 114
               && !noResidual && !tok && !shardedQ && !prevFused && C == 768 && Wd == 768 && krows >= 64
               && (ldr % 4) == 0 && (ldn % 4) == 0 && !hasW(B + ".queryLayerNormScale") && !ADA_RAW;
-      if (qkvg8) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
+      if (qkvg8) { x8 = scratch<uint8_t>("dt.x8", sProws * C); zeroOnce(x8, sProws * C); }
     }
     if (krows) {
       if (noResidual) {
@@ -4585,16 +4721,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             auto getQ8 = [&](int tr) -> Q8& {
               auto& e8 = packedQ8[std::make_pair(wqh, dropQ * 4 + tr + cvQ)];
               if (!e8.w) {                                     // [4 Wd (n)][C (k)] e4m3, each of q, k, v, gate at its own power of two
+                PackStreamScope ps;
                 const half* km = dgemm90::kMajorPerm32(wqh, C, 4 * Wd);
                 const size_t e = (size_t)Wd * C;
                 e8.w = tri90_wpool8(4 * e);
                 const float topQ = tri90::w8Top(dropQ);
                 for (int q = 0; q < 4; ++q) {
-                  const float mx = tri90::absMaxH(km + q * e, e);
+                  const float mx = tri90::absMaxHCapSafe(km + q * e, e);
                   const float sc = mx > 0 ? exp2f(floorf(log2f(topQ / mx))) : 1.f;
-                  e8.a[q] = 1.f / sc; CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, STREAM);
+                  e8.a[q] = 1.f / sc; CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, ps.st);
                   packMark();
-                  tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.w + q * e, sc, e, tr);
+                  tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, ps.st>>>(cw, e8.w + q * e, sc, e, tr);
                 }
               }
               return e8;
@@ -4633,7 +4770,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             constexpr float QK8_S = 0.45632783f;       // sqrt(log2(e) / sqrt(48)) = 0.4563278345: in Q and in K
             auto allocQk8 = [&]() -> uint8_t* {
               const size_t qkBytes = prows * 2048;
-              uint8_t* buf = scratch<uint8_t>("dt.qk8", qkBytes);
+              uint8_t* buf = scratch<uint8_t>("dt.qk8", sProws * 2048);
               static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, size_t, int>> qkShape;
               auto& was = qkShape[buf];
               const auto now = std::make_tuple(SCRATCH_RELEASES + 1, qkBytes, n);
@@ -4669,14 +4806,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 (void)hookVt;
                 uint8_t*& wvp = packedVt[std::make_pair(wqh, dropQ)];
                 if (!wvp) {
+                  PackStreamScope ps;
                   wvp = tri90_wpool8((size_t)Wd * C);
                   packMark();
                   const float x8ScQv = (!vg8 && !ADA_RAW && qkvg8Mode == 6) ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
-                  vtPackWK<<<(unsigned)(((size_t)Wd * C + 255) / 256), 256, 0, STREAM>>>(wqh, wvp, C, 4 * Wd, 2 * Wd, Wd, 1.f / (x8ScQv * w8.a[2]));
+                  vtPackWK<<<(unsigned)(((size_t)Wd * C + 255) / 256), 256, 0, ps.st>>>(wqh, wvp, C, 4 * Wd, 2 * Wd, Wd, 1.f / (x8ScQv * w8.a[2]));
                 }
                 wv = wvp;
                 const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
-                vt = scratch<uint8_t>("dt.vt8", vtBytes);
+                const size_t sVtBytes = (size_t)NS * heads * ((sN + 63) / 64) * 3072 + 4096;
+                vt = scratch<uint8_t>("dt.vt8", sVtBytes);
                 {   // (zero whenever scratch generation or shape changes — belt-and-suspenders with mixTile192PersistK's stateless zero-pad)
                   static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
                   auto& was = vtShape[vt];
@@ -4708,7 +4847,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                       && tc.stride8 >= tc.stride && (tc.stride8 & 63) == 0
                       && tk90::g8Takes(n, NS, heads)) {
                     const size_t g8Bytes = prows * Wd;
-                    g8 = scratch<uint8_t>("dt.g8", g8Bytes);
+                    g8 = scratch<uint8_t>("dt.g8", sProws * Wd);
                     static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, size_t, int>> g8Shape;
                     auto& was = g8Shape[g8];
                     const auto now = std::make_tuple(SCRATCH_RELEASES + 1, g8Bytes, n);
@@ -4888,7 +5027,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             uint8_t *q8p = nullptr, *g8p = nullptr;
             bool didQg8 = false;
             if (can16Qg8Base) {
-              const size_t sz = std::max(prows, grows) * (size_t)Wd;
+              const size_t sz = std::max(sProws, grows) * (size_t)Wd;
               q8p = scratch<uint8_t>("dt.q8_16", sz); zeroOnce(q8p, sz);
               g8p = scratch<uint8_t>("dt.g8_16", sz); zeroOnce(g8p, sz);
             }
@@ -4962,8 +5101,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       tk90::TOK90_Q8 = q8Blk; tk90::TOK90_Q8_RAN = false;
       o8 = nullptr;
       if (useO8) {
-        o8 = scratch<uint8_t>("dt.o8", prows * Wd);
-        zeroOnce(o8, prows * Wd);
+        o8 = scratch<uint8_t>("dt.o8", sProws * Wd);
+        zeroOnce(o8, sProws * Wd);
         tk90::TOK90_E8 = o8Sc; tk90::TOK90_RAN = false; tk90::TOK90_V256 = tokV256;
         // (the bias made before the steps - not refreshed by this block: its tiles may be asked for before the wait. Only behind
         // our QKV kernel: behind the library's - 522 tokens - +6 ms on an SXM)
@@ -5033,13 +5172,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           auto getO8 = [&](int tr) -> std::pair<uint8_t*, float>& {
             auto& e8 = packed8P32[std::make_pair(wo, dropOD * 4 + tr + cvO)];
             if (!e8.first) {
+              PackStreamScope ps;
               const half* km = dgemm90::kMajorPerm32(wo, Wd, C);
               const size_t e = (size_t)Wd * C;
-              const float mx = tri90::absMaxH(km, e);
+              const float mx = tri90::absMaxHCapSafe(km, e);
               e8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(dropOD) / mx))) : 1.f;
               e8.first = tri90_wpool8(e);
-              CovTmp cv; const half* const cw = covRound(cv, "dto.", b, km, 1, Wd, Wd, C, e8.second, tr, STREAM); packMark();
-              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
+              CovTmp cv; const half* const cw = covRound(cv, "dto.", b, km, 1, Wd, Wd, C, e8.second, tr, ps.st); packMark();
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, ps.st>>>(cw, e8.first, e8.second, e, tr);
             }
             return e8;
           };
@@ -5063,13 +5203,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           auto getO8f = [&](int tr) -> std::pair<uint8_t*, float>& {
             auto& e8 = packed8[std::make_pair(wo, tr + cvOf)];
             if (!e8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
+              PackStreamScope ps;
               const half* km = ptc::kMajor(wo, Wd, C);
               const size_t e = (size_t)Wd * C;
-              const float mx = tri90::absMaxH(km, e);
+              const float mx = tri90::absMaxHCapSafe(km, e);
               e8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
               e8.first = tri90_wpool8(e);
-              CovTmp cv; const half* const cw = covRound(cv, "dto.", b, km, 1, Wd, Wd, C, e8.second, tr, STREAM); packMark();
-              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
+              CovTmp cv; const half* const cw = covRound(cv, "dto.", b, km, 1, Wd, Wd, C, e8.second, tr, ps.st); packMark();
+              tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, ps.st>>>(cw, e8.first, e8.second, e, tr);
             }
             return e8;
           };
@@ -5127,8 +5268,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const bool dOn = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
       static const bool fuseOn = !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
       if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
-        uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
-        zeroOnce(tn8, prows * C);
+        uint8_t* tn8 = scratch<uint8_t>("dt.tn8", sProws * C);
+        zeroOnce(tn8, sProws * C);
         const float x8ScU = !ADA_RAW ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
         ADALN_E8 = x8ScU;
         if (attResFused) {
@@ -5236,13 +5377,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             auto getD8 = [&](int tr) -> std::pair<uint8_t*, float>& {
               auto& e8 = packed8P32[std::make_pair(w2, dropOD * 4 + tr + cvD)];
               if (!e8.first) {
+                PackStreamScope ps;
                 const half* km = dgemm90::kMajorPerm32(w2, I, C);
                 const size_t e = (size_t)I * C;
-                const float mx = tri90::absMaxH(km, e);
+                const float mx = tri90::absMaxHCapSafe(km, e);
                 e8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(dropOD) / mx))) : 1.f;
                 e8.first = tri90_wpool8(e);
-                CovTmp cv; const half* const cw = covRound(cv, "dtd.", b, km, 1, I, I, C, e8.second, tr, STREAM); packMark();
-                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
+                CovTmp cv; const half* const cw = covRound(cv, "dtd.", b, km, 1, I, I, C, e8.second, tr, ps.st); packMark();
+                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, ps.st>>>(cw, e8.first, e8.second, e, tr);
               }
               return e8;
             };
@@ -5265,13 +5407,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             auto getD8f = [&](int tr) -> std::pair<uint8_t*, float>& {
               auto& e8 = packed8[std::make_pair(w2, tr + cvDf)];
               if (!e8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
+                PackStreamScope ps;
                 const half* km = ptc::kMajor(w2, I, C);
                 const size_t e = (size_t)I * C;
-                const float mx = tri90::absMaxH(km, e);
+                const float mx = tri90::absMaxHCapSafe(km, e);
                 e8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
                 e8.first = tri90_wpool8(e);
-                CovTmp cv; const half* const cw = covRound(cv, "dtd.", b, km, 1, I, I, C, e8.second, tr, STREAM); packMark();
-                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.first, e8.second, e, tr);
+                CovTmp cv; const half* const cw = covRound(cv, "dtd.", b, km, 1, I, I, C, e8.second, tr, ps.st); packMark();
+                tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, ps.st>>>(cw, e8.first, e8.second, e, tr);
               }
               return e8;
             };
@@ -5439,6 +5582,73 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
     __half2 h1 = __floats2half2_rn(v[i].z * inv * sc.z + of.z, v[i].w * inv * sc.w + of.w);
     uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
     *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
+  }
+}
+template <bool ADD, bool ACT_BF16 = false, bool ACT_F16 = false>
+__global__ void __launch_bounds__(256)
+tomaUnmergeAddLnHalf768K(const float* __restrict__ actFull, const float* __restrict__ actM,
+                         const float* __restrict__ actM0, const int* __restrict__ tok2m,
+                         const half* __restrict__ y, const half* gate, int ld,
+                         int n, int nm, int ns, const float* __restrict__ scale,
+                         const float* __restrict__ offset, half* __restrict__ out) {
+  if constexpr (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int s = (int)blockIdx.x;
+  const int i = (int)blockIdx.y * 8 + warp;
+  if (s >= ns || i >= n) return;
+  const int m = tok2m[i];
+  const size_t rFull = (size_t)s * n + i;
+  const size_t rM = (size_t)s * nm + m;
+  float4 v[6];
+  float sum = 0.f;
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int c = k * 128 + lane * 4;
+    const float4 base = *reinterpret_cast<const float4*>(actFull + rFull * 768 + c);
+    const float4 m0v  = *reinterpret_cast<const float4*>(actM0 + rM * 768 + c);
+    float4 mv;
+    if constexpr (ACT_F16) {
+      const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(actM) + rM * 768 + c);
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+      mv = make_float4(f0.x * 64.f, f0.y * 64.f, f1.x * 64.f, f1.y * 64.f);
+    } else if constexpr (ACT_BF16) {
+      const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(actM) + rM * 768 + c);
+      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+      mv = make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+      mv = *reinterpret_cast<const float4*>(actM + rM * 768 + c);
+    }
+    if constexpr (ADD) {
+      const float4 yv = load4(y + rM * 768 + c), gv = load4(gate + (size_t)m * ld + c);
+      mv.x += yv.x * sigmH(gv.x); mv.y += yv.y * sigmH(gv.y); mv.z += yv.z * sigmH(gv.z); mv.w += yv.w * sigmH(gv.w);
+    }
+    v[k] = make_float4(base.x + (mv.x - m0v.x), base.y + (mv.y - m0v.y),
+                       base.z + (mv.z - m0v.z), base.w + (mv.w - m0v.w));
+    sum += (v[k].x + v[k].y) + (v[k].z + v[k].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  const float mean = sum * (1.f / 768.f);
+  float q = 0.f;
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    v[k].x -= mean; v[k].y -= mean; v[k].z -= mean; v[k].w -= mean;
+    q += (v[k].x * v[k].x + v[k].y * v[k].y) + (v[k].z * v[k].z + v[k].w * v[k].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+  const float inv = rsqrtf(q * (1.f / 768.f) + 1e-5f);
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int c = k * 128 + lane * 4;
+    const float4 sc = *reinterpret_cast<const float4*>(scale + c);
+    const float4 of = offset ? *reinterpret_cast<const float4*>(offset + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __half2 h0 = __floats2half2_rn(v[k].x * inv * sc.x + of.x, v[k].y * inv * sc.y + of.y);
+    __half2 h1 = __floats2half2_rn(v[k].z * inv * sc.z + of.z, v[k].w * inv * sc.w + of.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(out + rFull * 768 + c) = u;
   }
 }
 
@@ -5861,13 +6071,23 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
   o[i + 2] = (skip * x[i + 2] + out * upd[i + 2]) * m;
 }
 
+struct TomaPlan {
+  bool ready = false;
+  int nm = 0, pairs = 0, singletons = 0, tomaSteps = 0;
+  int stride = 0, stride8 = 0;
+  int *d_m0 = nullptr, *d_m1 = nullptr, *d_tok2m = nullptr;
+  float *d_mask = nullptr;
+  std::vector<half*> biasHalf;
+  std::vector<uint8_t*> bias8;
+};
+
 // Everything the denoiser computes once per fold.
 struct DiffusionFold {
   const float *trunkSingle, *trunkPair, *targetFeat, *seqMask;
   int n;
   EncoderOut enc; DecoderCache dec;
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false;
-  const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false;   // the shape the last eager (allocating) call ran at
+  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false;
+  const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -5877,6 +6097,9 @@ struct DiffusionFold {
   // GEMMs on the same rows as the whole table's, a body of the sampler's loop (or a host-driven step) at a time
   int preWin = 0, preCc = 0, preS = 0;
   int preWinWant = 0;      // (the sampler's loop: the steps one of its bodies takes)
+  int preTomaSteps = 0, preTomaNm = 0;
+  size_t preTomaBaseRow = 0;
+  TomaPlan toma;
   const half *preWn = nullptr, *preBn = nullptr, *preWr = nullptr, *preBr = nullptr;
   const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
@@ -6622,7 +6845,8 @@ inline void gemm(const int8_t* X8, const float* rowSc, const int8_t* W8, const f
 
 // the window's inputs: `levels` levels' rows of the compact tables from level s on (s read from the sampler's loop state when
 // that is given - a loop body's first kernel, launched without early start, so the step index is the one the body before left)
-__global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int S,
+__global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int sBase, int sMax,
+                             size_t baseRow, size_t Cc,
                              const uint64_t* __restrict__ cn, uint64_t* __restrict__ cnWin,
                              const uint64_t* __restrict__ condT, uint64_t* __restrict__ condTWin,
                              const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win,
@@ -6630,37 +6854,46 @@ __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t
                              const float* __restrict__ cn8Sc = nullptr, float* __restrict__ cn8ScWin = nullptr,
                              size_t rowsPerLevel = 0) {
   const int s = dStepIdx ? dStepIdx[0] : sHost;
+  const int sRel = s >= sBase ? (s - sBase) : 0;
+  const int sLim = sMax >= sBase ? (sMax - sBase) : 0;
+  const size_t baseH = (baseRow * Cc) >> 2;
+  const size_t base8 = (baseRow * Cc) >> 3;
   const size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // (an 8-byte word of the window)
   if ((cn || condT) && w < wordsH * levels) {
-    size_t level = (size_t)s + w / wordsH; if (level > (size_t)S - 1) level = (size_t)S - 1;     // (past the schedule: its last level, unread)
-    const size_t src = level * wordsH + w % wordsH;
+    size_t level = (size_t)sRel + w / wordsH; if (level > (size_t)sLim) level = (size_t)sLim;     // (past the schedule: its last level, unread)
+    const size_t src = baseH + level * wordsH + w % wordsH;
     if (cn) cnWin[w] = cn[src];
     if (condT) condTWin[w] = condT[src];
   }
   if ((cond8 || cn8) && w < words8 * levels) {
-    size_t level = (size_t)s + w / words8; if (level > (size_t)S - 1) level = (size_t)S - 1;
-    const size_t src = level * words8 + w % words8;
+    size_t level = (size_t)sRel + w / words8; if (level > (size_t)sLim) level = (size_t)sLim;
+    const size_t src = base8 + level * words8 + w % words8;
     if (cond8) cond8Win[w] = cond8[src];
     if (cn8) cn8Win[w] = cn8[src];
   }
   if (cn8Sc && w < rowsPerLevel * levels) {
-    size_t level = (size_t)s + w / rowsPerLevel; if (level > (size_t)S - 1) level = (size_t)S - 1;
-    cn8ScWin[w] = cn8Sc[level * rowsPerLevel + w % rowsPerLevel];
+    size_t level = (size_t)sRel + w / rowsPerLevel; if (level > (size_t)sLim) level = (size_t)sLim;
+    cn8ScWin[w] = cn8Sc[baseRow + level * rowsPerLevel + w % rowsPerLevel];
   }
 }
-inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false) {
+inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, bool planOnly = false, bool tomaActive = false) {
   if (levels > f.preWin) { fprintf(stderr, "conditioning window of %d levels asked for %d\n", f.preWin, levels); lfExit(1); }
-  const size_t perLevel = (size_t)f.n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
+  const bool useToma = tomaActive && f.preTomaSteps > 0 && f.preTomaNm > 0;
+  const size_t n = (size_t)(useToma ? f.preTomaNm : f.n);
+  const size_t baseRow = (!useToma && f.preTomaSteps > 0) ? f.preTomaBaseRow : 0u;
+  const int sBase = (!useToma && f.preTomaSteps > 0) ? f.preTomaSteps : 0;
+  const int sMax = useToma ? (f.preTomaSteps - 1) : (f.preS - 1);
+  const size_t perLevel = n * f.preCc, wordsH = perLevel >> 2, words8 = perLevel >> 3;
   const size_t nCopy = (f.preCn || f.preCondT) ? (wordsH * levels) : (words8 * levels);
   if (!planOnly)
-  preGWinCopyK<<<blocks(nCopy), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, f.preS,
+  preGWinCopyK<<<blocks(nCopy), 256, 0, STREAM>>>(dStepIdx, s, wordsH, words8, levels, sBase, sMax, baseRow, (size_t)f.preCc,
       reinterpret_cast<const uint64_t*>(f.preCn), reinterpret_cast<uint64_t*>(f.preCnWin),
       reinterpret_cast<const uint64_t*>(f.preCondT), reinterpret_cast<uint64_t*>(f.preCondTWin),
       reinterpret_cast<const uint64_t*>(f.preCond8), reinterpret_cast<uint64_t*>(f.preCond8Win),
       reinterpret_cast<const uint64_t*>(f.preCn8), reinterpret_cast<uint64_t*>(f.preCn8Win),
-      f.preCn8Sc, f.preCn8ScWin, (size_t)f.n);
+      f.preCn8Sc, f.preCn8ScWin, n);
   // (a product stays under 2^30 elements, as the whole table's chunks do: whole levels a call)
-  const size_t rows = (size_t)levels * f.n, n = (size_t)f.n, Cc = (size_t)f.preCc;
+  const size_t rows = (size_t)levels * n, Cc = (size_t)f.preCc;
   const size_t perN = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdn / n * n), perR = std::max(n, ((size_t)1 << 30) / (size_t)f.preLdr / n * n);
   for (size_t r0 = 0; r0 < rows; r0 += perN) {
     const int r = (int)std::min(perN, rows - r0);
@@ -6679,6 +6912,122 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
     else preGLtGemm(f.preWr, f.preCondTWin + r0 * Cc, DT_PRE_GR + r0 * f.preLdr, f.preBr, f.preLdr, r, f.preCc, false,
                     nullptr, nullptr, planOnly, !f.preRaw16Safe);
   }
+}
+inline bool prepareToma(DiffusionFold& f, int tomaSteps) {
+  f.toma = TomaPlan{};
+  if (tomaSteps <= 0 || !tomaEnabled()) return false;
+  const std::string Tn = "diffusion.transformer";
+  const int n = f.n;
+  const int C = (int)M.meta(Tn + ".channels");
+  const int perToken = (int)M.meta("diffusion.perTokenChannels");
+  const int heads = (int)M.meta(Tn + ".heads");
+  const int D = (int)M.meta(Tn + ".dimension");
+  const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out") ||
+                       M.has("oracle.stages.stages.transformer.act");
+  if (!DIFF_HALF || splitTokens() || sh::DLO >= 0 || ADA_RAW || M.flag(Tn + ".noResidual") || needTap) return false;
+  if (C != 768 || perToken != 768 || heads != 16 || D != 48) return false;
+  TransformerCache& tc = TCACHE;
+  if (!tc.ready || tc.pn16 != nullptr || tc.oneBlock || tc.nblocks <= 0 || (int)tc.biasHalf.size() != tc.nblocks || !tc.biasHalf[0]) return false;
+
+  const bool idMode = tomaIdentity();
+  const int keepEnds = tomaKeepEnds();
+  const int bmode = tomaBmode();
+  const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+  const int* isLig  = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+  const int* isDna  = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna  = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  const int* isMod  = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+
+  auto isStdProt = [&](int i) -> bool {
+    if (idMode) return false;
+    if (isLig && isLig[i]) return false;
+    if (isDna && isDna[i]) return false;
+    if (isRna && isRna[i]) return false;
+    if (isMod && isMod[i]) return false;
+    return true;
+  };
+
+  std::vector<int> h_m0, h_m1, h_tok2m(n, -1);
+  h_m0.reserve(n); h_m1.reserve(n);
+  int pairs = 0, singles = 0;
+  int i = 0;
+  while (i < n) {
+    if (!isStdProt(i)) {
+      const int m = (int)h_m0.size();
+      h_m0.push_back(i); h_m1.push_back(-1); h_tok2m[i] = m;
+      ++singles; ++i;
+      continue;
+    }
+    int segEnd = i + 1;
+    const int chain = asymId ? asymId[i] : 0;
+    while (segEnd < n && isStdProt(segEnd) && (!asymId || asymId[segEnd] == chain)) ++segEnd;
+    const int segLen = segEnd - i;
+    int p = i, pEnd = segEnd;
+    if (keepEnds && segLen >= 4) {
+      const int m = (int)h_m0.size();
+      h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+      ++singles; ++p;
+      pEnd = segEnd - 1;
+    }
+    while (p + 1 < pEnd) {
+      const int m = (int)h_m0.size();
+      h_m0.push_back(p); h_m1.push_back(p + 1);
+      h_tok2m[p] = m; h_tok2m[p + 1] = m;
+      ++pairs; p += 2;
+    }
+    while (p < segEnd) {
+      const int m = (int)h_m0.size();
+      h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+      ++singles; ++p;
+    }
+    i = segEnd;
+  }
+
+  const int nm = (int)h_m0.size();
+  if (nm <= 0 || (!idMode && (pairs < 4 || nm < 16))) return false;
+  const int strideM = diffusionBiasStride(nm, heads, C);
+  const size_t bElems = (size_t)heads * nm * strideM;
+  const size_t needBias = (size_t)tc.nblocks * bElems * sizeof(half);
+  if (!lever("diff.tomaBias", needBias)) return false;
+
+  TomaPlan tp{};
+  tp.nm = nm; tp.pairs = pairs; tp.singletons = singles; tp.tomaSteps = tomaSteps;
+  tp.stride = strideM;
+  tp.d_m0 = scratch<int>("toma.m0", nm);
+  tp.d_m1 = scratch<int>("toma.m1", nm);
+  tp.d_tok2m = scratch<int>("toma.tok2m", n);
+  CK(cudaMemcpyAsync(tp.d_m0, h_m0.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(tp.d_m1, h_m1.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(tp.d_tok2m, h_tok2m.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+
+  tp.d_mask = scratch<float>("toma.mask", nm);
+  tomaMergeMaskK<<<blocks(nm), 256, 0, STREAM>>>(f.seqMask, tp.d_mask, tp.d_m0, tp.d_m1, nm);
+
+  tp.biasHalf.assign(tc.nblocks, nullptr);
+  for (int b = 0; b < tc.nblocks; ++b)
+    tp.biasHalf[b] = scratch<half>("toma.bh." + std::to_string(b), bElems);
+  for (int b0 = 0; b0 < tc.nblocks; b0 += 24) {
+    const int nb = std::min(24, tc.nblocks - b0);
+    TomaBiasPack24 bp{};
+    for (int k = 0; k < nb; ++k) { bp.src[k] = tc.biasHalf[b0 + k]; bp.dst[k] = tp.biasHalf[b0 + k]; }
+    tomaPoolBias24K<<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+        bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+  }
+
+  // Optional packed 8-bit bias plane for merged token count nm (reuses tok90 SW64 path at nm >= 385)
+  TransformerCache tcM{};
+  tcM.ready = true; tcM.n = nm; tcM.nblocks = tc.nblocks; tcM.heads = heads; tcM.stride = strideM;
+  tcM.biasHalf = tp.biasHalf;
+  encodeAllBias8(tcM, nm, "toma.b8.");
+  tp.bias8 = std::move(tcM.bias8);
+  tp.stride8 = tcM.stride8;
+  tp.ready = true;
+  f.toma = std::move(tp);
+  if (tomaTraceOn()) {
+    fprintf(stderr, "[TOMA_INIT] n=%d nm=%d pairs=%d singletons=%d stride_m=%d stride8_m=%d tomaSteps=%d bmode=%d id=%d\n",
+            n, f.toma.nm, f.toma.pairs, f.toma.singletons, f.toma.stride, f.toma.stride8, tomaSteps, bmode, (int)idMode);
+  }
+  return true;
 }
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
@@ -6736,6 +7085,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
   f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
+  f.preTomaSteps = 0; f.preTomaNm = 0; f.preTomaBaseRow = 0;
   f.preWn8 = f.preCn8 = nullptr; f.preCn8Win = nullptr; f.preWn8Sc = f.preCn8Sc = nullptr; f.preCn8ScWin = nullptr;
   static const bool preGOn = !(getenv("AF3_PRE_G") && !atoi(getenv("AF3_PRE_G")));
   static const bool preGLtOn = !(getenv("AF3_PRE_G_LT") && !atoi(getenv("AF3_PRE_G_LT")));
@@ -6744,6 +7094,20 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
+    const bool packToma = f.toma.ready && f.toma.tomaSteps > 0 && f.toma.tomaSteps < S && Cc == Cs;
+    const int tomaSteps = packToma ? f.toma.tomaSteps : 0;
+    const int tomaNm = packToma ? f.toma.nm : 0;
+    const size_t tomaBaseRow = (size_t)tomaSteps * tomaNm;
+    const size_t gTotalRows = packToma ? (tomaBaseRow + (size_t)(S - tomaSteps) * n) : rows;
+    const float* preSingleSrc = f.preSingle;
+    if (packToma) {
+      float* packed = scratch<float>("pre.singleToma", gTotalRows * Cc);
+      const size_t mergedElems = tomaBaseRow * Cc;
+      tomaMergeTokensK<<<blocks(mergedElems), 256, 0, STREAM>>>(f.preSingle, packed, f.toma.d_m0, f.toma.d_m1, n, tomaNm, tomaSteps, Cc);
+      CK(cudaMemcpyAsync(packed + mergedElems, f.preSingle + (size_t)tomaSteps * n * Cc,
+                         (size_t)(S - tomaSteps) * n * Cc * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      preSingleSrc = packed;
+    }
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
     // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
     // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
@@ -6762,14 +7126,14 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #else
     const bool wantWn8 = false;
 #endif
-    const size_t wn8BaseBytes = wantWn8 ? ((size_t)ldn * ((size_t)Cc + 4) + rows * ((size_t)Cc + 4)) : 0;
-    const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4 + wn8BaseBytes;
+    const size_t wn8BaseBytes = wantWn8 ? ((size_t)ldn * ((size_t)Cc + 4) + gTotalRows * ((size_t)Cc + 4)) : 0;
+    const size_t bytes = gTotalRows * (size_t)(ldn + ldr) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes;
     const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
     const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
     int win = winForm && preGWinEnv > 0 ? winLevels : 0;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
     auto winBytes = [&](int w) {
-      return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca + (wantWn8 ? (Cc + 4) : 0)) * 2 + rows * (size_t)Ca * 4 + wn8BaseBytes;
+      return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca + (wantWn8 ? (Cc + 4) : 0)) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes;
     };
     bool take = false;
     if (Cc == Cs) {
@@ -6777,7 +7141,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       if (!win && !take && winForm) win = winLevels;
       if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8" });
     }
-    const size_t gRows = win ? (size_t)win * n : rows;
+    const size_t gRows = win ? (size_t)win * n : gTotalRows;
     if (take) {
       DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
       DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
@@ -6788,7 +7152,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);
         const half* br = wr + (size_t)Cc * ldr;
-        half* cn = scratch<half>("pre.cn", rows * Cc);
+        half* cn = scratch<half>("pre.cn", gTotalRows * Cc);
         const size_t maxSafeN = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
         const size_t maxSafeR = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldr, 1)) / n * n);
         static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
@@ -6826,18 +7190,18 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           uint32_t* dMaxBits = scratch<uint32_t>("pre.rawMax", 8);
           float* dInvScX = reinterpret_cast<float*>(dMaxBits + 4);      // 16-byte aligned: cuBLASLt 12.9 / 13.0 refuse a device scale at +4 bytes (status 15; reported by CARBON and VBIO)
           uint32_t* dNormBits = dMaxBits + 2;
-          uint8_t* cond8 = scratch<uint8_t>("pre.cond8", rows * Cc);
+          uint8_t* cond8 = scratch<uint8_t>("pre.cond8", gTotalRows * Cc);
           CK(cudaMemsetAsync(dMaxBits, 0, 8 * sizeof(uint32_t), STREAM));
-          preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, dMaxBits, rows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
-          const size_t elems4 = (rows * Cc) >> 2;
-          preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(f.preSingle, cond8, dMaxBits, dInvScX, elems4);
+          preCondLnMaxK<<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, dMaxBits, gTotalRows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
+          const size_t elems4 = (gTotalRows * Cc) >> 2;
+          preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(preSingleSrc, cond8, dMaxBits, dInvScX, elems4);
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
           if (wantWn8) {
             const auto wMax = prewn8::getWChanMax(wn, bn, ldn);
             if (!wMax.bad) {
               uint32_t* dXMaxBits = scratch<uint32_t>("pre.wn8XMax", 385);
               CK(cudaMemsetAsync(dXMaxBits, 0, 385 * sizeof(uint32_t), STREAM));
-              prewn8::preWn8XChanMaxK<<<(unsigned)prewn8::smCount(), 384, 0, STREAM>>>(cn, rows, dXMaxBits, dXMaxBits + 384);
+              prewn8::preWn8XChanMaxK<<<(unsigned)prewn8::smCount(), 384, 0, STREAM>>>(cn, gTotalRows, dXMaxBits, dXMaxBits + 384);
               uint32_t hXBad = 0;
               CK(cudaMemcpyAsync(&hXBad, dXMaxBits + 384, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
               CK(cudaStreamSynchronize(STREAM));
@@ -6848,25 +7212,25 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                 float* dInvG = dGauge + 384;
                 wn8 = scratch<int8_t>("pre.wn8", (size_t)ldn * Cc);
                 wn8Sc = scratch<float>("pre.wn8Sc", ldn);
-                cn8 = scratch<int8_t>("pre.cn8", rows * Cc);
-                cn8Sc = scratch<float>("pre.cn8Sc", rows);
+                cn8 = scratch<int8_t>("pre.cn8", gTotalRows * Cc);
+                cn8Sc = scratch<float>("pre.cn8Sc", gTotalRows);
                 constexpr size_t SMEM_PACKW = (32 * 385 + 384 + 8 * 32) * sizeof(float);
                 prewn8::preWn8GaugeK<<<1, 384, 0, STREAM>>>(wMax.dMaxBits, dXMaxBits, dGauge, dInvG);
                 packMark();
                 prewn8::preWn8PackWK<<<(unsigned)(ldn / 32), 256, SMEM_PACKW, STREAM>>>(wn, dInvG, wn8, wn8Sc, ldn);
-                prewn8::preWn8PackXK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, rows);
+                prewn8::preWn8PackXK<<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(cn, dGauge, cn8, cn8Sc, gTotalRows);
               }
             }
             if (getenv("AF3_PRE_G_WN8_DBG")) {
-              fprintf(stderr, "preWn8: use=%d rows=%zu ldn=%d win=%d wBad=%d\n", (int)useWn8, rows, ldn, win, (int)wMax.bad);
+              fprintf(stderr, "preWn8: use=%d rows=%zu ldn=%d win=%d wBad=%d\n", (int)useWn8, gTotalRows, ldn, win, (int)wMax.bad);
               if (useWn8 && atoi(getenv("AF3_PRE_G_WN8_DBG")) >= 2) {
                 CK(cudaStreamSynchronize(STREAM));
-                std::vector<int8_t> hW(std::min<size_t>((size_t)ldn * Cc, 1 << 20)), hX(std::min<size_t>(rows * Cc, 1 << 20));
-                std::vector<float> hWs(ldn), hXs(rows);
+                std::vector<int8_t> hW(std::min<size_t>((size_t)ldn * Cc, 1 << 20)), hX(std::min<size_t>(gTotalRows * Cc, 1 << 20));
+                std::vector<float> hWs(ldn), hXs(gTotalRows);
                 CK(cudaMemcpy(hW.data(), wn8, hW.size(), cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(hX.data(), cn8, hX.size(), cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(hWs.data(), wn8Sc, (size_t)ldn * 4, cudaMemcpyDeviceToHost));
-                CK(cudaMemcpy(hXs.data(), cn8Sc, rows * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hXs.data(), cn8Sc, gTotalRows * 4, cudaMemcpyDeviceToHost));
                 uint64_t cw = 14695981039346656037ull, cx = 14695981039346656037ull;
                 for (auto b : hW) cw = (cw ^ (uint8_t)b) * 1099511628211ull;
                 for (auto f_ : hWs) { uint32_t u; memcpy(&u, &f_, 4); cw = (cw ^ u) * 1099511628211ull; }
@@ -6899,24 +7263,24 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
               f.preCn8ScWin = scratch<float>("pre.cn8ScWin", gRows);
             }
           }
-          for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
-            const size_t r = std::min(perN, rows - r0);
+          for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += perN) {
+            const size_t r = std::min(perN, gTotalRows - r0);
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
             if (useWn8) prewn8::gemm(cn8 + r0 * Cc, cn8Sc + r0, wn8, wn8Sc, bn, DT_PRE_GN + r0 * ldn, (int)r, ldn, false);
             else
 #endif
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
           }
-          for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
-            const size_t r = std::min(perR, rows - r0);
+          for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += perR) {
+            const size_t r = std::min(perR, gTotalRows - r0);
             preGLtGemm(pw.w, cond8 + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, true, pw.dInvSc, dInvScX);
           }
         } else {
-          half* condT = scratch<half>("pre.condT", rows * Cc);
+          half* condT = scratch<half>("pre.condT", gTotalRows * Cc);
           if (wantF16Pre) {
             uint32_t* dBounds = scratch<uint32_t>("pre.rawMax", 8);
             CK(cudaMemsetAsync(dBounds, 0, 4 * sizeof(uint32_t), STREAM));
-            preCondLnMaxK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, nullptr, rows, Cc, condT, dBounds + 2, dBounds + 3);
+            preCondLnMaxK<<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, nullptr, gTotalRows, Cc, condT, dBounds + 2, dBounds + 3);
             uint32_t hB[2] = { 0, 0 };
             CK(cudaMemcpyAsync(hB, dBounds + 2, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
             CK(cudaStreamSynchronize(STREAM));
@@ -6929,22 +7293,23 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                       nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe,
                       rMx, wrB.l1, wrB.bMax, (double)rMx * wrB.l1 + wrB.bMax, (int)raw16Safe);
           } else {
-            layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Cc);
+            layerNormPlainOnesK<half><<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, condT, gTotalRows, Cc, Cc);
           }
           if (win) {
             f.preCondT = condT; f.preCondTWin = scratch<half>("pre.condTWin", gRows * Cc);
             f.preCond8 = nullptr; f.preCond8Win = nullptr; f.preW8 = nullptr; f.preDInvSc = f.preDInvScX = nullptr;
           }
-          for (size_t r0 = 0; !win && r0 < rows; r0 += perN) {
-            const size_t r = std::min(perN, rows - r0);
+          for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += perN) {
+            const size_t r = std::min(perN, gTotalRows - r0);
             preGLtGemm(wn, cn + r0 * Cc, DT_PRE_GN + r0 * ldn, bn, ldn, (int)r, Cc, false, nullptr, nullptr, false, !norm16Safe);
           }
-          for (size_t r0 = 0; !win && r0 < rows; r0 += perR) {
-            const size_t r = std::min(perR, rows - r0);
+          for (size_t r0 = 0; !win && r0 < gTotalRows; r0 += perR) {
+            const size_t r = std::min(perR, gTotalRows - r0);
             preGLtGemm(wr, condT + r0 * Cc, DT_PRE_GR + r0 * ldr, br, ldr, (int)r, Cc, false, nullptr, nullptr, false, !raw16Safe);
           }
         }
         f.preNorm16Safe = norm16Safe; f.preRaw16Safe = raw16Safe;
+        if (packToma) { f.preTomaSteps = tomaSteps; f.preTomaNm = tomaNm; f.preTomaBaseRow = tomaBaseRow; }
         if (win) {
           f.preWin = win; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
           f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
@@ -6955,24 +7320,32 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           static LF_TLS std::set<std::tuple<int, int, int, int, bool, int, bool>> ranEager;      // (rows, the two widths, K, e4m3, nMode, f16R)
           const int f16n = useWn8 ? 2 : ((f.preNorm16Safe && preGF16Active()) ? 1 : 0);
           const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
-          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
-            preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);
+          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win }) {
+            preGFill(f, nullptr, std::max(1, f.preTomaSteps), lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, false);
+            if (packToma)
+              preGFill(f, nullptr, 0, lv, !ranEager.insert({ lv * tomaNm, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, true);
+          }
         }
       } else {
-        half* cn = scratch<half>("pre.cn", rows * Ca);
-        half* condT = scratch<half>("pre.condT", rows * Ca);
-        layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Ca);
+        half* cn = scratch<half>("pre.cn", gTotalRows * Ca);
+        half* condT = scratch<half>("pre.condT", gTotalRows * Ca);
+        layerNormPlainOnesK<half><<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, condT, gTotalRows, Cc, Ca);
         static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
         const size_t maxSafe = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
         const size_t wantPer = preGChunkEnv <= 0 ? maxSafe : std::min(maxSafe, (size_t)std::max(1, preGChunkEnv / n) * n);
         const size_t per = std::max<size_t>(n, wantPer);
-        for (size_t r0 = 0; r0 < rows; r0 += per) {
-          const size_t r = std::min(per, rows - r0);
+        for (size_t r0 = 0; r0 < gTotalRows; r0 += per) {
+          const size_t r = std::min(per, gTotalRows - r0);
           linear<half, half>(cn + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);
           linear<half, half>(condT + r0 * Ca, DT_PRE_GR + r0 * ldr, r, Ca, ldr, tc.wRaw);
         }
+        if (packToma) { f.preTomaSteps = tomaSteps; f.preTomaNm = tomaNm; f.preTomaBaseRow = tomaBaseRow; }
       }
       f.preG = true; f.preLdn = ldn; f.preLdr = ldr;
+    }
+    if (packToma) {
+      if (mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "pre.singleToma" });
+      else releaseScratch({ "pre.singleToma" });
     }
   }
   // 🔴 NOT the transformer's two conditioning GEMMs over every step too: held for the schedule they
@@ -7065,8 +7438,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // (...and on a Hopper card: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2
   // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
   static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
+  const bool tomaRun = TOMA_ACTIVE && f.toma.ready && DIFF_HALF && !tok && !needTap && perToken == 768;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
-  const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk = !tomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
@@ -7079,7 +7453,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   static const bool agg16On = !(getenv("AF3_AGG16") && !atoi(getenv("AF3_AGG16")));
   ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
-  ENC_ACT16_ARM = agg16On && DT_ACT16_WANT && !needTap && !tok && DIFF_HALF && diffActBf16On() && NS == 5 && perToken == 768 &&
+  ENC_ACT16_ARM = !tomaRun && agg16On && DT_ACT16_WANT && !needTap && !tok && DIFF_HALF && diffActBf16On() && NS == 5 && perToken == 768 &&
                   n >= actBf16MinN() && n <= 65535 && dec16On();
   ENC_ACT16_F16_ARM = ENC_ACT16_ARM && DT_ACT16_F16_WANT && actF16On() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   static const bool aggLnOn = !(getenv("AF3_AGGLN") && !atoi(getenv("AF3_AGGLN")));
@@ -7101,11 +7475,69 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   dtap("transformer.act", act, rp);
   DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
-  if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
-  else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+  float* tomaActM = nullptr;
+  float* tomaActM0 = nullptr;
+  if (tomaRun) {
+    const int nm = f.toma.nm;
+    const size_t rowsM = (size_t)nm * NS;
+    tomaActM = scratch<float>("toma.actM", rowsM * 768);
+    tomaActM0 = scratch<float>("toma.actM0", rowsM * 768);
+    const int ldnT = TCACHE.nblocks * 4 * 768, ldrT = TCACHE.nblocks * 2 * 768;
+    const bool mBf16 = actBf16Eligible(nm, (int)rowsM, 768, ldrT, ldnT, false, false);
+    const bool mF16  = mBf16 && TCACHE.nblocks <= 24 && actF16Eligible(nm, (int)rowsM, 768, ldrT, ldnT, false, false);
+    __nv_bfloat16* mAct16 = nullptr;
+    if (mBf16) {
+      mAct16 = scratch<__nv_bfloat16>("dt.act16", (size_t)n * NS * 768);
+      ENC_ACT16 = mAct16; ENC_ACT16_N = rowsM * 768; ENC_ACT16_IS_F16 = mF16;
+    }
+    if (mF16)
+      tomaMergeAct768K<true, true><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, mAct16, f.toma.d_m0, f.toma.d_m1, n, nm);
+    else if (mBf16)
+      tomaMergeAct768K<true, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, mAct16, f.toma.d_m0, f.toma.d_m1, n, nm);
+    else
+      tomaMergeAct768K<false, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, nullptr, f.toma.d_m0, f.toma.d_m1, n, nm);
+    const float* condM = cond.single;
+    const bool savedPre = DT_PRE_ON;
+    const bool usePackedPre = savedPre && DT_PRE_GN && f.preTomaSteps > 0;
+    if (!usePackedPre) {
+      const int Cc = (int)M.meta("diffusion.transformer.condChannels");
+      float* cm = scratch<float>("toma.condM", (size_t)nm * Cc);
+      tomaMergeTokensK<<<blocks((size_t)nm * Cc), 256, 0, STREAM>>>(cond.single, cm, f.toma.d_m0, f.toma.d_m1, n, nm, 1, Cc);
+      condM = cm;
+      DT_PRE_ON = false;
+      dtCondOffZero();
+    }
+    const bool savedWant16 = DT_ACT16_WANT, savedWantF16 = DT_ACT16_F16_WANT;
+    const DtLnPlan savedLnPlan = DT_LN_PLAN;
+    const int savedTcN = TCACHE.n, savedTcStride = TCACHE.stride, savedTcStride8 = TCACHE.stride8;
+    std::vector<half*> savedBiasHalf = std::move(TCACHE.biasHalf);
+    std::vector<uint8_t*> savedBias8 = std::move(TCACHE.bias8);
+    TCACHE.n = nm;
+    TCACHE.stride = f.toma.stride;
+    TCACHE.biasHalf = f.toma.biasHalf;
+    TCACHE.bias8 = f.toma.bias8;
+    TCACHE.stride8 = f.toma.stride8;
+    DT_SCRATCH_N = n;
+    diffusionTransformer<half>(tomaActM, condM, f.toma.d_mask, nm);
+    DT_SCRATCH_N = 0;
+    TCACHE.n = savedTcN;
+    TCACHE.stride = savedTcStride;
+    TCACHE.stride8 = savedTcStride8;
+    TCACHE.biasHalf = std::move(savedBiasHalf);
+    TCACHE.bias8 = std::move(savedBias8);
+    DT_ACT16_WANT = savedWant16; DT_ACT16_F16_WANT = savedWantF16;
+    DT_LN_PLAN = savedLnPlan;
+    DT_PRE_ON = savedPre;
+  } else {
+    if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+    else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+  }
   DT_DEFER_LAST = false;
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
+  if (tomaRun && !dec16) {
+    tomaUnmergeDeltaK<<<blocks(rows * perToken), 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m, n, f.toma.nm, NS, perToken);
+  }
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
   half* actH = nullptr;
@@ -7114,7 +7546,22 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     const DtLastRes lr = DT_LAST_RES;
     if (ENC_ACT32_SKIPPED && !(lr.pending && lr.act16)) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without deferred act16\n"); lfExit(1); }
     ENC_ACT32_SKIPPED = false;
-    if (lr.pending) {
+    if (tomaRun) {
+      const dim3 gridU((unsigned)NS, (unsigned)((n + 7) / 8));
+      if (lr.pending) {
+        if (lr.act16) {
+          auto kln = lr.actF16 ? tomaUnmergeAddLnHalf768K<true, true, true> : tomaUnmergeAddLnHalf768K<true, true, false>;
+          kln<<<gridU, 256, 0, STREAM>>>(act, reinterpret_cast<const float*>(lr.act16), tomaActM0, f.toma.d_tok2m,
+              lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        } else {
+          tomaUnmergeAddLnHalf768K<true, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
+              lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        }
+      } else {
+        tomaUnmergeAddLnHalf768K<false, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
+            nullptr, nullptr, 0, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+      }
+    } else if (lr.pending) {
       if (lr.act16) {
         auto kln = lr.actF16 ? addLnHalf768K<true, true, true> : addLnHalf768K<true, true, false>;
         kln<<<dim3((unsigned)((rows + lr.period - 1) / lr.period), (unsigned)((lr.period + 7) / 8)), 256, 0, STREAM>>>(reinterpret_cast<const float*>(lr.act16), lr.y, lr.g, lr.ld, lr.period, rows,
@@ -7173,8 +7620,12 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
+    const bool tomaStep = TOMA_ACTIVE && f.toma.ready && f.preTomaSteps > 0;
     const size_t gSlot = f.preWin ? 0 : s;          // (a window: this step's level made now, into its first slot)
-    if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1);
+    if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1, false, tomaStep);
+    const size_t rowOff = f.preWin
+        ? gSlot * (size_t)(tomaStep ? f.preTomaNm : (int)n)
+        : (tomaStep ? s * (size_t)f.preTomaNm : (f.preTomaSteps > 0 ? f.preTomaBaseRow + (s - (size_t)f.preTomaSteps) * n : s * n));
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
@@ -7186,9 +7637,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
         noiseParams, deviceLevel,
         reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(f.preSingle + s * nSingle), nS4,
         reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4,
-        f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull);
+        f.preG ? (unsigned long long)rowOff * f.preLdn : 0ull, f.preG ? (unsigned long long)rowOff * f.preLdr : 0ull);
     } else {
-      { const unsigned long long o[2] = { f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull };
+      { const unsigned long long o[2] = { f.preG ? (unsigned long long)rowOff * f.preLdn : 0ull, f.preG ? (unsigned long long)rowOff * f.preLdr : 0ull };
         CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, STREAM)); }
       if (deviceLevel) {
         if (!noiseParams) setNoise(noiseLevel);
@@ -7207,11 +7658,11 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
-  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE;
-  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate;
-  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate;
+  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready;
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma;
+  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
-    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate;
+    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (needGraph) {     // (a batch of another size or phase: its own graph)
@@ -7222,7 +7673,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaStreamEndCapture(STREAM, &g));
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate;
+    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);

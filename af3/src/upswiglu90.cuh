@@ -44,6 +44,19 @@ inline unsigned diffHacc8ForceMask() {
       ? (unsigned)strtoul(getenv("AF3_DIFF_HACC8_FORCE_OVF"), nullptr, 0) : 0u;
   return m;
 }
+inline float absMaxHCapSafe(const half* w, size_t n) {
+  PackStreamScope ps;
+  if (!ps.relaxed) return absMaxH(w, n);
+  static LF_TLS unsigned* d = nullptr;
+  if (!d) CK(cudaMalloc(&d, 4));
+  CK(cudaMemsetAsync(d, 0, 4, ps.st));
+  absMaxHK<<<(unsigned)std::min<size_t>((n + 255) / 256, 1024), 256, 0, ps.st>>>(w, n, d);
+  unsigned bits = 0;
+  CK(cudaMemcpyAsync(&bits, d, 4, cudaMemcpyDeviceToHost, ps.st));
+  CK(cudaStreamSynchronize(ps.st));
+  float f; memcpy(&f, &bits, 4);
+  return f;
+}
 }  // namespace tri90
 // (AF3_W192_3=0 off: the 192x192 three-warpgroup projections also at three rounds (w192 == 3) and their persistent form from two
 //  rounds up: ChatGPT #386 / Claude q228-q229, the off-grid 845-921 token window where 192x192 takes 3 rounds vs 128x256's 4)
@@ -4342,13 +4355,14 @@ inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int par
   const int cvKey = covHas("dtu.", covB, K) ? covB : -1;
   auto& w8 = cache[std::make_tuple(w, parts * 4 + mode, drop * 4 + tr, cvKey)];
   if (!w8.first) {
+    PackStreamScope ps;
     const size_t tot = (size_t)parts * Hd * K;
-    const float mx = tri90::absMaxH(w, tot);
+    const float mx = tri90::absMaxHCapSafe(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(tri90::w8Top(drop) / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
     packMark();
-    CovTmp cv; const half* const wc = covRound(cv, "dtu.", covB, w, (size_t)parts * Hd, 1, K, parts * Hd, w8.second, tr, STREAM);
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(wc, w8.first, w8.second, K, Hd, parts, mode, tr);
+    CovTmp cv; const half* const wc = covRound(cv, "dtu.", covB, w, (size_t)parts * Hd, 1, K, parts * Hd, w8.second, tr, ps.st);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, ps.st>>>(wc, w8.first, w8.second, K, Hd, parts, mode, tr);
   }
   return w8;
 }
@@ -4675,10 +4689,11 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
   const int key = parts * 2 + (perm32 ? 1 : 0) + 16 * rnd;   // (rnd < 2^10)
   auto& dst = cache[std::make_pair(w, key)];
   if (!dst) {
+    PackStreamScope ps;
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
     packMark();
-    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, perm32, rnd);
+    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, ps.st>>>(w, dst, K, Hd, parts, perm32, rnd);
   }
   return dst;
 }

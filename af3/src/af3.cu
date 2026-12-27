@@ -1545,7 +1545,7 @@ static int foldMain(int argc, char** argv) {
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
     if (df.preSingle && (sharded(t) || repl || SHARE_PARKED || shortPair((size_t)t.n * t.n, t.C))) {
-      releaseScratch({ "pre." });
+      releaseScratch({ "pre.", "toma." });
       df.preSingle = df.preSnProj = nullptr;
     } else if (df.preSingle) {
       df.preSingle = df.preSnProj = nullptr;   // (freed immediately below by releaseScratch() before confidence)

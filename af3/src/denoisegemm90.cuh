@@ -2764,22 +2764,16 @@ inline const half* kMajorPerm32(const half* w, int K, int N, int rnd = 0) {   //
   }
   auto it = made.find({ w, rnd });
   if (it != made.end()) return it->second;
+  PackStreamScope ps;
   const size_t need = ((size_t)K * N + 127) / 128 * 128;
   if (slabs.empty() || slabUsed + need > slabSize) {
     half* sl; slabSize = std::max(need, (size_t)1 << 20);
     CK(cudaMalloc(&sl, slabSize * 2)); slabs.push_back(sl); slabUsed = 0;
   }
   half* d = slabs.back() + slabUsed; slabUsed += need;
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(STREAM, &cap));
   const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
   packMark();
-  if (cap == cudaStreamCaptureStatusNone) kMajorPerm32K<<<blocksN, 256, 0, STREAM>>>(w, d, K, N, rnd);
-  else {
-    if (!side) CK(cudaStreamCreate(&side));
-    kMajorPerm32K<<<blocksN, 256, 0, side>>>(w, d, K, N, rnd);
-    CK(cudaStreamSynchronize(side));
-  }
+  kMajorPerm32K<<<blocksN, 256, 0, ps.st>>>(w, d, K, N, rnd);
   made[{ w, rnd }] = d;
   return d;
 }
@@ -7957,7 +7951,7 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& t : tabs) if (t.second.dev) CK(cudaFreeAsync(t.second.dev, STREAM)); tabs.clear(); }); hooked = true; }
   Tab& tb = tabs[{ M, n16, n8 + (skipLo << 20) + (skipHi << 25) + (qk8 ? 1 << 30 : 0), tvt, ntok, sms, (int)(c8 * 1000), samples }];
   if (!tb.dev) {
-    if (capturingNow()) return false;                  // (made on the eager first step; never inside a capture)
+    PackStreamScope ps;
     std::vector<std::vector<int32_t>> lst(grid);
     std::vector<float> load(grid, 0.f);
     std::vector<int32_t> fT, eT;
@@ -8057,8 +8051,12 @@ inline bool launchMixTile192Persist(const half* x16, const half* wqk16, int n16,
       for (int h = 0; h < nHalf; ++h) seg[h] = vtCont ? h * 96 : (h / perS) * ntok + (h % perS) * 96;
     }
     CK(cudaMalloc(&tb.dev, flat.size() * sizeof(int32_t)));
-    CK(cudaStreamSynchronize(STREAM));
-    CK(cudaMemcpy(tb.dev, flat.data(), flat.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    if (!ps.relaxed) {
+      CK(cudaStreamSynchronize(STREAM));
+      CK(cudaMemcpy(tb.dev, flat.data(), flat.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    } else {
+      CK(cudaMemcpyAsync(tb.dev, flat.data(), flat.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ps.st));
+    }
   }
   MixP p{};
   makeMap2D(&p.tmX16, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x16, K, M, (size_t)K * 2, 64, 96);
