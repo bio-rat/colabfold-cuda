@@ -1067,9 +1067,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     return lateEligible && levels[step] < lateSigma;
   };
   // ToMA (2:1 high-noise within-step diffusion token merge): steps with levels[step-1] >= tomaSigma (default 256 A -> steps 1..36).
+  // Latch tomaEnabled() once at sample() entry so all prepare/capture/dispatch paths share one fold-consistent decision.
+  const bool tomaWant = dfOpt && tomaEnabled();
   int tomaCut = 1;
   bool monoToma = true;
-  if (dfOpt && tomaEnabled()) {
+  if (tomaWant) {
     const double tSig = tomaSigma();
     tomaCut = steps + 1;
     for (int step = 1; step <= steps; ++step) {
@@ -1079,7 +1081,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       if (levels[step - 1] >= tSig) { monoToma = false; break; }
     }
     const int tomaStepsWant = tomaCut - 1;
-    if (!monoToma || tomaStepsWant <= 0 || !prepareToma(*dfOpt, tomaStepsWant)) {
+    if (!monoToma || tomaStepsWant <= 0 || !prepareToma(*dfOpt, tomaStepsWant, tomaWant)) {
       tomaCut = 1;
       dfOpt->toma = TomaPlan{};
     }
@@ -1352,7 +1354,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // Splits [2..steps] at the sorted union of active boundaries {tomaCut, trimCut, cutStep} so
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
       // Default AF3_TOMA_SIGMA=256 (tomaCut=37): Step 1 eager (toma=1), steps 2..12 head (toma=1, 1-step),
-      // joined outer graph: Phase 0 (13..36, 6x4-step bodies, toma=1) -> Phases 1..2 (37..200, toma=0).
+      // joined outer graph: Phase 0 (13..36, 6x4-step bodies, toma=1) -> trailing unmerged phases (37..200, toma=0).
       if (tomaReady && tomaCut > 1) {
         const int c0 = std::min(tomaCut, steps + 1);
         const int c2 = wantSplit ? cutStep : (steps + 1);

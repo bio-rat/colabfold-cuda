@@ -802,11 +802,17 @@ inline bool tomaEnabled() {
   if (tomaIdentity()) return DIFF_HALF;
   static const int env = getenv("AF3_TOMA") ? atoi(getenv("AF3_TOMA")) : -1;
   if (env == 0) return false;
-  if (env > 0) return DIFF_HALF;
-  return DIFF_HALF && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  if (!DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (env > 0) return true;
+  return lfmath::allowApprox2();
 }
 inline double tomaSigma() {
-  static const double v = getenv("AF3_TOMA_SIGMA") ? atof(getenv("AF3_TOMA_SIGMA")) : 256.0;
+  static const double v = [] {
+    const char* s = getenv("AF3_TOMA_SIGMA");
+    if (!s || !*s) return 256.0;
+    const double x = atof(s);
+    return (std::isfinite(x) && x >= 0.0) ? x : 256.0;
+  }();
   return v;
 }
 inline int tomaKeepEnds() {
@@ -890,6 +896,7 @@ tomaMergeAct768K(const float* __restrict__ src, float* __restrict__ dst0,
   }
   const size_t dstOff = ((size_t)s * nm + m) * 768 + c;
   *reinterpret_cast<float4*>(dst0 + dstOff) = v;
+  *reinterpret_cast<float4*>(dst32 + dstOff) = v;
   if constexpr (ACT_F16) {
     const __half2 h0 = __floats2half2_rn(v.x * 0.015625f, v.y * 0.015625f);
     const __half2 h1 = __floats2half2_rn(v.z * 0.015625f, v.w * 0.015625f);
@@ -900,8 +907,6 @@ tomaMergeAct768K(const float* __restrict__ src, float* __restrict__ dst0,
     const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
     uint2 u; u.x = *reinterpret_cast<const uint32_t*>(&b0); u.y = *reinterpret_cast<const uint32_t*>(&b1);
     *reinterpret_cast<uint2*>(dst16 + dstOff) = u;
-  } else {
-    *reinterpret_cast<float4*>(dst32 + dstOff) = v;
   }
 }
 __global__ void tomaUnmergeDeltaK(float* __restrict__ act, const float* __restrict__ actM,
@@ -6913,9 +6918,9 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
                     nullptr, nullptr, planOnly, !f.preRaw16Safe);
   }
 }
-inline bool prepareToma(DiffusionFold& f, int tomaSteps) {
+inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
   f.toma = TomaPlan{};
-  if (tomaSteps <= 0 || !tomaEnabled()) return false;
+  if (tomaSteps <= 0 || !enabled) return false;
   const std::string Tn = "diffusion.transformer";
   const int n = f.n;
   const int C = (int)M.meta(Tn + ".channels");
