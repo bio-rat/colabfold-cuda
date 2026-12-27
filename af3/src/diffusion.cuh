@@ -2526,8 +2526,10 @@ __global__ void __launch_bounds__(96, 8) aggregateGatherLnHK8(const half* __rest
     x0.x += a0.x; x0.y += a0.y; x0.z += a0.z; x0.w += a0.w;
     x1.x += a1.x; x1.y += a1.y; x1.z += a1.z; x1.w += a1.w;
   }
-  float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
-  dst[0] = x0; dst[1] = x1;
+  if (out) {
+    float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
+    dst[0] = x0; dst[1] = x1;
+  }
   if (out16) {
     uint4 u;
     if constexpr (ACT_F16) {
@@ -2583,14 +2585,31 @@ __global__ void __launch_bounds__(96, 8) aggregateGatherLnHK8(const half* __rest
     *(uint4*)((half*)lnOut + (size_t)r * 768 + c) = o8;
   }
 }
+struct DtLnEnv {
+  const float* modelKey = nullptr;
+  int n = 0, ns = 0;
+  bool dec16 = false, approx1 = false, approx2 = false, pvOff = false, pvHold = false, pvRedone = false, trimLate = false;
+  bool operator==(const DtLnEnv& o) const {
+    return modelKey == o.modelKey && n == o.n && ns == o.ns && dec16 == o.dec16 &&
+           approx1 == o.approx1 && approx2 == o.approx2 && pvOff == o.pvOff &&
+           pvHold == o.pvHold && pvRedone == o.pvRedone && trimLate == o.trimLate;
+  }
+};
+inline DtLnEnv currentDtLnEnv(int n, bool dec16) {
+  return { Wopt("diffusion.outputNormScale"), n, NS, dec16, lfmath::allowApprox(), lfmath::allowApprox2(),
+           fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD, fl90::PV_TRUNK_REDONE, lfmath::DTRIM_LATE };
+}
 struct DtLnPlan {
   const half* scale = nullptr; const half* shift = nullptr; int lds = 0; void* out = nullptr; float e8 = 0.f; size_t n = 0; bool valid = false;
+  const __nv_bfloat16* act16Ptr = nullptr; bool actBf16 = false, actF16 = false; DtLnEnv env{};
   bool same(const DtLnPlan& o) const { return valid && o.valid && scale == o.scale && shift == o.shift && lds == o.lds && out == o.out && e8 == o.e8 && n == o.n; }
 };
 inline LF_TLS DtLnPlan DT_LN_PLAN{};      // (published by the last token transformer's block 0: what its LN took)
 inline LF_TLS DtLnPlan DT_LN_USED{};      // (what this step's aggregation ran it with)
 inline LF_TLS bool DT_LN_BY_AGG = false;
 inline LF_TLS bool DT_LN_CAPTURE = false;   // (#516 arms only inside the sampler's captured step body: sampler.cuh)
+inline LF_TLS bool ENC_ACT32_SKIP_ARM = false;
+inline LF_TLS bool ENC_ACT32_SKIPPED = false;
 // #545a1 (fable 12-21): the encoder's aggregation projection X[rows x 128] W[128 x 768] -> f16 as PDL 192x256 tiles
 // (f16Tile192x256_3WgZeroYK, f32 accumulation, k in order 16 a product: the bits of cuBLAS's own 128x192 tile) in place of
 // cuBLAS's plain launch: one wave at 200 tokens where cuBLAS has two, and the next kernel's PDL preload. AF3_AGG_PROJ=0: cuBLAS
@@ -2621,16 +2640,22 @@ inline bool aggLnLaunch(dim3 grid, dim3 block, const half* projected, const int*
   const DtLnPlan p = DT_LN_PLAN;
   if (!p.valid || Cp != 768 || block.x != 96u || p.n != (size_t)grid.x * grid.y * 768) return false;
   const bool f16 = (out16 != nullptr) && ENC_ACT16_F16_ARM;
+  static const bool skipAct32Env = !(getenv("AF3_SKIP_TOKACT32") && !atoi(getenv("AF3_SKIP_TOKACT32")));
+  const bool skipAct32 = skipAct32Env && ENC_ACT32_SKIP_ARM && out16 != nullptr &&
+                         p.actBf16 && p.act16Ptr == out16 && p.actF16 == f16 &&
+                         ENC_ACT16 == out16 && ENC_ACT16_N == p.n && ENC_ACT16_IS_F16 == f16 &&
+                         p.env == currentDtLnEnv(tokens, true);
+  float* outArg = skipAct32 ? nullptr : out;
   if (p.e8 > 0.f) {
     auto kl = f16 ? aggregateGatherLnHK8<true, true> : aggregateGatherLnHK8<true, false>;
-    pdlLaunch(kl, grid, block, 0, projected, idx, gmask, atomMask, out, tokens, dense, Cp, q1, snProj, out16,
+    pdlLaunch(kl, grid, block, 0, projected, idx, gmask, atomMask, outArg, tokens, dense, Cp, q1, snProj, out16,
               p.scale, p.shift, p.lds, p.out, p.e8);
   } else {
     auto kl = f16 ? aggregateGatherLnHK8<false, true> : aggregateGatherLnHK8<false, false>;
-    pdlLaunch(kl, grid, block, 0, projected, idx, gmask, atomMask, out, tokens, dense, Cp, q1, snProj, out16,
+    pdlLaunch(kl, grid, block, 0, projected, idx, gmask, atomMask, outArg, tokens, dense, Cp, q1, snProj, out16,
               p.scale, p.shift, p.lds, p.out, p.e8);
   }
-  DT_LN_USED = p; DT_LN_BY_AGG = true;
+  DT_LN_USED = p; DT_LN_BY_AGG = true; ENC_ACT32_SKIPPED = skipAct32;
   return true;
 }
 // AdaLN-only companion for ZeroY FUSE_RES: preceding GEMM already updated FP16 act in-place,
@@ -4348,12 +4373,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const uint64_t aPropFuse = static_cast<uint64_t>((gaaL2Fuse != 0) ? cuda::access_property{cuda::access_property::persisting{}} : cuda::access_property{});
   const bool actBf16Shape = std::is_same_v<T, half> && actBf16Eligible(n, krows, C, ldr, ldn, tok, noResidual);
   const bool actF16Shape = actBf16Shape && tc.nblocks <= 24 && actF16Eligible(n, krows, C, ldr, ldn, tok, noResidual);
+  if (ENC_ACT32_SKIPPED && !actBf16Shape) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without actBf16Shape\n"); lfExit(1); }
   DT_ACT_BF16 = nullptr; DT_ACT_F16 = false;
   if (actBf16Shape) {
     DT_ACT_BF16 = scratch<__nv_bfloat16>("dt.act16", (size_t)krows * C);
     DT_ACT_F16 = actF16Shape;
     if (actF16Shape) fl90::PV_HACC_USED = true;
     if (!(ENC_ACT16 == DT_ACT_BF16 && ENC_ACT16_N == (size_t)krows * C && ENC_ACT16_IS_F16 == actF16Shape)) {
+      if (ENC_ACT32_SKIPPED) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct before act16 fallback\n"); lfExit(1); }
       if (actF16Shape) f32ToF16ScaleK<<<blocks(((size_t)krows * C + 3) >> 2), 256, 0, STREAM>>>(act, DT_ACT_BF16, (size_t)krows * C);
       else             f32ToBf16K<<<blocks(((size_t)krows * C + 3) >> 2), 256, 0, STREAM>>>(act, DT_ACT_BF16, (size_t)krows * C);
     }
@@ -4463,11 +4490,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             cur.valid = preG && !tok && !noResidual && !ADA_RAW && !vg8 && ADALN_E8B == 0.f && C == 768 && krows == (int)rows &&
                         NS == 5 && (ldn % 8) == 0 && (ldr % 4) == 0 && (((uintptr_t)cur.out) & 15) == 0 &&
                         DT_LN_CAPTURE && cur.scale == DT_PRE_GN;
+            cur.act16Ptr = DT_ACT_BF16; cur.actBf16 = actBf16Shape; cur.actF16 = actF16Shape;
+            cur.env = currentDtLnEnv(n, DT_DEFER_LAST);
             lnDone = DT_LN_BY_AGG && cur.same(DT_LN_USED);
             DT_LN_PLAN = cur; DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};
           }
         }
         if (!lnDone) {
+          if (b == 0 && ENC_ACT32_SKIPPED) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct before block-0 LN fallback\n"); lfExit(1); }
           // (#867: ask this block's e4m3 row writer for the 8-channel mix; the writer answers, and the block's packs
           //  follow the answer. Block 0 stays plain: the aggregation's own e4m3 LN writer (aggregateGatherLnHK8) runs its LN on
           //  the captured steps and does not mix - one form a block for a whole fold. ChatGPT traced the same writer.
@@ -7020,6 +7050,8 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     linear<float, float>(sn, snProj, n, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
   }
   const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out");
+  const bool needActTap = needTap || M.has("oracle.stages.stages.transformer.act");
+  const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
   // The step on TWO STREAMS (common.cuh's Side) where its work is independent - the same kernels on the same numbers, so the
   // fold is byte-identical (checked on the family's eleven models):
   // 1: the token transformer's conditioning projections beside the atom encoder, which reads neither of them;
@@ -7052,11 +7084,13 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   ENC_ACT16_F16_ARM = ENC_ACT16_ARM && DT_ACT16_F16_WANT && actF16On() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   static const bool aggLnOn = !(getenv("AF3_AGGLN") && !atoi(getenv("AF3_AGGLN")));
   DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};
+  ENC_ACT32_SKIP_ARM = ENC_ACT16_ARM && dec16 && !needActTap;
+  ENC_ACT32_SKIPPED = false;
   ENC_AGG_LN = (ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
                 DT_LN_PLAN.scale == DT_PRE_GN) ? aggLnLaunch : nullptr;
   ENC_AGG_PROJ = (DIFF_HALF && !needTap) ? aggProjLaunch : nullptr;
   encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
-  ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
+  ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_ACT32_SKIP_ARM = false; ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
   if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
@@ -7066,7 +7100,6 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
-  const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
   DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
@@ -7079,6 +7112,8 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   if (dec16) {
     actH = scratch<half>("dn.actH", rows * perToken);
     const DtLastRes lr = DT_LAST_RES;
+    if (ENC_ACT32_SKIPPED && !(lr.pending && lr.act16)) { fprintf(stderr, "AF3_SKIP_TOKACT32: skipped FP32 tokenAct without deferred act16\n"); lfExit(1); }
+    ENC_ACT32_SKIPPED = false;
     if (lr.pending) {
       if (lr.act16) {
         auto kln = lr.actF16 ? addLnHalf768K<true, true, true> : addLnHalf768K<true, true, false>;
