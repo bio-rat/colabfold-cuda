@@ -2505,7 +2505,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               (gath8On && fp8TriHopper() &&
                (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans(n, wOutP))
                    : (gout90::FUSE_GIN.want && gout90::willGath8Gin(wOutP)))) ||
-              (!fp8TriHopper() && !tr && gout90::FUSE_GIN.want && gout90::willGath8Gin16()));
+              (!fp8TriHopper() &&
+               (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans16(n))
+                   : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))));
         }
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
