@@ -799,18 +799,21 @@ inline bool tomaIdentity() {
   return v;
 }
 inline bool tomaEnabled() {
-  if (tomaIdentity()) return DIFF_HALF;
+  if (!lfmath::allowApprox2() || !DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   static const int env = getenv("AF3_TOMA") ? atoi(getenv("AF3_TOMA")) : -1;
   if (env == 0) return false;
-  if (!DIFF_HALF || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (env > 0) return true;
-  return lfmath::allowApprox2();
+  if (tomaIdentity()) return true;
+  return true;
 }
 inline double tomaSigma() {
   static const double v = [] {
     const char* s = getenv("AF3_TOMA_SIGMA");
     if (!s || !*s) return 256.0;
-    const double x = atof(s);
+    char* end = nullptr;
+    const double x = strtod(s, &end);
+    if (end == s) return 256.0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return 256.0;
     return (std::isfinite(x) && x >= 0.0) ? x : 256.0;
   }();
   return v;
