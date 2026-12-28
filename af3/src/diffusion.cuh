@@ -7119,15 +7119,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     const int tomaNm = packToma ? f.toma.nm : 0;
     const size_t tomaBaseRow = (size_t)tomaSteps * tomaNm;
     const size_t gTotalRows = packToma ? (tomaBaseRow + (size_t)(S - tomaSteps) * n) : rows;
-    const float* preSingleSrc = f.preSingle;
-    if (packToma) {
-      float* packed = scratch<float>("pre.singleToma", gTotalRows * Cc);
-      const size_t mergedElems = tomaBaseRow * Cc;
-      tomaMergeTokensK<<<blocks(mergedElems), 256, 0, STREAM>>>(f.preSingle, packed, f.toma.d_m0, f.toma.d_m1, n, tomaNm, tomaSteps, Cc);
-      CK(cudaMemcpyAsync(packed + mergedElems, f.preSingle + (size_t)tomaSteps * n * Cc,
-                         (size_t)(S - tomaSteps) * n * Cc * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
-      preSingleSrc = packed;
-    }
+    const float* preSinglePrefix = f.preSingle;
+    const size_t preSinglePrefixRows = packToma ? tomaBaseRow : gTotalRows;
+    const float* preSingleTail = packToma ? (f.preSingle + (size_t)tomaSteps * n * Cc) : nullptr;
+    const size_t preSingleTailRows = packToma ? (size_t)(S - tomaSteps) * n : 0u;
     // The products of every level at once are rows x 221 KB - 8.2 / 24.7 / 57.7 GiB at 200 / 600 / 1,400 tokens and 200
     // levels. Where that does not fit they are made a few levels at a time instead (a window: preGFill) - a body of the
     // sampler's loop, or one step of a host-driven sampler - by the same GEMMs on the same rows, so the fold's bytes are
@@ -7163,6 +7158,16 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     }
     const size_t gRows = win ? (size_t)win * n : gTotalRows;
     if (take) {
+      if (packToma) {
+        // Allocate ONLY the merged prefix (~38 MB vs ~391 MB at L=1400); tail rows stay in f.preSingle in place.
+        float* packed = scratch<float>("pre.singleToma", tomaBaseRow * Cc);
+        tomaMergeTokensK<<<blocks(tomaBaseRow * Cc), 256, 0, STREAM>>>(f.preSingle, packed, f.toma.d_m0, f.toma.d_m1, n, tomaNm, tomaSteps, Cc);
+        preSinglePrefix = packed;
+      }
+      auto forEachSingleSeg = [&](auto&& fn) {
+        if (preSinglePrefixRows > 0) fn(preSinglePrefix, (size_t)0, preSinglePrefixRows);
+        if (preSingleTailRows > 0) fn(preSingleTail, preSinglePrefixRows, preSingleTailRows);
+      };
       DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
       DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
       if (ltForm) {
@@ -7212,9 +7217,13 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           uint32_t* dNormBits = dMaxBits + 2;
           uint8_t* cond8 = scratch<uint8_t>("pre.cond8", gTotalRows * Cc);
           CK(cudaMemsetAsync(dMaxBits, 0, 8 * sizeof(uint32_t), STREAM));
-          preCondLnMaxK<<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, dMaxBits, gTotalRows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
-          const size_t elems4 = (gTotalRows * Cc) >> 2;
-          preCondQuant8K<<<blocks(elems4), 256, 0, STREAM>>>(preSingleSrc, cond8, dMaxBits, dInvScX, elems4);
+          forEachSingleSeg([&](const float* srcSeg, size_t rowBase, size_t nRows) {
+            preCondLnMaxK<<<(unsigned)((nRows + 7) / 8), 256, 0, STREAM>>>(srcSeg, cn + rowBase * Cc, dMaxBits, nRows, Cc, nullptr, wantF16Pre ? dNormBits : nullptr, nullptr);
+          });
+          forEachSingleSeg([&](const float* srcSeg, size_t rowBase, size_t nRows) {
+            const size_t segElems4 = (nRows * Cc) >> 2;
+            preCondQuant8K<<<blocks(segElems4), 256, 0, STREAM>>>(srcSeg, cond8 + rowBase * Cc, dMaxBits, dInvScX, segElems4);
+          });
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
           if (wantWn8) {
             const auto wMax = prewn8::getWChanMax(wn, bn, ldn);
@@ -7300,7 +7309,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           if (wantF16Pre) {
             uint32_t* dBounds = scratch<uint32_t>("pre.rawMax", 8);
             CK(cudaMemsetAsync(dBounds, 0, 4 * sizeof(uint32_t), STREAM));
-            preCondLnMaxK<<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, nullptr, gTotalRows, Cc, condT, dBounds + 2, dBounds + 3);
+            forEachSingleSeg([&](const float* srcSeg, size_t rowBase, size_t nRows) {
+              preCondLnMaxK<<<(unsigned)((nRows + 7) / 8), 256, 0, STREAM>>>(srcSeg, cn + rowBase * Cc, nullptr, nRows, Cc, condT + rowBase * Cc, dBounds + 2, dBounds + 3);
+            });
             uint32_t hB[2] = { 0, 0 };
             CK(cudaMemcpyAsync(hB, dBounds + 2, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
             CK(cudaStreamSynchronize(STREAM));
@@ -7313,7 +7324,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
                       nMx, wnB.l1, wnB.bMax, (double)nMx * wnB.l1 + wnB.bMax, (int)norm16Safe,
                       rMx, wrB.l1, wrB.bMax, (double)rMx * wrB.l1 + wrB.bMax, (int)raw16Safe);
           } else {
-            layerNormPlainOnesK<half><<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, condT, gTotalRows, Cc, Cc);
+            forEachSingleSeg([&](const float* srcSeg, size_t rowBase, size_t nRows) {
+              layerNormPlainOnesK<half><<<(unsigned)((nRows + 7) / 8), 256, 0, STREAM>>>(srcSeg, cn + rowBase * Cc, condT + rowBase * Cc, nRows, Cc, Cc);
+            });
           }
           if (win) {
             f.preCondT = condT; f.preCondTWin = scratch<half>("pre.condTWin", gRows * Cc);
@@ -7349,7 +7362,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       } else {
         half* cn = scratch<half>("pre.cn", gTotalRows * Ca);
         half* condT = scratch<half>("pre.condT", gTotalRows * Ca);
-        layerNormPlainOnesK<half><<<(unsigned)((gTotalRows + 7) / 8), 256, 0, STREAM>>>(preSingleSrc, cn, condT, gTotalRows, Cc, Ca);
+        forEachSingleSeg([&](const float* srcSeg, size_t rowBase, size_t nRows) {
+          layerNormPlainOnesK<half><<<(unsigned)((nRows + 7) / 8), 256, 0, STREAM>>>(srcSeg, cn + rowBase * Ca, condT + rowBase * Ca, nRows, Cc, Ca);
+        });
         static const int preGChunkEnv = getenv("AF3_PRE_G_CHUNK") ? atoi(getenv("AF3_PRE_G_CHUNK")) : 16384;
         const size_t maxSafe = std::max<size_t>(n, (size_t)((1ull << 30) / std::max(ldn, 1)) / n * n);
         const size_t wantPer = preGChunkEnv <= 0 ? maxSafe : std::min(maxSafe, (size_t)std::max(1, preGChunkEnv / n) * n);
@@ -7362,10 +7377,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         if (packToma) { f.preTomaSteps = tomaSteps; f.preTomaNm = tomaNm; f.preTomaBaseRow = tomaBaseRow; }
       }
       f.preG = true; f.preLdn = ldn; f.preLdr = ldr;
-    }
-    if (packToma) {
-      if (mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "pre.singleToma" });
-      else releaseScratch({ "pre.singleToma" });
+      if (packToma) {
+        if (mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "pre.singleToma" });
+        else releaseScratch({ "pre.singleToma" });
+      }
     }
   }
   // 🔴 NOT the transformer's two conditioning GEMMs over every step too: held for the schedule they
