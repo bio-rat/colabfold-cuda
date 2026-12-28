@@ -1687,6 +1687,7 @@ static int foldMain(int argc, char** argv) {
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
                         StructureScores ss; double score; std::future<StructureScores> scoring;
+                        bool deferredPairs = false;
                         ~SampleDone() { if (scoring.valid()) scoring.wait(); } };   // (fable #705: as std::async's future did)
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
@@ -1810,6 +1811,7 @@ static int foldMain(int argc, char** argv) {
         return cifTpl.order;
       });
       const bool skipPairsCopy = (postOptMode() & 2) != 0;
+      dp->deferredPairs = skipPairsCopy;
       confidenceFinishPairs(*slot, dp->ck, skipPairsCopy);
       std::vector<size_t> written;
       if (!haveOrder) { written = structF.get(); confFile(written); }
@@ -2132,6 +2134,7 @@ static int foldMain(int argc, char** argv) {
       fl90::PV_HACC_OFF = true; ++pvRedone;
       break;                         // (#773: the group's later batches are not run; the whole group runs again)
     }
+    int pendingPairsSlot = -1;
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before - held for the group, #773)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -2145,14 +2148,15 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > gBestScore || gX.empty()) {
         gBestScore = dp->score; gBest = dp->sk; gBestSeed = dp->sd; gConf = std::move(dp->ck); gX = std::move(dp->xk); gBestSS = dp->ss;
-        if ((postOptMode() & 2) && gConf.pae.empty() && dp->k >= 0 && dp->k < (int)confSlots.size() && confSlots[dp->k].pin) {
-          const auto& sl = confSlots[dp->k];
-          const size_t pp = sl.pairs;
-          gConf.pae.assign(sl.pin + 2 * pp, sl.pin + 3 * pp);
-          gConf.tmTerm.assign(sl.pin + pp, sl.pin + 2 * pp);
-          if (sl.hasPde) gConf.pde.assign(sl.pin + 3 * pp, sl.pin + 4 * pp);
-        }
+        pendingPairsSlot = (dp->deferredPairs && dp->k >= 0 && dp->k < (int)confSlots.size() && confSlots[dp->k].pin) ? dp->k : -1;
       }
+    }
+    if (pendingPairsSlot >= 0) {
+      const auto& sl = confSlots[pendingPairsSlot];
+      const size_t pp = sl.pairs;
+      gConf.pae.assign(sl.pin + 2 * pp, sl.pin + 3 * pp);
+      gConf.tmTerm.assign(sl.pin + pp, sl.pin + 2 * pp);
+      if (sl.hasPde) gConf.pde.assign(sl.pin + 3 * pp, sl.pin + 4 * pp);
     }
     }
     {

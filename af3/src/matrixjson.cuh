@@ -233,14 +233,14 @@ inline size_t renderRowsDirect(char* base, size_t cap, const float* values, int 
   static const Fields fields;
   char* out = base;
   char* end = base + cap;
-  if (openB) *out++ = '[';
+  if (openB) { if (end - out < 1) return 0; *out++ = '['; }
   for (int i = i0; i < i1; ++i) {
-    if (out + 8 > end) return 0;
+    if (end - out < 8) return 0;
     if (i) { out[0] = ','; out[1] = '\n'; out[2] = ' '; out[3] = ' '; out[4] = '['; out += 5; }
     else *out++ = '[';
     const float* row = values + (size_t)i * n;
     for (int k = 0; k < n; ++k) {
-      if (__builtin_expect(out + 72 > end, 0)) return 0;
+      if (__builtin_expect(end - out < 72, 0)) return 0;
       float v = row[k];
       if (v >= 0 && v < 99.99f && !std::signbit(v)) {
         double x = (double)v * 100;
@@ -250,14 +250,16 @@ inline size_t renderRowsDirect(char* base, size_t cap, const float* values, int 
         std::memcpy(out, fields.text[q] + skip, 7);
         out += 7 - skip;
       } else {
-        out = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2).ptr;
+        auto r = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2);
+        if (r.ec != std::errc()) return 0;
+        out = r.ptr;
         *out++ = ','; *out++ = ' ';
       }
     }
     out -= 2;
     *out++ = ']';
   }
-  if (closeB) { if (out + 1 > end) return 0; *out++ = ']'; }
+  if (closeB) { if (end - out < 1) return 0; *out++ = ']'; }
   return (size_t)(out - base);
 }
 inline std::vector<std::string> renderParts(const float* values, int n, int parts) {
