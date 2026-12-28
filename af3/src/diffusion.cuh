@@ -7141,20 +7141,21 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #else
     const bool wantWn8 = false;
 #endif
+    const size_t tomaPrefixBytes = packToma ? tomaBaseRow * (size_t)Cc * sizeof(float) : 0;
     const size_t wn8BaseBytes = wantWn8 ? ((size_t)ldn * ((size_t)Cc + 4) + gTotalRows * ((size_t)Cc + 4)) : 0;
-    const size_t bytes = gTotalRows * (size_t)(ldn + ldr) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes;
+    const size_t bytes = gTotalRows * (size_t)(ldn + ldr) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes + tomaPrefixBytes;
     const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
     const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
     int win = winForm && preGWinEnv > 0 ? winLevels : 0;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
     auto winBytes = [&](int w) {
-      return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca + (wantWn8 ? (Cc + 4) : 0)) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes;
+      return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca + (wantWn8 ? (Cc + 4) : 0)) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes + tomaPrefixBytes;
     };
     bool take = false;
     if (Cc == Cs) {
-      if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8" });
+      if (!win) take = lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8", "pre.singleToma" });
       if (!win && !take && winForm) win = winLevels;
-      if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8" });
+      if (win) take = lever("diff.preGWin", winBytes(win), { "pre.gN", "pre.gR", "pre.cn", "pre.condT", "pre.wn8", "pre.cn8", "pre.singleToma" });
     }
     const size_t gRows = win ? (size_t)win * n : gTotalRows;
     if (take) {
