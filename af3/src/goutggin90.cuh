@@ -94,6 +94,11 @@ struct ParamsGG {
   uint8_t* tkKvDst = nullptr;
   int tkTilesM = 0, tkRg4 = 0, tkG = 0;
   CUtensorMap mtkK;
+#if LF_FL_SP_SEER != 0
+  half* seerQ = nullptr;
+  void* seerK = nullptr;
+  int seerT = 0;
+#endif
 };
 
 struct ParamsGGE : ParamsGG {
@@ -1031,6 +1036,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             }
           }
           if (issuer && skipOld) asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+#if LF_FL_SP_SEER != 0
+          if constexpr (blk == 0) {
+            if (p.seerQ && !(EDGE && isEdge) && p.tt) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+          }
+#endif
           if (k8t) {
             if (!skipOld) {
               barSync(1 + cw);
@@ -1130,6 +1140,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 }
                 asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
               }
+#if LF_FL_SP_SEER != 0
+              if constexpr (blk == 1) {
+                if (p.seerK && p.tt) seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+              }
+#endif
             }
           }
         } else {
@@ -2012,6 +2027,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 issueP(k + 1);
               }
             }
+#if LF_FL_SP_SEER != 0
+            if (p.seerQ && !(EDGE && isEdge) && p.tt) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+#endif
             return;
           }
         }
@@ -2094,6 +2112,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               issueP(k + 1);
             }
           }
+#if LF_FL_SP_SEER != 0
+          if constexpr (!K8 && blk == 0 && !EDGE) {
+            if (p.seerQ && p.tt) seer::emitQ16(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, QPK16);
+          }
+#endif
         }
         if (b32k) {
           if (!skipOld16) {
@@ -2187,6 +2210,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                               "r"(8 * tOut + 2 * ((ar) & 3) + (blk == 2 ? 1 : 0)), "r"((ar) & ~3) : "memory");
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+#if LF_FL_SP_SEER != 0
+            if constexpr (blk == 1) {
+              if (p.seerK && p.tt) seer::emitK16(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+            }
+#endif
           }
         }
       };
@@ -2447,6 +2475,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   fl90::V8T_ONLY = false;
   fl90::V8T_BIAST = false;
   fl90::BIAST16 = false;
+#if LF_FL_SP_SEER != 0
+  seer::SEER_READY = false;
+  seer::SEER_K16 = false;
+#endif
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
@@ -3001,6 +3033,18 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   const bool ggK136 = ggK136Env && ggFold && lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   static const bool ggHaccEnv = !(getenv("AF3_GG_HACC") && !atoi(getenv("AF3_GG_HACC")));
   const bool ggHacc = ggHaccEnv && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !(k8 && p.v8t && !p.v8only);
+#if LF_FL_SP_SEER != 0
+  if (seer::SPARSE_PASS && seer::prodOn() && COV_BLOCK >= seer::spSkipB() &&
+      n >= seer::spMinN() && n <= seer::MAX_N && p.tt &&
+      !fl90::TRI_KEY_PASS && (p.kv8p || p.blk32kOn)) {
+    auto& sm = seer::metaDev();
+    p.seerQ = sm.qMean;
+    p.seerK = sm.kBox;
+    p.seerT = (n + 63) / 64;
+    seer::SEER_READY = true;
+    seer::SEER_K16 = !k8;
+  }
+#endif
   if (k8 && q8) {
     if (ggFold) {
       if (goE8 && go.out8) {

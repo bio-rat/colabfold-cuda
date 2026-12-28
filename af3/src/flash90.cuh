@@ -67,10 +67,19 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
-// Opt-in Hopper block-sparse pair attention (default OFF: AF3_FL_SP_MODE=0; 1=adaptive smooth b_lse + per-row rescue; 9=all-ones diagnostic control).
+// Opt-in Hopper block-sparse pair attention (default OFF: AF3_FL_SP_MODE=0; 1=adaptive smooth b_lse + per-row rescue; 2=per-rg4 SeerAttention [also AF3_FL_SP_SEER=1]; 9=all-ones diagnostic control).
 inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS unsigned SPARSE_CALLS = 0;
-inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 0; return v; }
+inline int spModeEnv() {
+  static const int v = []() {
+    if (const char* e = getenv("AF3_FL_SP_MODE")) { const int m = atoi(e); if (m != 0) return m; }
+#if LF_FL_SP_SEER != 0
+    if (const char* s = getenv("AF3_FL_SP_SEER")) { if (atoi(s) != 0) return 2; }
+#endif
+    return 0;
+  }();
+  return v;
+}
 inline bool spPassesSetEnv() { static const bool v = getenv("AF3_FL_SP_PASSES") != nullptr; return v; }
 inline int spPassesEnv() { static const int v = getenv("AF3_FL_SP_PASSES") ? atoi(getenv("AF3_FL_SP_PASSES")) : -1; return v; }
 inline int spMinNEnv() { static const int v = getenv("AF3_FL_SP_MINN") ? atoi(getenv("AF3_FL_SP_MINN")) : 769; return v; }
@@ -144,6 +153,11 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
   SPARSE_CALLS = 0;
+#if LF_FL_SP_SEER != 0
+  seer::SPARSE_PASS = false;
+  seer::SEER_READY = false;
+  seer::SEER_K16 = false;
+#endif
   V8T_MISS = false;
   void* vp = nullptr;
   CK(cudaGetSymbolAddress(&vp, LF_FL_PVOVF));
@@ -10401,7 +10415,7 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
 #endif
   const int spMode = spModeEnv();
   const int spTiles = (p.n + BQ - 1) / BQ;
-  if (!spBs8Ok || (spMode != 1 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (!spBs8Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
   if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || !p.pv8t || !p.kv8p || !p.out8 || !(p.pv8Th > 6.5f) || p.qBias != nullptr) return false;
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox() || !pv8Env() || !p.use195 || p.outSc != 1.f) return false;
@@ -10420,7 +10434,7 @@ inline bool sp16WillRun(const Params& p, int mode) {
 #endif
   const int spMode = spModeEnv();
   const int spTiles = (p.n + BQ - 1) / BQ;
-  if (!spBs16Ok || (spMode != 1 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (!spBs16Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
   if (p.n < spMinNEnv() || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || p.qBias != nullptr) return false;
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox()) return false;
@@ -11848,6 +11862,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           size_t ors, size_t ops) {
   const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L; int v8tT = V8T_T;   // (PV8T: toutGin's V^T tiles, for THIS call only)
   V8T_BUF = nullptr;
+#if LF_FL_SP_SEER != 0
+  const bool seerReady = seer::SEER_READY;
+  const bool seerK16 = seer::SEER_K16;
+  seer::SEER_READY = false;
+  seer::SEER_K16 = false;
+#endif
   const uint8_t* tkFusedIrreg = TRI_KEY_FUSED_IRREG; const int tkFusedNIrreg = TRI_KEY_FUSED_NIRREG;
   TRI_KEY_FUSED_IRREG = nullptr; TRI_KEY_FUSED_NIRREG = 0;
   const uint8_t* blk32kBuf = BLK32K_BUF; const int blk32kL = BLK32K_L, blk32kT = BLK32K_T;
@@ -12424,12 +12444,25 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                   CU_TENSOR_MAP_SWIZZLE_64B, l2pEnum(2));
               }
               if (sp16WillRun(p, pvHaccMode16)) {
-                const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
-                launchSpSel(p, static_cast<const void*>(qkvg),
-                            useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
-                            qLay16, useBlk32k ? blk32kT : 0, false);
-                p.qBias = reinterpret_cast<const float*>(spBufDev());
-                ++SPARSE_CALLS;
+#if LF_FL_SP_SEER != 0
+                if (spModeEnv() == 2) {
+                  if (seerReady && seerK16 && seer::selOn()) {
+                    seer::launchSelector(biasUse, p.biasT, true, p.n, stride, p.heads,
+                                         spTauEnv(), spKEnv(), (uint32_t)spDiagEnv(),
+                                         (float)spRowTilePctEnv() * 0.01f, spBufDev(), STREAM);
+                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    ++SPARSE_CALLS;
+                  }
+                } else
+#endif
+                {
+                  const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
+                  launchSpSel(p, static_cast<const void*>(qkvg),
+                              useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
+                              qLay16, useBlk32k ? blk32kT : 0, false);
+                  p.qBias = reinterpret_cast<const float*>(spBufDev());
+                  ++SPARSE_CALLS;
+                }
               }
               if (last <= 16) streamRows16_4x4<16>(p, sms, useRh, pvHaccMode16, hPair);
               else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh, pvHaccMode16, hPair);
@@ -12444,12 +12477,25 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.items = qtp3 * rg4 * heads;
               p.biasT = bt16G.armed;
               if (sp16WillRun(p, pvHaccMode16)) {
-                const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
-                launchSpSel(p, static_cast<const void*>(qkvg),
-                            useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
-                            qLay16, useBlk32k ? blk32kT : 0, false);
-                p.qBias = reinterpret_cast<const float*>(spBufDev());
-                ++SPARSE_CALLS;
+#if LF_FL_SP_SEER != 0
+                if (spModeEnv() == 2) {
+                  if (seerReady && seerK16 && seer::selOn()) {
+                    seer::launchSelector(biasUse, p.biasT, true, p.n, stride, p.heads,
+                                         spTauEnv(), spKEnv(), (uint32_t)spDiagEnv(),
+                                         (float)spRowTilePctEnv() * 0.01f, spBufDev(), STREAM);
+                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    ++SPARSE_CALLS;
+                  }
+                } else
+#endif
+                {
+                  const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (p.blk32k ? 8 : 0) | (p.q8_16 ? 16 : 0);
+                  launchSpSel(p, static_cast<const void*>(qkvg),
+                              useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),
+                              qLay16, useBlk32k ? blk32kT : 0, false);
+                  p.qBias = reinterpret_cast<const float*>(spBufDev());
+                  ++SPARSE_CALLS;
+                }
               }
               if (last <= 16) streamRows16_4x3<16>(p, sms, useRh, pvHaccMode16);
               else if (last <= 32) streamRows16_4x3<32>(p, sms, useRh, pvHaccMode16);
@@ -12634,10 +12680,23 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.items = ((qt1 - 3 * nTri) / 4 + nTri) * rg4 * heads;
                 const int lastW8 = (last <= 16) ? 16 : (last <= 32) ? 32 : (last <= 48) ? 48 : BK;
                 if (sp8WillRun(p, lastW8, pvHaccMode8)) {
-                  const int qLay8 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (qCompact ? 4 : 0) | (p.kv8p ? 8 : 0) | (1 << 5);
-                  launchSpSel(p, static_cast<const void*>(qkvg), static_cast<const void*>(v8tBuf), qLay8, v8tT, true);
-                  p.qBias = reinterpret_cast<const float*>(spBufDev());
-                  ++SPARSE_CALLS;
+#if LF_FL_SP_SEER != 0
+                  if (spModeEnv() == 2) {
+                    if (seerReady && !seerK16 && seer::selOn()) {
+                      seer::launchSelector(biasUse, p.biasT, false, p.n, stride, p.heads,
+                                           spTauEnv(), spKEnv(), (uint32_t)spDiagEnv(),
+                                           (float)spRowTilePctEnv() * 0.01f, spBufDev(), STREAM);
+                      p.qBias = reinterpret_cast<const float*>(spBufDev());
+                      ++SPARSE_CALLS;
+                    }
+                  } else
+#endif
+                  {
+                    const int qLay8 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (qCompact ? 4 : 0) | (p.kv8p ? 8 : 0) | (1 << 5);
+                    launchSpSel(p, static_cast<const void*>(qkvg), static_cast<const void*>(v8tBuf), qLay8, v8tT, true);
+                    p.qBias = reinterpret_cast<const float*>(spBufDev());
+                    ++SPARSE_CALLS;
+                  }
                 }
                 if (last <= 16) streamRows8_4x4<16>(p, sms, useRh8, pvHaccMode8);
                 else if (last <= 32) streamRows8_4x4<32>(p, sms, useRh8, pvHaccMode8);

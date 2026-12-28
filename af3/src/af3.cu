@@ -962,7 +962,17 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
     fl90::SPARSE_CALLS = 0;
-    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && hopperKernels()) (void)fl90::spBufDev();   // pre-capture deterministic scratch
+#if LF_FL_SP_SEER != 0
+    seer::SPARSE_PASS = false;
+    seer::SEER_READY = false;
+    seer::SEER_K16 = false;
+#endif
+    if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels()) {
+      (void)fl90::spBufDev();   // pre-capture deterministic scratch
+#if LF_FL_SP_SEER != 0
+      if (fl90::spModeEnv() == 2) (void)seer::metaDev();
+#endif
+    }
     if (confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: the padded operand planes may have served the head at its merged length)
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
@@ -1271,7 +1281,7 @@ static int foldMain(int argc, char** argv) {
         const bool tkPassOverride = (tkr.first >= 0) || (getenv("AF3_TRIA_MIN_N") != nullptr);
         const bool wantTK = fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
-        const bool spEligible = (spMode == 1 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
+        const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
                                 recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() &&
                                 t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
@@ -1284,6 +1294,9 @@ static int foldMain(int argc, char** argv) {
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
+#if LF_FL_SP_SEER != 0
+          seer::SPARSE_PASS = wantSp && (spMode == 2);
+#endif
         } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS || wantSp != fl90::SPARSE_PASS) {
           if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
             CK(cudaDeviceSynchronize());
@@ -1292,13 +1305,20 @@ static int foldMain(int argc, char** argv) {
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+            seer::SPARSE_PASS = false;
+#endif
+            goto trunkAgain;
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
           if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
+#if LF_FL_SP_SEER != 0
+          seer::SPARSE_PASS = wantSp && (spMode == 2);
+#endif
           if (!wantC && !wantTK && !wantSp && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
           } else if (fp8TriHopper() || trunkCoarseWeightsDiffer()) {
@@ -1373,7 +1393,7 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
           (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
-          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
+          (!trunkGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;
@@ -1421,7 +1441,11 @@ static int foldMain(int argc, char** argv) {
         CK(cudaGraphExecDestroy(trunkGraph)); if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         if (trunkRedo) startTrunkRedo("the trunk's second pass", 2); else startTrunkRedo("the trunk's first pass", 1);
-        lfmath::TRUNK_COARSE = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+        seer::SPARSE_PASS = false;
+#endif
+        goto trunkAgain;
       }
       if (rollLook && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {   // (#836: a later pass overflowed)
         CK(cudaDeviceSynchronize());
@@ -1429,7 +1453,11 @@ static int foldMain(int argc, char** argv) {
         triP8EndFold(); (void)fl90::pvTrunkOverflowed();
         const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
         startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-        lfmath::TRUNK_COARSE = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+        lfmath::TRUNK_COARSE = false; fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+        seer::SPARSE_PASS = false;
+#endif
+        goto trunkAgain;
       }
       if (trunkGraphA && !justCaptured) CK(cudaGraphLaunch(trunkGraphA, STREAM));
       CK(cudaGraphLaunch(trunkGraph, STREAM));
@@ -1439,6 +1467,9 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::TRI_KEY_PASS = false;
     fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+    seer::SPARSE_PASS = false;
+#endif
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
@@ -1446,17 +1477,21 @@ static int foldMain(int argc, char** argv) {
       const int spTr = atoi(getenv("AF3_FL_SP_TRACE"));
       fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d calls=%u\n", t.n, fl90::spModeEnv(), fl90::SPARSE_CALLS);
       if (spTr >= 2) {
-        uint32_t hSp[16 + 4 * 32] = {};
+        uint32_t hHdr[16] = {};
         CK(cudaStreamSynchronize(STREAM));
-        CK(cudaMemcpy(hSp, fl90::spBufDev(), sizeof(hSp), cudaMemcpyDeviceToHost));
-        const uint32_t tilesT = hSp[2] <= 32u ? hSp[2] : 32u;
+        CK(cudaMemcpy(hHdr, fl90::spBufDev(), sizeof(hHdr), cudaMemcpyDeviceToHost));
+        const uint32_t tilesT = hHdr[2] <= 32u ? hHdr[2] : 32u;
+        const uint32_t nRg = (hHdr[0] == 2u) ? (uint32_t)((t.n + 3) / 4) : 1u;
+        std::vector<uint32_t> hSp(16u + (size_t)nRg * 4u * 32u, 0u);
+        CK(cudaMemcpy(hSp.data(), fl90::spBufDev(), hSp.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
         unsigned long long popSum = 0;
-        for (uint32_t hh = 0; hh < 4u; ++hh)
-          for (uint32_t qq = 0; qq < tilesT; ++qq)
-            popSum += (unsigned)__builtin_popcount(hSp[16u + hh * 32u + qq]);
-        const double avgKeep = tilesT ? (double)popSum / (4.0 * (double)tilesT) : 0.0;
-        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u avgKeep=%.2f/%u h0q0=%08x h0qL=%08x\n",
-                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], avgKeep, tilesT,
+        for (uint32_t gg = 0; gg < nRg; ++gg)
+          for (uint32_t hh = 0; hh < 4u; ++hh)
+            for (uint32_t qq = 0; qq < tilesT; ++qq)
+              popSum += (unsigned)__builtin_popcount(hSp[16u + ((size_t)gg * 4u + hh) * 32u + qq]);
+        const double avgKeep = tilesT ? (double)popSum / ((double)nRg * 4.0 * (double)tilesT) : 0.0;
+        fprintf(stderr, "[FL_SP_MASK] n=%d hdr=%u,%u,%u,%u,%u,%u avgKeep=%.2f/%u h0q0=%08x h0qL=%08x\n",
+                t.n, hSp[0], hSp[1], hSp[2], hSp[3], hSp[4], hSp[5], avgKeep, tilesT,
                 hSp[16], tilesT ? hSp[16u + tilesT - 1u] : 0u);
         if (spTr >= 3) {
           for (uint32_t hh = 0; hh < 4u; ++hh) {

@@ -3,6 +3,7 @@
 // cpu/af3/trunk/pairformer.js; generic in channels, heads and head width.
 #pragma once
 #include "common.cuh"
+#include "seer_meta.cuh"
 #include "multigpu.cuh"
 
 // Where a pair update adds its residual: its own input (nullptr, every model) or, for chai-1's parallel

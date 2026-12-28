@@ -1059,6 +1059,11 @@ struct ParamsTG {
   uint8_t* tkKvDst = nullptr;
   int tkTilesM = 0, tkRg4 = 0, tkG = 0;
   CUtensorMap mtkK;
+#if LF_FL_SP_SEER != 0
+  half* seerQ = nullptr;
+  void* seerK = nullptr;
+  int seerT = 0;
+#endif
 };
 
 #if LF_GIN90
@@ -1809,6 +1814,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+#if LF_FL_SP_SEER != 0
+            if constexpr (blk == 0) {
+              if (p.seerQ && !isEdge) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+            }
+#endif
             if (k8t) {
               if (!skipOld) {
                 barSync(1 + wg);
@@ -1908,6 +1918,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                   }
                   asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
                 }
+#if LF_FL_SP_SEER != 0
+                if constexpr (blk == 1) {
+                  if (p.seerK && !isEdge) seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+                }
+#endif
               }
             }
           } else {
@@ -2643,6 +2658,9 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+#if LF_FL_SP_SEER != 0
+            if (p.seerQ && !isEdge) seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+#endif
             return;
           }
         }
@@ -2724,6 +2742,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
+#if LF_FL_SP_SEER != 0
+          if constexpr (!K8 && blk == 0) {
+            if (p.seerQ && !isEdge) seer::emitQ16(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, QPK16);
+          }
+#endif
         }
         if (b32k) {
           if (!skipOld16) {
@@ -2808,6 +2831,11 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                               "r"(8 * tOut + 2 * ((i) & 3) + (blk == 2 ? 1 : 0)), "r"((i) & ~3) : "memory");
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+#if LF_FL_SP_SEER != 0
+            if constexpr (blk == 1) {
+              if (p.seerK) seer::emitK16(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+            }
+#endif
           }
         }
       };
@@ -4158,6 +4186,10 @@ inline bool canProdP8Tout16(int L, int Lp) {
 inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
                         const half* Wout, const half* Wg, float* pair, int L, int Lp) {
   static const bool hopper = hopperKernels();
+#if LF_FL_SP_SEER != 0
+  seer::SEER_READY = false;
+  seer::SEER_K16 = false;
+#endif
   if (!hopper || !FUSE_GIN.want || L < h90TriMin() || Lp % 8 || FUSE_GIN.heads != 4) return false;
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
@@ -4368,6 +4400,18 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     }
   }
   // (#1223b Stage 2) Arm fused XOR4/XOR8 4:1 K/V store for regular interior tiles when launching RW==3 QKV8 (8a2) or RW==2 Blk32K (16a2)
+#if LF_FL_SP_SEER != 0
+  if (seer::SPARSE_PASS && seer::prodOn() && COV_BLOCK >= seer::spSkipB() &&
+      L >= seer::spMinN() && L <= seer::MAX_N && FUSE_GIN.heads == 4 && !useEdge &&
+      !fl90::TRI_KEY_PASS && (p.kv8p || p.blk32kOn)) {
+    auto& sm = seer::metaDev();
+    p.seerQ = sm.qMean;
+    p.seerK = sm.kBox;
+    p.seerT = (L + 63) / 64;
+    seer::SEER_READY = true;
+    seer::SEER_K16 = !FUSE_GIN.k8;
+  }
+#endif
   if (ne && fl90::TRI_KEY_PASS && fl90::TRI_KEY_PLAN.ready && fl90::TRI_KEY_PLAN.fusedReady && fl90::TRI_KEY_PLAN.n == L && !useEdge) {
     const auto& pl = fl90::TRI_KEY_PLAN;
     if (FUSE_GIN.k8 && FUSE_GIN.q8 && e8 && lm == 3 && qkv8On && tgH > 0 && tgQkv8_3wgEnv() != 0 && spOkG) {
