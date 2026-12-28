@@ -957,6 +957,7 @@ static int foldMain(int argc, char** argv) {
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false, skipLateGraph = false;     // (a capture is sized by an eager recycle pass before it)
+    bool msaLateNow = false;
     lfmath::TRUNK_COARSE = false;
     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -995,6 +996,19 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+      t.S = t.Sfull;
+      {
+        const bool wantMsaLate = msaLate::wantPass(t, pass);
+        msaLate::configure(t, pass);
+        if (pass == 0) {
+          msaLateNow = wantMsaLate;
+        } else if (wantMsaLate != msaLateNow) {
+          if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
+          if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
+          msaLateNow = wantMsaLate;
+          if (t.msaLateS < 256) recycledEagerly = false;
+        }
+      }
       opm0::pass(t, pass, lastPass);    // (fable #894: a first pass forgets an earlier run's kept update; the last pass keeps none)
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       triP8OnPass(pass);
@@ -1036,6 +1050,7 @@ static int foldMain(int argc, char** argv) {
           // (fable #727, AF3_TC_I8: pass 1 measures the int8 contraction's ranges on the e4m3 forms, so it runs eagerly and pass 2 -
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!trunkGraph && pass == 1 && tci8::measuring()) ||
+          (!trunkGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1) != msaLateNow) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true;

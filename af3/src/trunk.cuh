@@ -404,6 +404,11 @@ struct Trunk {
   // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
   // pass) let a small early pass take a whole-rows lever whose room a later, larger one then lacked (Mol-1 on a GH200)
   int Smax = 0;
+  int Sfull = 0;
+  bool msaLateActive = false;
+  int msaLateS = 0, msaLateKeep = 0;
+  float msaLateSqrtQ = 1.f;
+  float* msaMaskHt = nullptr;
   bool slot = false, slotShuffle = true; int slotChains = 0; std::vector<int> slotChain; std::vector<uint8_t> slotOcc;
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
@@ -705,6 +710,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   if (t.native) { if (M.meta("batch.numMsa") >= 1024) t.S = t.P; t.drawn = t.P > 1; }
   t.slot = t.slot && t.drawn && !t.native;
   t.Smax = t.S;
+  t.Sfull = t.S;
   if (t.slot) {
     lf::MsaPoolView pool;
     if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
@@ -937,6 +943,69 @@ inline void rows(Trunk& t, const std::vector<int>& chosen, const std::vector<int
 }
 }  // namespace opm0r
 
+namespace msaLate {
+inline int targetS() { static const int v = getenv("AF3_MSA_LATE_S") ? std::max(0, atoi(getenv("AF3_MSA_LATE_S"))) : 0; return v; }
+inline int passStart() { static const int v = getenv("AF3_MSA_LATE_PASS") ? std::max(0, atoi(getenv("AF3_MSA_LATE_PASS"))) : 2; return v; }
+inline int keepPrefix() { static const int v = getenv("AF3_MSA_LATE_KEEP") ? std::max(1, atoi(getenv("AF3_MSA_LATE_KEEP"))) : 64; return v; }
+inline bool ht() { static const bool v = !(getenv("AF3_MSA_LATE_HT") && !atoi(getenv("AF3_MSA_LATE_HT"))); return v; }
+inline bool identity() { static const bool v = getenv("AF3_MSA_LATE_IDENTITY") && atoi(getenv("AF3_MSA_LATE_IDENTITY")) != 0; return v; }
+inline bool k0Exact() { static const bool v = !(getenv("AF3_MSA_LATE_K0_EXACT") && !atoi(getenv("AF3_MSA_LATE_K0_EXACT"))); return v; }
+inline bool enabled() { return targetS() > 0 || identity(); }
+inline bool usable(const Trunk& t) {
+  return enabled() && !t.native && !t.mcOn && !sharded(t) && !M.flag("trunk.dialect.chaiMsaFeatures")
+         && !M.flag("trunk.dialect.groupedOuterProduct") && !M.flag("trunk.dialect.msaUpdateBeforeOuterProduct")
+         && !M.flag("trunk.dialect.msaFree");
+}
+inline bool wantPass(const Trunk& t, int pass) {
+  if (!usable(t) || pass < passStart()) return false;
+  if (identity()) return t.Sfull > 0;
+  return t.Sfull > targetS();
+}
+inline void configure(Trunk& t, int pass) {
+  t.msaLateActive = wantPass(t, pass);
+  if (!t.msaLateActive) {
+    t.msaLateS = t.Sfull; t.msaLateKeep = t.Sfull; t.msaLateSqrtQ = 1.f;
+    return;
+  }
+  const int Sfull = t.Sfull;
+  const int Slate = identity() ? Sfull : std::min(Sfull, targetS());
+  const int paired = M.has("batch.pairedRows") ? (int)M.meta("batch.pairedRows") : 0;
+  int keep = std::min(Slate, std::max(keepPrefix(), paired));
+  if ((t.n & 3) != 0 && keep < Slate) keep = std::min(Slate, (keep + 3) & ~3);
+  t.msaLateS = Slate;
+  t.msaLateKeep = keep;
+  if (ht() && Slate < Sfull && keep < Slate) {
+    const double q = (double)(Sfull - keep) / (double)(Slate - keep);
+    t.msaLateSqrtQ = (float)std::sqrt(q);
+  } else {
+    t.msaLateSqrtQ = 1.f;
+  }
+}
+inline std::vector<int> permuteIndices(int Sfull, int Slate, int keep, int pass) {
+  std::vector<int> perm;
+  perm.reserve(Sfull);
+  for (int i = 0; i < keep; ++i) perm.push_back(i);
+  const int Msub = Slate - keep;
+  const int Nrem = Sfull - keep;
+  if (Msub > 0 && Nrem > 0) {
+    std::vector<uint8_t> picked(Sfull, 0);
+    const int rot = std::max(0, pass - passStart());
+    for (int j = 0; j < Msub; ++j) {
+      const int lo = keep + (int)(((long long)j * Nrem) / Msub);
+      const int hi = keep + (int)(((long long)(j + 1) * Nrem) / Msub);
+      const int len = std::max(1, hi - lo);
+      const int idx = lo + (rot % len);
+      perm.push_back(idx);
+      picked[idx] = 1;
+    }
+    for (int i = keep; i < Sfull; ++i) if (!picked[i]) perm.push_back(i);
+  } else {
+    for (int i = keep; i < Sfull; ++i) perm.push_back(i);
+  }
+  return perm;
+}
+}  // namespace msaLate
+
 // the trunk's S rows from these pool rows, through the pinned staging (refilled only once the last copies have run)
 // (slotSrc: msaSlotSources' per-chain rows, the slot draw)
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
@@ -946,11 +1015,29 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
   const size_t n = (size_t)t.n;
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
+  t.Sfull = t.S;
+  std::vector<int> chosenPerm;
+  std::vector<int> slotSrcPerm;
+  const std::vector<int>* useChosen = &chosen;
+  const std::vector<int>* useSlotSrc = slotSrc;
+  if (t.msaLateActive && (t.msaLateS < t.Sfull || msaLate::identity())) {
+    const std::vector<int> perm = msaLate::permuteIndices(t.Sfull, t.msaLateS, t.msaLateKeep, t.pass);
+    chosenPerm.resize(t.Sfull);
+    for (int k = 0; k < t.Sfull; ++k) chosenPerm[k] = chosen[perm[k]];
+    useChosen = &chosenPerm;
+    if (slotSrc) {
+      slotSrcPerm.resize(slotSrc->size());
+      const int ch = t.slotChains;
+      for (int k = 0; k < t.Sfull; ++k)
+        for (int c = 0; c < ch; ++c) slotSrcPerm[(size_t)k * ch + c] = (*slotSrc)[(size_t)perm[k] * ch + c];
+      useSlotSrc = &slotSrcPerm;
+    }
+  }
   static const bool gpuMsaOn = !(getenv("AF3_GPU_MSA") && !atoi(getenv("AF3_GPU_MSA")));
   const size_t poolBytes = (size_t)t.P * n * sizeof(int32_t);
   if (gpuMsaOn && pool.packed && poolBytes <= (256ull << 20) && t.hostDrawIdx) {
     const size_t nChosen = (size_t)t.S;
-    const size_t nSlot = slotSrc ? slotSrc->size() : 0;
+    const size_t nSlot = useSlotSrc ? useSlotSrc->size() : 0;
     const size_t needIdx = nChosen + nSlot;
     if (needIdx <= t.hostDrawIdxStride) {
       // (opus: the input's own device copy of the pool where the batch segment holds one - every input tensor goes up with
@@ -970,7 +1057,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
         }
         poolDev = t.dMsaPool;
       }
-      if (slotSrc && !t.dSlotChain) {
+      if (useSlotSrc && !t.dSlotChain) {
         t.dSlotChain = poolAllocT<int>(n);
         CK(cudaMemcpyAsync(t.dSlotChain, t.slotChain.data(), n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
       }
@@ -984,8 +1071,8 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
       const int slot = t.drawRing++ & 15, half = slot >> 3;
       if (!(slot & 7)) CK(cudaEventSynchronize(t.drawHalf[half]));
       int* hSlot = t.hostDrawIdx + (size_t)slot * t.hostDrawIdxStride;
-      memcpy(hSlot, chosen.data(), nChosen * sizeof(int));
-      if (nSlot) memcpy(hSlot + nChosen, slotSrc->data(), nSlot * sizeof(int));
+      memcpy(hSlot, useChosen->data(), nChosen * sizeof(int));
+      if (nSlot) memcpy(hSlot + nChosen, useSlotSrc->data(), nSlot * sizeof(int));
       CK(cudaMemcpyAsync(t.dDrawIdx, hSlot, needIdx * sizeof(int), cudaMemcpyHostToDevice, STREAM));
       if ((slot & 7) == 7) {
         CK(cudaEventRecord(t.drawHalf[half], STREAM));
@@ -993,23 +1080,23 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
       unpackMsaPoolK<<<blocks((size_t)t.S * n), 256, 0, STREAM>>>(
           poolDev, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
           t.S, t.n, t.slotChains, t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
-      opm0r::rows(t, chosen, slotSrc, poolDev);     // (fable #894 step 2)
+      opm0r::rows(t, chosen, slotSrc, poolDev);     // (fable #894 step 2: original sorted chosen)
       return;
     }
   }
   CK(cudaEventSynchronize(t.drawDone));
-  if (slotSrc) {
+  if (useSlotSrc) {
     std::vector<int> tc(n); std::vector<float> td(n), tm(n);
     for (int k = 0; k < t.S; ++k)
-      lf::unpackSlotRow(pool, chosen[k], slotSrc->data() + (size_t)k * t.slotChains, t.slotChain, t.slotChains, n,
+      lf::unpackSlotRow(pool, (*useChosen)[k], useSlotSrc->data() + (size_t)k * t.slotChains, t.slotChain, t.slotChains, n,
                         t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n, tc.data(), td.data(), tm.data(),
                         t.hostPaired ? t.hostPaired + k * n : nullptr);
   } else {
     for (int k = 0; k < t.S; ++k)
-      lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n,
+      lf::unpackMsaRow(pool, (size_t)(*useChosen)[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n,
                        t.hostPaired ? t.hostPaired + k * n : nullptr);
   }
-  *t.hostQuery = chosen[0] == 0;
+  *t.hostQuery = (*useChosen)[0] == 0;
   const size_t bytes = (size_t)t.S * n * 4;
   CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
@@ -1023,15 +1110,23 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
 // OUTSIDE a graph capture - a recycle pass replays as one captured graph, and a captured copy would replay one pass's
 // rows for ever.
 inline void drawMsa(Trunk& t) {
-  if (!t.drawn) return;
+  if (!t.drawn) {
+    if (msaLate::usable(t) && (t.msaLateActive || t.pass == 0)) {
+      std::vector<int> first(t.Sfull);
+      for (int k = 0; k < t.Sfull; ++k) first[k] = k;
+      fillMsaRows(t, first);
+    }
+    return;
+  }
+  const int drawS = t.Sfull > 0 ? t.Sfull : t.S;
   if (t.slot) {
-    const std::vector<int> chosen = lf::msaDrawRows(t.slotShuffle ? "pass" : "prefix", t.drawSeed, t.pass, t.P, t.S);
+    const std::vector<int> chosen = lf::msaDrawRows(t.slotShuffle ? "pass" : "prefix", t.drawSeed, t.pass, t.P, drawS);
     const std::vector<int> src = lf::msaSlotSources(chosen, t.slotOcc, t.P, t.slotChains, t.drawSeed, t.pass, t.slotShuffle);
     fillMsaRows(t, chosen, &src);
     return;
   }
   fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P, t.Smax)
-                          : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, t.S));
+                          : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, drawS));
 }
 
 // protenix's MC dropout (shared/af3/msa-draw.js mcDropoutKeep): element (pair row, channel) of a block of `rows`
@@ -1516,7 +1611,9 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   float* fromTarget = scratch<float>("emb.fromTarget", (size_t)n * t.Cm);
   linear<float, float>(t.targetFeat, fromTarget, n, t.F, t.Cm, E + "extraMsaTargetFeat");
-  size_t rows = (size_t)t.S * n;
+  const bool embedLate = t.msaLateActive && (!msaLate::k0Exact() || (t.opm0Have && t.opm0Dcap > 0 && t.opm0Rel == SCRATCH_RELEASES && t.opm0Gpu));
+  const int embedS = embedLate ? t.msaLateS : t.S;
+  size_t rows = (size_t)embedS * n;
   int msaWidth = (int)(lenW(E + "msaActivations") / t.Cm);
   if (msaWidth != 34 && msaWidth != 35) { fprintf(stderr, "msa feature width %d\n", msaWidth); lfExit(1); }
   msaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, W(E + "msaActivations"),
@@ -2657,7 +2754,8 @@ inline void residual(Trunk& t, const std::string& pre, bool size, float* out = n
   const half* Lt = L;
   if (D > 1) { opmLeftToICS<<<blocks(rows * O), 256, 0, STREAM>>>(L, LtBuf, D, n, O); Lt = LtBuf; }
   // (every cell valid: the normaliser is the row count - opmAddK's two bias placements, the bias itself in the kept addend)
-  const float inv = 1.f / (M.flag("trunk.dialect.opmBiasAfterNorm") ? fmaxf((float)t.S, 1.f) : 1e-3f + (float)t.S);
+  const int opm0S = t.Sfull > 0 ? t.Sfull : t.S;
+  const float inv = 1.f / (M.flag("trunk.dialect.opmBiasAfterNorm") ? fmaxf((float)opm0S, 1.f) : 1e-3f + (float)opm0S);
   if (t.opm0Flag && !out) fl90::PV_HACC_USED = true;     // (as the fused kernels' launchers: the redo is armed)
   for (int i0 = 0; i0 < n; i0 += Bi) {
     const int bi = std::min(Bi, n - i0);
@@ -2759,6 +2857,19 @@ inline void report(const Trunk& t, int passes) {
 }     // (before every first pass: a fold, a seed, a redo)
 inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.opm0Later = pass < lastPass; }
 }  // namespace opm0
+namespace msaLate {
+inline float* maskForLate(const Trunk& t) {
+  const int Slate = t.msaLateS, keep = t.msaLateKeep;
+  if (!t.msaLateActive || (!identity() && t.msaLateSqrtQ == 1.f)) return t.msaMask;
+  float* m = scratch<float>("msalate.mask", (size_t)Slate * t.n);
+  CK(cudaMemcpyAsync(m, t.msaMask, (size_t)Slate * t.n * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  if (keep < Slate) {
+    const size_t cnt = (size_t)(Slate - keep) * t.n;
+    scaleK<<<blocks((cnt & 3) == 0 ? (cnt >> 2) : cnt), 256, 0, STREAM>>>(m + (size_t)keep * t.n, t.msaLateSqrtQ, cnt);
+  }
+  return m;
+}
+}  // namespace msaLate
 inline int opm8Room(int n) {
   static const int env = getenv("AF3_OPM8_ROOM") ? std::min(30, std::max(0, atoi(getenv("AF3_OPM8_ROOM")))) : -1;
   if (env >= 0) return env;
@@ -2775,6 +2886,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
                       bool keep0 = false) {     // (fable #894: block 0's addend kept by the forms that can - opm0, above)
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
+  const int Sshift = (t.msaLateActive && t.msaLateSqrtQ > 1.f && S == t.msaLateS) ? t.Sfull : S;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
   size_t rows = (size_t)S * n;
@@ -2843,7 +2955,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
       if (opm8Fused) {
-        const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+        const int shift = (Sshift > 32) ? (int)std::ceil(std::log2((double)Sshift / 32)) : 0;
         const int extra = opm8Extra(shift, n);
         const int shL = extra / 2, shR = extra - shL;
         const float scL = std::ldexp(1.f, -shL), scR = std::ldexp(1.f, -shR);
@@ -2869,7 +2981,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         float scL = 1.f, scR = 1.f;
         int shL = 0, shR = 0;
         if (opm3Wg) {
-          const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+          const int shift = (Sshift > 32) ? (int)std::ceil(std::log2((double)Sshift / 32)) : 0;
           shL = shift / 2; shR = shift - shL;
           scL = std::ldexp(1.f, -shL); scR = std::ldexp(1.f, -shR);
         }
@@ -2967,7 +3079,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
   if constexpr (std::is_same_v<T, half>) {
     if (opm8Fused) {
-      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const int shift = (Sshift > 32) ? (int)std::ceil(std::log2((double)Sshift / 32)) : 0;
       const int extra = opm8Extra(shift, n);
       static const float pDiv = [] {
         const float v = getenv("AF3_OPM_P8_DIV") ? (float)atof(getenv("AF3_OPM_P8_DIV")) : 8.f;
@@ -2983,7 +3095,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       return;
     }
     if (opm16Fused) {
-      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      const int shift = (Sshift > 32) ? (int)std::ceil(std::log2((double)Sshift / 32)) : 0;
       const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
       if (opm16Fused90::canRun3Wg()) {
         float* keep = keep0 ? opm0::plane(t) : nullptr;
@@ -3024,7 +3136,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
   // the next block (8S83, 5,000 rows). openbind0's last MSA block gets there at 1024 rows. So the contraction is
   // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
-  const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+  const int shift = (std::is_same_v<T, half> && Sshift > 32) ? (int)std::ceil(std::log2((double)Sshift / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
@@ -3216,6 +3328,7 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
 template <class T>
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
+  const int Sshift = (t.msaLateActive && t.msaLateSqrtQ > 1.f && S == t.msaLateS) ? t.Sfull : S;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
   size_t rows = (size_t)S * n;
   bool gopm8 = false;
@@ -3522,6 +3635,7 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
+  const int Sshift = (t.msaLateActive && t.msaLateSqrtQ > 1.f && S == t.msaLateS) ? t.Sfull : S;
   int heads = (int)M.meta(pre + ".heads"), d = (int)M.meta(pre + ".dimension"), Wd = heads * d;
   const int i0 = t.shardLo, ni = t.shardRows;
   const size_t rows = (size_t)S * n, hp = heldPairs(t);
@@ -3612,6 +3726,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     msaAttentionSharded<T>(t, pre); return;
   }
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
+  const int Sshift = (t.msaLateActive && t.msaLateSqrtQ > 1.f && S == t.msaLateS) ? t.Sfull : S;
   int heads = (int)M.meta(pre + ".heads"), d = (int)M.meta(pre + ".dimension"), Wd = heads * d;
   size_t rows = (size_t)S * n, pairs = (size_t)n * n;
   // the values, the per-head weighted sums, the gate and the output are each MSA row's own, so where the whole alignment's
@@ -3819,13 +3934,23 @@ void msaBlock(Trunk& t, int k, bool last) {
     // of this pass's rows, into the buffer the kept pass's fused input wrote it to)
     if constexpr (std::is_same_v<T, half>) opm0::residual(t, B + ".outerProductMean", false);
     stage("msa.opm");
+    if (k == 0 && t.msaLateActive && msaLate::k0Exact()) {
+      t.S = t.msaLateS;
+      t.msaMaskHt = msaLate::maskForLate(t);
+    }
     if (t.opm0LnGiven && !last) {
       lnAtt = scratch<T>("msaatt.ln", (size_t)t.S * t.n * t.Cm);
       layerNorm2<float, T>(t.msa, lnAtt, (size_t)t.S * t.n, t.Cm, B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
     }
   } else if (hoist.replay) {
     opm0::replay(t); stage("msa.opm");
-    lnAtt = t.opm0LnHave ? reinterpret_cast<T*>(t.opm0Ln) : nullptr;
+    if (k == 0 && t.msaLateActive && msaLate::k0Exact()) {
+      t.S = t.msaLateS;
+      t.msaMaskHt = msaLate::maskForLate(t);
+      lnAtt = nullptr;
+    } else {
+      lnAtt = t.opm0LnHave ? reinterpret_cast<T*>(t.opm0Ln) : nullptr;
+    }
   }
   if (!hoist.replay && !updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
@@ -3864,12 +3989,19 @@ void msaBlock(Trunk& t, int k, bool last) {
   if (!updateFirst && !hoist.replay) {
     if (hoist.keep) opm0::begin(t);
     if constexpr (std::is_same_v<T, half>) if (checking) opm0::checkBefore(t, B + ".outerProductMean");
+    float* const origMask = t.msaMask;
+    if (t.msaLateActive && t.msaMaskHt && (k > 0 || !msaLate::k0Exact())) t.msaMask = t.msaMaskHt;
     outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
                         lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep || checking);
+    t.msaMask = origMask;
     if constexpr (std::is_same_v<T, half>) if (checking) opm0::checkAfter(t);
     if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt, B + ".outerProductMean");
     stage("msa.opm");
+    if (k == 0 && t.msaLateActive && msaLate::k0Exact()) {
+      t.S = t.msaLateS;
+      t.msaMaskHt = msaLate::maskForLate(t);
+    }
   }
   if (k == 0 && !updateFirst) opm0::count(t, hoist.replay ? (t.opm0Dcap > 0 ? 3 : 2) : (hoist.keep && t.opm0Have) ? 1 : 0);
   // Preserve the outer product's input and normalization path. In
@@ -5823,7 +5955,22 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   // Only the pair and single survive the stack. The next pass embeds a
   // fresh MSA, so the final block need only produce its pair update.
+  if (msaLate::usable(t) && (msaLate::ht() || msaLate::identity()) && !t.msaLateActive) {
+    const int preS = msaLate::identity() ? t.Sfull : std::min(t.Sfull, msaLate::targetS());
+    if (preS > 0 && (msaLate::identity() || t.Sfull > preS))
+      (void)scratch<float>("msalate.mask", (size_t)preS * t.n);
+  }
+  const int savedMsaS = t.S;
+  float* const savedMsaMask = t.msaMask;
+  t.msaMaskHt = nullptr;
+  if (t.msaLateActive && !msaLate::k0Exact()) {
+    t.S = t.msaLateS;
+    t.msaMaskHt = msaLate::maskForLate(t);
+  }
   for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k, k + 1 == msaBlocks);
+  t.S = savedMsaS;
+  t.msaMask = savedMsaMask;
+  t.msaMaskHt = nullptr;
   if (zIn && !zHost) WITH_PT(t.p16, pairAddK<PT, PT><<<blocks((zElems & 3) == 0 ? (zElems >> 2) : zElems), 256, 0, STREAM>>>(t.pair, reinterpret_cast<const PT*>(zIn), zElems));
   else if (zIn) WITH_PT(t.p16, {
     const size_t per = std::min(zElems, CHUNK);
