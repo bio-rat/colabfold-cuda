@@ -406,6 +406,7 @@ struct Trunk {
   int Smax = 0;
   int Sfull = 0;
   bool msaLateActive = false;
+  bool msaLateNormal = false;
   int msaLateS = 0, msaLateKeep = 0;
   float msaLateSqrtQ = 1.f;
   float* msaMaskHt = nullptr;
@@ -951,27 +952,38 @@ inline bool ht() { static const bool v = !(getenv("AF3_MSA_LATE_HT") && !atoi(ge
 inline bool identity() { static const bool v = getenv("AF3_MSA_LATE_IDENTITY") && atoi(getenv("AF3_MSA_LATE_IDENTITY")) != 0; return v; }
 inline bool k0Exact() { static const bool v = !(getenv("AF3_MSA_LATE_K0_EXACT") && !atoi(getenv("AF3_MSA_LATE_K0_EXACT"))); return v; }
 inline bool enabled() { return targetS() > 0 || identity(); }
-inline bool usable(const Trunk& t) {
-  return enabled() && !t.native && !t.mcOn && !sharded(t) && !M.flag("trunk.dialect.chaiMsaFeatures")
-         && !M.flag("trunk.dialect.groupedOuterProduct") && !M.flag("trunk.dialect.msaUpdateBeforeOuterProduct")
-         && !M.flag("trunk.dialect.msaFree");
+inline bool usable(const Trunk& t, bool normalRetry = true) {
+  if (!enabled() || t.native || t.mcOn || sharded(t) || M.flag("trunk.dialect.chaiMsaFeatures")
+      || M.flag("trunk.dialect.groupedOuterProduct") || M.flag("trunk.dialect.msaUpdateBeforeOuterProduct")
+      || M.flag("trunk.dialect.msaFree")) return false;
+  if (!identity() && (!lfmath::allowApprox2() || !normalRetry || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) return false;
+  return true;
 }
-inline bool wantPass(const Trunk& t, int pass) {
-  if (!usable(t) || pass < passStart()) return false;
+inline int computeKeep(const Trunk& t) {
+  const int paired = M.has("batch.pairedRows") ? (int)M.meta("batch.pairedRows") : 0;
+  int keep = std::max(keepPrefix(), std::max(1, paired));
+  if ((t.n & 3) != 0) keep = (keep + 3) & ~3;
+  return keep;
+}
+inline bool wantPass(const Trunk& t, int pass, bool normalRetry = true) {
+  if (!usable(t, normalRetry) || pass < passStart()) return false;
   if (identity()) return t.Sfull > 0;
-  return t.Sfull > targetS();
+  const int Slate = targetS();
+  if (t.Sfull <= Slate) return false;
+  // Fall back to full S if protected rows (query + pairedRows + prefix) leave no room to estimate the nonempty tail.
+  const int keep = computeKeep(t);
+  return keep < Slate;
 }
-inline void configure(Trunk& t, int pass) {
-  t.msaLateActive = wantPass(t, pass);
+inline void configure(Trunk& t, int pass, bool normalRetry = true) {
+  t.msaLateNormal = normalRetry;
+  t.msaLateActive = wantPass(t, pass, normalRetry);
   if (!t.msaLateActive) {
     t.msaLateS = t.Sfull; t.msaLateKeep = t.Sfull; t.msaLateSqrtQ = 1.f;
     return;
   }
   const int Sfull = t.Sfull;
-  const int Slate = identity() ? Sfull : std::min(Sfull, targetS());
-  const int paired = M.has("batch.pairedRows") ? (int)M.meta("batch.pairedRows") : 0;
-  int keep = std::min(Slate, std::max(keepPrefix(), paired));
-  if ((t.n & 3) != 0 && keep < Slate) keep = std::min(Slate, (keep + 3) & ~3);
+  const int Slate = identity() ? Sfull : targetS();
+  const int keep = identity() ? std::min(Sfull, computeKeep(t)) : computeKeep(t);
   t.msaLateS = Slate;
   t.msaLateKeep = keep;
   if (ht() && Slate < Sfull && keep < Slate) {
@@ -981,20 +993,36 @@ inline void configure(Trunk& t, int pass) {
     t.msaLateSqrtQ = 1.f;
   }
 }
-inline std::vector<int> permuteIndices(int Sfull, int Slate, int keep, int pass) {
+inline uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+inline uint64_t drawUniform(uint64_t seed, int pass, uint64_t N) {
+  if (N <= 1) return 0;
+  uint64_t state = seed ^ ((uint64_t)(pass + 1) * 0x9e3779b97f4a7c15ull) ^ 0x517cc1b727220a95ull;
+  const uint64_t limit = UINT64_MAX - (UINT64_MAX % N);
+  for (;;) {
+    state += 0x9e3779b97f4a7c15ull;
+    const uint64_t r = splitmix64(state);
+    if (r < limit) return r % N;
+  }
+}
+// Exact equal-inclusion systematic sampling over the tail [keep .. Sfull-1]:
+// For uniform u in [0, N), idx(j) = keep + floor((j * N + u) / M) gives every tail row
+// exact inclusion probability pi = M / N (and zero duplicates, strictly increasing).
+inline std::vector<int> permuteIndices(int Sfull, int Slate, int keep, uint64_t seed, int pass) {
   std::vector<int> perm;
   perm.reserve(Sfull);
   for (int i = 0; i < keep; ++i) perm.push_back(i);
   const int Msub = Slate - keep;
   const int Nrem = Sfull - keep;
-  if (Msub > 0 && Nrem > 0) {
+  if (Msub > 0 && Msub < Nrem) {
     std::vector<uint8_t> picked(Sfull, 0);
-    const int rot = std::max(0, pass - passStart());
+    const uint64_t u = drawUniform(seed, pass, (uint64_t)Nrem);
     for (int j = 0; j < Msub; ++j) {
-      const int lo = keep + (int)(((long long)j * Nrem) / Msub);
-      const int hi = keep + (int)(((long long)(j + 1) * Nrem) / Msub);
-      const int len = std::max(1, hi - lo);
-      const int idx = lo + (rot % len);
+      const int idx = keep + (int)(((uint64_t)j * (uint64_t)Nrem + u) / (uint64_t)Msub);
       perm.push_back(idx);
       picked[idx] = 1;
     }
@@ -1021,7 +1049,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   const std::vector<int>* useChosen = &chosen;
   const std::vector<int>* useSlotSrc = slotSrc;
   if (t.msaLateActive && (t.msaLateS < t.Sfull || msaLate::identity())) {
-    const std::vector<int> perm = msaLate::permuteIndices(t.Sfull, t.msaLateS, t.msaLateKeep, t.pass);
+    const std::vector<int> perm = msaLate::permuteIndices(t.Sfull, t.msaLateS, t.msaLateKeep, t.drawSeed, t.pass);
     chosenPerm.resize(t.Sfull);
     for (int k = 0; k < t.Sfull; ++k) chosenPerm[k] = chosen[perm[k]];
     useChosen = &chosenPerm;
@@ -1111,7 +1139,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
 // rows for ever.
 inline void drawMsa(Trunk& t) {
   if (!t.drawn) {
-    if (msaLate::usable(t) && (t.msaLateActive || t.pass == 0)) {
+    if (msaLate::usable(t, t.msaLateNormal) && (t.msaLateActive || t.pass == 0)) {
       std::vector<int> first(t.Sfull);
       for (int k = 0; k < t.Sfull; ++k) first[k] = k;
       fillMsaRows(t, first);
@@ -5955,9 +5983,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   // Only the pair and single survive the stack. The next pass embeds a
   // fresh MSA, so the final block need only produce its pair update.
-  if (msaLate::usable(t) && (msaLate::ht() || msaLate::identity()) && !t.msaLateActive) {
-    const int preS = msaLate::identity() ? t.Sfull : std::min(t.Sfull, msaLate::targetS());
-    if (preS > 0 && (msaLate::identity() || t.Sfull > preS))
+  if (msaLate::usable(t, t.msaLateNormal) && (msaLate::ht() || msaLate::identity()) && !t.msaLateActive) {
+    const int preS = msaLate::identity() ? t.Sfull : msaLate::targetS();
+    if (preS > 0 && (msaLate::identity() || (t.Sfull > preS && msaLate::computeKeep(t) < preS)))
       (void)scratch<float>("msalate.mask", (size_t)preS * t.n);
   }
   const int savedMsaS = t.S;
