@@ -6277,7 +6277,10 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
   const int kRowsC = subsetsC * keys;
 
   const float* stockQ2km = M.f("batch.queriesToKeys.mask");
-  const bool paddedKeys = (stockQ2km[0] == 0.f);
+  const bool paddedKeys = M.has("trunk.dialect.paddedAtomKeys")
+                              ? M.flag("trunk.dialect.paddedAtomKeys")
+                              : (stockQ2km[0] == 0.f);
+  const bool qblockKeys = M.flag("trunk.dialect.qblockAtomKeys");
 
   std::vector<int> h_t2qI(qRowsC, 0), h_q2tI(atoms, 0), h_q2tBcastI(atoms, 0), h_tqI(qRowsC, 0), h_tkI(kRowsC, 0);
   std::vector<float> h_t2qM(qRowsC, 0.f), h_q2tM(atoms, 0.f), h_q2tBcastM(atoms, 0.f), h_tqM(qRowsC, 0.f), h_tkM(kRowsC, 0.f);
@@ -6312,7 +6315,8 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
       }
     }
   }
-  const int lastStart = std::max(0, atomCountC - keys);
+  const int edge = qblockKeys ? ((atomCountC + queries - 1) / queries) * queries : atomCountC;
+  const int lastStart = std::max(0, edge - (qblockKeys ? 128 : keys));
   for (int s = 0; s < subsetsC; ++s) {
     const double startD = paddedKeys ? (double)(s * queries + (queries >> 1) - (keys >> 1))
                                      : std::min(std::max(s * queries - (keys - queries) / 2.0, 0.0), (double)lastStart);
@@ -6417,8 +6421,8 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
   ap.ready = true;
   f.atoma = std::move(ap);
   if (atom_toma::traceOn()) {
-    fprintf(stderr, "[ATOM_TOMA] n=%d fullReal=%d -> coarseReal=%d (subsets %d -> %d, mergedToks=%d, sigma=%.1f id=%d padded=%d)\n",
-            n, fullRealCount, atomCountC, shFull.subsets, subsetsC, mergedToks, atom_toma::sigma(), (int)idMode, (int)paddedKeys);
+    fprintf(stderr, "[ATOM_TOMA] n=%d fullReal=%d -> coarseReal=%d (subsets %d -> %d, mergedToks=%d, sigma=%.1f id=%d padded=%d qblock=%d)\n",
+            n, fullRealCount, atomCountC, shFull.subsets, subsetsC, mergedToks, atom_toma::sigma(), (int)idMode, (int)paddedKeys, (int)qblockKeys);
   }
 }
 
