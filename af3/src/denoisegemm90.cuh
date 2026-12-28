@@ -11,6 +11,7 @@
 // Shared by af3/src/diffusion.cuh and ef2/src/diffusion.cuh. AF3_DGEMM90=0 disables; AF3_DGEMM90_MASK
 // bitmask (1=fp8Out, 2=fp8Down, 4=f16Qkv, 8=f16Out, default 15) selects individual stages.
 #pragma once
+#include "toma_short90.cuh"
 
 namespace dgemm90 {
 
@@ -2734,6 +2735,21 @@ inline bool dgHaccShortN96Eligible(int M, int N = 0) {
 inline bool dgHaccShortN96On(int M, int N = 0) {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (!dgHaccShortN96Eligible(M, N)) return false;
+  fl90::PV_HACC_USED = true;
+  return true;
+#else
+  (void)M; (void)N;
+  return false;
+#endif
+}
+inline bool dgHaccShort512On(int M, int N) {
+#if defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  static const bool on = !(getenv("AF3_DG_HACC") && !atoi(getenv("AF3_DG_HACC")));
+  static const bool shortOut = !(getenv("AF3_DG_HACC_SHORT") && !atoi(getenv("AF3_DG_HACC_SHORT")));
+  static const bool short512 = getenv("AF3_SHORT_HACC") && atoi(getenv("AF3_SHORT_HACC")) != 0;
+  if (!(on && shortOut && short512 && (N == 768 || N == 3072) && M <= 528 && hopperKernels() && lfmath::allowApprox2() &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD))
+    return false;
   fl90::PV_HACC_USED = true;
   return true;
 #else
@@ -8589,6 +8605,10 @@ inline int zy8N96(int M) {
   return 0;
 }
 inline void runFp8OutZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, int liveM = -1) {
+  if (toma_short90::short132On() && M >= ZY_LO && M <= 528 && smCount() >= 132) {
+    toma_short90::launchFp8OutDown64x48(x8, w8Perm32, out, M, 768, alpha, pdlNow(), STREAM);
+    return;
+  }
   static const bool out8N64 = !(getenv("AF3_OUT8_N64") && !atoi(getenv("AF3_OUT8_N64")));
   if (const int n96 = zy8N96(M)) {
     // (seven stages for six K chunks: the seventh is never filled, but at 143,488 B of shared memory the call is ~0.3 us shorter
@@ -8614,6 +8634,10 @@ inline bool useFp8DownZy(int M, int K, int N, const half* out) {
   return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct8(M) || useZy261(M) || useZy1wLong8(M)) && zy522On();
 }
 inline void runFp8DownZy(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, int liveM = -1) {
+  if (toma_short90::short132On() && M >= ZY_LO && M <= 528 && smCount() >= 132) {
+    toma_short90::launchFp8OutDown64x48(x8, w8Perm32, out, M, 1536, alpha, pdlNow(), STREAM);
+    return;
+  }
   if (const int n96 = zy8N96(M)) {
     // (six stages = half of the twelve K chunks in flight: stages 4 | 6 | 7 | 8 | 11 = 196.3 | 189.9 | 190.3 | 192.3 | 194.8 ms)
     if (n96 == 1) launchFp8ZeroYTile<1, 96, 6, 1536>(x8, w8Perm32, out, M, 768, 1536, alpha, liveM);
@@ -9046,6 +9070,12 @@ inline bool useF16OutZy(int M, int K, int N, const half* out) {
   return (stageMask() & 8) && K == 768 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct16(M) || useZy261(M) || useZy192(M) || useZy1wLong(M)) && zy522On();
 }
 inline void runF16OutZy(const half* x, const half* wPerm32, half* out, int M, int liveM = -1) {
+  if (toma_short90::short132On() && M >= ZY_LO && M <= 528 && smCount() >= 132) {
+    const bool hacc = dgHaccShort512On(M, 768);
+    toma_short90::launchF16OutDown64x48(x, wPerm32, out, M, 768, liveM, hacc,
+                                        hacc ? fl90::pvOvfPtr() : nullptr, pdlNow(), STREAM);
+    return;
+  }
   if (useZy64x96(M))      launchF16ZeroY1WgN96<8, 768>(x, wPerm32, out, M, 768, 768, liveM);
   else if (M <= 1408)     launchF16ZeroY1Wg<8, 768>(x, wPerm32, out, M, 768, 768);
   else if (use522Ct16(M)) {
@@ -9063,6 +9093,12 @@ inline bool useF16DownZy(int M, int K, int N, const half* out) {
   return K == 1536 && N == 768 && (((uintptr_t)out & 15) == 0) && (use522Ct16(M) || useZy261(M) || useZy192(M) || useZy1wLongDown(M)) && zy522On();
 }
 inline void runF16DownZy(const half* x, const half* wPerm32, half* out, int M, int liveM = -1) {
+  if (toma_short90::short132On() && M >= ZY_LO && M <= 528 && smCount() >= 132) {
+    const bool hacc = dgHaccShort512On(M, 768);
+    toma_short90::launchF16OutDown64x48(x, wPerm32, out, M, 1536, liveM, hacc,
+                                        hacc ? fl90::pvOvfPtr() : nullptr, pdlNow(), STREAM);
+    return;
+  }
   if (useZy64x96(M))      launchF16ZeroY1WgN96<8, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
   else if (M <= 1408)     launchF16ZeroY1Wg<8, 1536>(x, wPerm32, out, M, 768, 1536);
   else if (use522Ct16(M)) {

@@ -4980,13 +4980,25 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 if (g8) { g8Blk = g8; g8MustRun = true; }
               }
             } else
-            if (q8Tile == 3)      dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
+            if (toma_short90::short132On() && grows >= 240u && grows <= 512u && q8sms >= 132 && q8TileEnv < 0)
+              toma_short90::launchFp8Qkv64x192(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, w8.a, pdlNow(), STREAM);
+            else if (q8Tile == 3) dgemm90::launchFp8ZeroYTileBlk<2, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
             else if (q8Tile == 1) dgemm90::launchFp8ZeroYTileBlk<2, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
             else if (q8Tile == 2) dgemm90::launchFp8ZeroYTileBlk<3, 192, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
             else                  dgemm90::launchFp8ZeroYTileBlk<3, 256, 4, 768>(x8, w8.w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C, w8.a, Wd, 0, liveRows);
             qDone = qkvEarly = true;
           }
           if (x8Mixed && !qDone) { fprintf(stderr, "diffusion: block %d wrote a mixed e4m3 row and no e4m3 projection read it\n", b); lfExit(1); }
+          if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
+              (dgemm90::stageMask() & 4) && toma_short90::short132On() && dgemm90::smCount() >= 132 &&
+              C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
+              grows >= 240u && grows <= 512u && dgemm90::perm32On()) {
+            const half* wkm = dgemm90::kMajorPerm32(Wh(wq), C, 4 * Wd, wRnd(1));
+            const bool hacc = dgemm90::dgHaccShort512On((int)grows, 4 * Wd);
+            toma_short90::launchF16Qkv64x192(at(x, C), wkm, at(qkvg, 4 * Wd), (int)grows, liveRows, hacc,
+                                             hacc ? fl90::pvOvfPtr() : nullptr, pdlNow(), STREAM);
+            qDone = qkvEarly = true;
+          }
           if (!qDone && !getenv("AF3_QKV_HAND") && qkv256 && hopperKernels() && dgemm90::useBm128() &&
               (dgemm90::stageMask() & 4) &&
               C == 768 && Wd == 768 && (((uintptr_t)at(qkvg, 4 * Wd) & 15) == 0) &&
