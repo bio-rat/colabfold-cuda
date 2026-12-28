@@ -1448,6 +1448,11 @@ recycleEmbedK(zs::T* pair, const float* __restrict__ left, const float* __restri
 }
 }   // namespace emb572
 
+namespace opm0 {
+inline bool usable(const Trunk& t);
+template <class T> inline uint32_t sig(const Trunk& t);
+}
+
 // The embedder up to and including the template term. `onSeam` sees the pair after each.
 template <class T>
 void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
@@ -1639,7 +1644,10 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   float* fromTarget = scratch<float>("emb.fromTarget", (size_t)n * t.Cm);
   linear<float, float>(t.targetFeat, fromTarget, n, t.F, t.Cm, E + "extraMsaTargetFeat");
-  const bool embedLate = t.msaLateActive && (!msaLate::k0Exact() || (t.opm0Have && t.opm0Dcap > 0 && t.opm0Rel == SCRATCH_RELEASES && t.opm0Gpu));
+  static const bool opm0Check = getenv("AF3_OPM0_CHECK") && atoi(getenv("AF3_OPM0_CHECK"));
+  const bool embedLate = t.msaLateActive && (!msaLate::k0Exact() || (
+      !opm0Check && t.opm0Have && t.opm0Dcap > 0 && t.opm0Rel == SCRATCH_RELEASES && t.opm0Gpu
+      && (!t.drawn || t.opm0Elig > 0) && opm0::usable(t) && t.opm0Sig == opm0::sig<T>(t)));
   const int embedS = embedLate ? t.msaLateS : t.S;
   size_t rows = (size_t)embedS * n;
   int msaWidth = (int)(lenW(E + "msaActivations") / t.Cm);
