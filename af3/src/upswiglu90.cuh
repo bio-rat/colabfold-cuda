@@ -4335,11 +4335,19 @@ inline int up256FillMin(int sms) {
   static const int env = getenv("AF3_UP_FILL") ? atoi(getenv("AF3_UP_FILL")) : -1;
   return env >= 0 ? env : (lfmath::allowApprox2() ? 0 : (sms * 2) / 3);
 }
-inline bool use256F16(int T, int Hd, const void* out) {
+inline bool short132UpF16On(int T, int K, int Hd, int sms) {
+  static const bool fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
+  static const bool upHaccEnv = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  static const bool up192 = !(getenv("AF3_UP192") && !atoi(getenv("AF3_UP192")));
+  const bool upHacc = upHaccEnv && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return toma_short90::short132On() && sms >= 132 && K == 768 && Hd == 1536 &&
+         T >= 240 && T <= 512 && lfmath::allowApprox2() && fast16 && upHacc && up192;
+}
+inline bool use256F16(int T, int Hd, const void* out, int K = 768) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const bool shortOk = toma_short90::short132On() && sms >= 132 && Hd == 1536 && T >= 240 && T <= 512 && lfmath::allowApprox2();
+  const bool shortOk = short132UpF16On(T, K, Hd, sms);
   return perm32On() && use2Wg && use256 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
          (shortOk || (T > 448 && ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms)));
 }
@@ -4943,7 +4951,7 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
     if (perm32) {
       static const int upPreW = getenv("AF3_UP_PREW") ? atoi(getenv("AF3_UP_PREW")) : 1;
       static const bool up192 = !(getenv("AF3_UP192") && !atoi(getenv("AF3_UP192")));
-      if (upHacc && up192 && KFIX == 768 && Hd == 1536 && T >= 240 && T <= 512 && sms >= 132 && toma_short90::short132On()) {
+      if (short132UpF16On(T, KFIX, Hd, sms)) {
         toma_short90::launchUpSwigluF16_64x192(x, w, out, T, pdlNow(), STREAM);
         return;
       }
@@ -5008,7 +5016,7 @@ inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const bool shortOk = toma_short90::short132On() && sms >= 132 && Hd == 1536 && T >= 240 && T <= 512 && lfmath::allowApprox2() && perm32;
+  const bool shortOk = perm32 && short132UpF16On(T, K, Hd, sms);
   if (use2Wg && use256 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
       (shortOk || (T > 448 && ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms)))) {
     if (K == 768) launch2Wg256F16<4, 768>(x, w, out, T, K, Hd, perm32);

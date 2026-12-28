@@ -1,8 +1,8 @@
 #pragma once
-// toma_short90.cuh - 100%-SM-occupancy Hopper (sm_90a) 1-wave kernels for short M <= 528 (ToMA 2:1 @ L=200, 4:1 @ L=200/400).
-// Pure first-principles occupancy fix:
-//   - Out (768x768) & Down (1536x768): transposed 64W x 48M (12x11 = 132 CTAs = 100% H100 SM fill) and 64W x 24M (M<=264).
-//   - QKVG (768->3072) & UpSwiGLU (768->1536): 1-WG 64M x 192N (8x16 = 128 CTAs = 97% H100 SM fill).
+// toma_short90.cuh - One-wave Hopper (sm_90a) kernels for short M <= 528 (ToMA 2:1 @ L=200, 4:1 @ L=200/400).
+// One-wave tile shapes:
+//   - Out (768x768) & Down (1536x768): transposed 64W x 48M (up to 12x11 = 132 CTAs, 72-132 CTAs one wave) and 64W x 24M (M<=264).
+//   - QKVG (768->3072) & UpSwiGLU (768->1536): 1-WG 64M x 192N (up to 8x16 = 128 CTAs, 64-128 CTAs one wave).
 // Reuses existing kMajorPerm32 and packUpW8(mode=3) / packUpW16(perm32=true) weights with ZERO extra weight packing.
 // Zero spills (STACK:0 LOCAL:0 LDL=0 STL=0), zero QGMMA in FP16 paths, PDL-enabled with PRE_W weight pre-staging.
 
@@ -43,18 +43,33 @@ using EncodeTiledFn = CUresult (*)(
     CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 
 inline EncodeTiledFn getEncoder() {
-  static EncodeTiledFn fn = nullptr;
-  if (!fn) {
+  static thread_local EncodeTiledFn fnTls = nullptr;
+  if (!fnTls) {
     void* p = nullptr;
-#if CUDART_VERSION >= 12000
+#if CUDART_VERSION >= 12050
+    cudaDriverEntryPointQueryResult st{};
+    TS_CK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &st));
+    if (!p || st != cudaDriverEntryPointSuccess) {
+      fprintf(stderr, "toma_short90: cuTensorMapEncodeTiled not found (status=%d)\n", (int)st);
+      std::abort();
+    }
+#elif CUDART_VERSION >= 12000
     cudaDriverEntryPointQueryResult st{};
     TS_CK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &st));
+    if (!p || st != cudaDriverEntryPointSuccess) {
+      fprintf(stderr, "toma_short90: cuTensorMapEncodeTiled not found (status=%d)\n", (int)st);
+      std::abort();
+    }
 #else
     TS_CK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault));
+    if (!p) {
+      fprintf(stderr, "toma_short90: cuTensorMapEncodeTiled not found\n");
+      std::abort();
+    }
 #endif
-    fn = reinterpret_cast<EncodeTiledFn>(p);
+    fnTls = reinterpret_cast<EncodeTiledFn>(p);
   }
-  return fn;
+  return fnTls;
 }
 
 inline void makeMap2D(CUtensorMap* m, CUtensorMapDataType dt, const void* ptr,
