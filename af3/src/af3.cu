@@ -23,6 +23,7 @@ namespace lf { namespace standalone { inline std::atomic<bool> FEATURISED{false}
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
 #include "trunk.cuh"
 #include "atom.cuh"
+#include "swi768_impl.cuh"
 #include "diffusion.cuh"
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
@@ -472,6 +473,7 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
+  swi768::warmupOnce();
   // cuBLAS's first GEMM costs ~70 ms (its library loads lazily) and each new kernel family a few
   // more: a thread pays that with a few small GEMMs of the kinds a fold runs, while this one puts
   // the weights on the device
@@ -1928,7 +1930,7 @@ static int foldMain(int argc, char** argv) {
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      df.destroyGraphs();
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -2710,7 +2712,7 @@ static int foldMain(int argc, char** argv) {
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    df.destroyGraphs();
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an

@@ -7,6 +7,7 @@
 #include "sharded.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
+#include "swi768.h"
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -4661,6 +4662,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : 1;
   const int diffY8Fmt8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Cfg8 : 0;
   const int diffY8Fmt16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Env : 0;
+  if constexpr (std::is_same_v<T, half>) {
+    static LF_TLS bool swiForgetHooked = false;
+    if (!swiForgetHooked) { FORGET_HOOKS.push_back([] { swi768::forget(); }); swiForgetHooked = true; }
+  }
+  const bool swiElig = std::is_same_v<T, half> && swi768::enabled() && !tok && !noResidual && !ADA_RAW &&
+                       tc.nblocks == 24 && C == 768 && I == 1536 && krows >= 64 && !anyUp;
+  const swi768::ActiveCtx& swiCtx = swi768::ctx();
+  const bool swiCal = swiElig && swiCtx.stepMode == swi768::STEP_CALIBRATE;
+  const bool swiNar = swiElig && swiCtx.stepMode == swi768::STEP_NARROW && swi768::currentGenId() > 0 && swiCtx.narrowMask != 0u;
+  if (swiNar && swiCtx.checkGenNow) swi768::checkGenId(swiCtx.expectedGen, STREAM);
   static LF_TLS const unsigned long long* dtOffPtr = nullptr;
   if (!dtOffPtr) { void* p = nullptr; CK(cudaGetSymbolAddress(&p, LF_DT_OFF)); dtOffPtr = (const unsigned long long*)p; }
   static const bool fuseZyRes = !(getenv("AF3_FUSE_ZY_RES") && !atoi(getenv("AF3_FUSE_ZY_RES")));
@@ -5488,7 +5499,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (ADALN_Y8) { fprintf(stderr, "AF3_DIFF_Y8: gatedAddAdaLn (up8) did not consume ADALN_Y8\n"); lfExit(1); }
         }
         ADALN_E8 = 0.f;
-        if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
+        const bool swiBlkNar = swiNar && ((swiCtx.narrowMask >> b) & 1u);
+        if (swiBlkNar && swiCtx.isFp8) {
+          if (swiCtx.useUp64)
+            swi768::launchUpE8_64x192(b, tn8, reinterpret_cast<uint8_t*>(gated), (int)krows, x8ScU, downScale, pdlNow(), STREAM);
+          else
+            upsw90::run(tn8, swi768::w1E8(b), reinterpret_cast<uint8_t*>(gated), (int)krows, C, 768,
+                        1.f / (x8ScU * swi768::w1Scale(b)), downScale, true, swiCtx.pm768);
+          upSw90Done = true;
+        } else if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
           const int dropU = (pm == 3) ? tri90::w8DropUp((int)krows) : 0;
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, dropU, -1, b);
@@ -5558,6 +5577,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, (pm == 3) ? tri90::w8DropUp((int)krows) : 0);
           upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm);
           up8 = upSw90Done = true;
+        } else if (swiNar && ((swiCtx.narrowMask >> b) & 1u) && !swiCtx.isFp8) {
+          if (swiCtx.useUp64)
+            swi768::launchUpF16_64x192(b, at(tn, C), at(gated, 768), (int)grows, pdlNow(), STREAM);
+          else
+            upsw90::runF16(at(tn, C), swi768::w1F16(b), at(gated, 768), (int)grows, C, 768, swiCtx.f16Perm32);
+          upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
                    upsw90::useF16((int)grows, C, I)) {
@@ -5581,6 +5606,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             swiglu<T>(wide, gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
+          if (swiCal) swi768::sampleBlock(b, (int)krows, gated, true, downScale, Wh(w1), Wh(B + ".ffwTransition2"), STREAM);
+          if (swiNar && ((swiCtx.narrowMask >> b) & 1u) && swiCtx.isFp8) {
+            const bool allowH8 = tri90::diffHacc8Active((int)krows) && ((int)grows > 4096);
+            if (allowH8) fl90::PV_HACC_USED = true;
+            if (!swiCtx.w2UsePerm32 ||
+                !swi768::launchDownFp8Bias(b, reinterpret_cast<const uint8_t*>(gated), proj, (int)grows, (int)krows,
+                                           1.f / downScale, allowH8, fl90::pvOvfPtr(), pdlNow(), STREAM)) {
+              fprintf(stderr, "AF3_SWI768: launchDownFp8Bias unsupported shape grows=%zu\n", grows);
+              lfExit(1);
+            }
+            down8 = true;
+          } else {
           const half* w2 = Wh(B + ".ffwTransition2");
           if (dgemm90::useFp8DownZy((int)grows, I, C, proj)) {
             static std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> packed8P32;
@@ -5649,12 +5686,39 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
           }
           down8 = true;
+          }
         }
       }
       prevFused = false;
       if (!down8) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
+        if (swiCal) {
+          if constexpr (std::is_same_v<T, half>)
+            swi768::sampleBlock(b, (int)krows, at(gated, I), false, 1.f, Wh(w1), Wh(B + ".ffwTransition2"), STREAM);
+        }
         bool dDone = false;
+        if (swiNar && ((swiCtx.narrowMask >> b) & 1u) && !swiCtx.isFp8) {
+          if constexpr (std::is_same_v<T, half>) {
+            const int liveM = (!tok && mg::WORLD == 1) ? (int)rows : (int)grows;
+            const bool allowH = ((int)grows <= 1024) ? dgemm90::dgHaccShortN96On((int)grows, 768)
+                                                     : dgemm90::dgHaccOn((int)grows, 768);
+            const bool canFuse = fuseZyRes && !fp8TriHopper() && b + 1 < tc.nblocks && DT_ACT_F16 && DT_ACT_BF16 &&
+                                 !tok && !noResidual && !ADA_RAW && C == 768 && krows == 5 * n && (ldr & 7) == 0 && (ldn & 7) == 0 &&
+                                 (((uintptr_t)DT_ACT_BF16 | (uintptr_t)at(z + C, ldr) | (uintptr_t)at(x, C)) & 15u) == 0;
+            swi768::FuseResArg fr{ reinterpret_cast<half*>(DT_ACT_BF16), at(z + C, ldr), dtOffPtr, aPropFuse, (int)ldr, n };
+            if (swiCtx.w2UsePerm32 &&
+                swi768::launchDownF16Bias(b, at(gated, 768), at(proj, C), (int)grows, liveM, allowH,
+                                          canFuse, canFuse ? &fr : nullptr, fl90::pvOvfPtr(), pdlNow(), STREAM, prevResFused)) {
+              dDone = true;
+            } else {
+              CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)grows, 768, &one, swi768::w2F16(b), CUDA_R_16F, C,
+                              at(gated, 768), CUDA_R_16F, 768, &zero, at(proj, C), CUDA_R_16F, C,
+                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+              swi768::addDb2Half(b, at(proj, C), (int)krows, pdlNow(), STREAM);
+              dDone = true;
+            }
+          }
+        }
         if constexpr (std::is_same_v<T, half>) {
           static const bool downOn = getenv("AF3_CTLN") && atoi(getenv("AF3_CTLN")) >= 2;   // (the down projection too: 48-row tiles stream 590 KB of weights a CTA - L2-bound, slower)
           if (downOn && attLnDone && ctln90::use(krows, I)) {      // this block's transition residual and the next block's first LN
@@ -5715,6 +5779,34 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
         if (!dDone) linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      }
+      if (swiCal && b == 23) {
+        if constexpr (std::is_same_v<T, half>) {
+          static const bool up8On = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+          static const bool dn8On = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+          static const bool fuOn  = !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
+          const bool isFp8 = up8On && dn8On && fuOn && (ldr % 4) == 0 && (ldn % 4) == 0 && upsw90::use((int)krows, C, 768);
+          auto& mCtx = swi768::ctx();
+          mCtx.isFp8 = isFp8;
+          if (isFp8) {
+            mCtx.useUp64 = hopperKernels() && (int)krows <= 1024 && (((uintptr_t)gated & 15u) == 0);
+            mCtx.pm768 = mCtx.useUp64 ? 3 : upsw90::packMode8((int)krows, C, 768, gated, true);
+            const int dropU = (mCtx.pm768 == 3) ? tri90::w8DropUp((int)krows) : 0;
+            const float topU = tri90::w8Top(dropU);
+            mCtx.w2UsePerm32 = hopperKernels() && (((uintptr_t)proj & 15u) == 0) && (((uintptr_t)gated & 15u) == 0);
+            const float topD = mCtx.w2UsePerm32 ? tri90::w8Top(tri90::w8DropOD((int)krows)) : 448.f;
+            swi768::fitAndPackAll24(true, mCtx.pm768, topU, topD, false, 0, 0, mCtx.w2UsePerm32, mCtx.stepNum, STREAM);
+          } else {
+            mCtx.pm768 = 0;
+            mCtx.useUp64 = hopperKernels() && (int)grows <= 1024 && (int)grows > 448 &&
+                           lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                           (((uintptr_t)gated & 15u) == 0);
+            mCtx.f16Perm32 = mCtx.useUp64 || (upsw90::useF16((int)grows, C, 768) && upsw90::use256F16((int)grows, 768, at(gated, 768)));
+            mCtx.w2UsePerm32 = hopperKernels() && (((uintptr_t)at(proj, C) & 15u) == 0) && (((uintptr_t)at(gated, 768) & 15u) == 0);
+            swi768::fitAndPackAll24(false, 0, 0.f, 0.f, mCtx.f16Perm32, wRnd(8), wRnd(4), mCtx.w2UsePerm32, mCtx.stepNum, STREAM);
+          }
+          packMark();
+        }
       }
     }
   }
@@ -6339,7 +6431,14 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   AtomTomaPlan atoma{};
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false;
+  cudaGraphExec_t graph = nullptr; std::vector<cudaGraphExec_t> extraGraphs;
+  const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false;
+  int graphSwiMode = 0; uint64_t graphSwiGen = 0; uint32_t graphSwiMask = 0;
+  inline void destroyGraphs() {
+    if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+    for (auto g : extraGraphs) if (g) CK(cudaGraphExecDestroy(g));
+    extraGraphs.clear();
+  }
   const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -8206,9 +8305,14 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
   const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
+  const int swiM = swi768::enabled() ? (int)swi768::ctx().stepMode : 0;
+  const uint64_t swiG = (swiM == (int)swi768::STEP_NARROW) ? swi768::ctx().expectedGen : 0ull;
+  const uint32_t swiMask = (swiM == (int)swi768::STEP_NARROW) ? swi768::ctx().narrowMask : 0u;
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
-  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin;
-  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
+  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin ||
+                         swiM != f.graphSwiMode || swiG != f.graphSwiGen || swiMask != f.graphSwiMask;
+  const bool firstCall = (f.calls++ == 0);
+  if (!GRAPHS || STAGES || swiM == (int)swi768::STEP_CALIBRATE || firstCall || (newShape && needGraph)) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
@@ -8221,6 +8325,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
     f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow; f.graphAtoma = atomaNow; f.graphQkWin = lfmath::DIFF_QKVG8_WIN;
+    f.graphSwiMode = swiM; f.graphSwiGen = swiG; f.graphSwiMask = swiMask;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
