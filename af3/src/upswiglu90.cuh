@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include "toma_short90.cuh"
 namespace tri90 {
 // (#1109 v4, claude + gemini + chatgpt + fable: FP16-accum 8-bit diffusion GEMMs with host power-of-two weight drop.
 //  AF3_DIFF_HACC8=0 turns off completely -> untouched F32 kernels and 448.f packs (byte-exact vs C286 across all 6 modes).
@@ -4302,8 +4303,10 @@ inline int packMode8(int T, int K, int Hd, const void* out8, bool allowPers = tr
   static const int smsP = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   // (the one-wave 128 x 192 form, mode 3's pack: where its tiles fit the SMs and the 2-WG form's do not - 200 tokens x 5)
   const bool ow128 = ow128On() && K == 768 && T > 448 && ((T + 127) / 128) * (Hd / 96) <= smsP && ((T + 127) / 128) * (Hd / 64) > smsP;
+  const bool ow64  = toma_short90::short132On() && ow128On() && K == 768 && Hd == 1536 && T >= 240 && T <= 512 && smsP >= 132;
   if (ctMode > 0 && UPSW_OPT && perm32On() && allowPers && K >= 128 && (K & 127) == 0 && Hd >= 96 && (Hd % 96) == 0 &&
-      (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : (T > 1536 || ow128 || ow256Takes(T, K, Hd, smsP) || ow192LowTakes(T, K, Hd, smsP)))) {
+      (((uintptr_t)out8 & 15) == 0) && (ctMode >= 2 ? T >= 960 : (T > 1536 || ow128 || ow64 || ow256Takes(T, K, Hd, smsP) || ow192LowTakes(T, K, Hd, smsP)))) {
+    if (ow64) return 3;
     if (ow256Takes(T, K, Hd, smsP)) return 3;
     if (ow192LowTakes(T, K, Hd, smsP)) return 3;   // (#821: the 192 x 192 one-wave form; launchCtE8 takes it when its tiles fit the SMs)
     if (up8WresTakes(T, K, Hd, smsP)) return 3;    // (#1047-Up: weight-resident strips on mode 3's pack)
@@ -4336,8 +4339,9 @@ inline bool use256F16(int T, int Hd, const void* out) {
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return perm32On() && use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
-         ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms);
+  const bool shortOk = toma_short90::short132On() && sms >= 132 && Hd == 1536 && T >= 240 && T <= 512 && lfmath::allowApprox2();
+  return perm32On() && use2Wg && use256 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
+         (shortOk || (T > 448 && ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms)));
 }
 
 inline bool use(int T, int K, int Hd) {
@@ -4529,6 +4533,10 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
       if (pdl8) pdlLaunch(upSwigluE8ZeroYPersistK<0>, dim3((unsigned)sms), dim3(512), smem, p);
       else upSwigluE8ZeroYPersistK<0><<<(unsigned)sms, 512, smem, STREAM>>>(p);
     }
+    return;
+  }
+  if (K == 768 && Hd == 1536 && T >= 240 && T <= 512 && sms >= 132 && toma_short90::short132On()) {
+    toma_short90::launchUpSwigluE8_64x192(x8, w8, out8, T, scIn, scOut, pdl8 && pdlNow(), STREAM);
     return;
   }
   if (K == 768 && ow128On() && ((T + 127) / 128) * p.nTiles <= sms) {      // (one tile an SM: more, smaller tiles than 192 rows gives)
@@ -4935,6 +4943,10 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
     if (perm32) {
       static const int upPreW = getenv("AF3_UP_PREW") ? atoi(getenv("AF3_UP_PREW")) : 1;
       static const bool up192 = !(getenv("AF3_UP192") && !atoi(getenv("AF3_UP192")));
+      if (upHacc && up192 && KFIX == 768 && Hd == 1536 && T >= 240 && T <= 512 && sms >= 132 && toma_short90::short132On()) {
+        toma_short90::launchUpSwigluF16_64x192(x, w, out, T, pdlNow(), STREAM);
+        return;
+      }
       if (upHacc && up192 && (Hd % 96) == 0 && p.mTiles * (Hd / 96) <= sms && p.mTiles * (Hd / 96) > p.numTiles) {
         constexpr int smem192 = ST * (BM * BK * 2 + 192 * BK * 2) + 128;
         PParams p192 = p;
@@ -4996,8 +5008,9 @@ inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd
   static const bool use2Wg = !(getenv("AF3_UPSW_2WG") && !atoi(getenv("AF3_UPSW_2WG")));
   static const bool use256 = !(getenv("AF3_UPSW_N256") && !atoi(getenv("AF3_UPSW_N256")));
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  if (use2Wg && use256 && T > 448 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
-      ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms)) {
+  const bool shortOk = toma_short90::short132On() && sms >= 132 && Hd == 1536 && T >= 240 && T <= 512 && lfmath::allowApprox2() && perm32;
+  if (use2Wg && use256 && (Hd & 127) == 0 && (((uintptr_t)out & 15) == 0) &&
+      (shortOk || (T > 448 && ((T + 127) / 128) * (Hd / 128) >= up256FillMin(sms)))) {
     if (K == 768) launch2Wg256F16<4, 768>(x, w, out, T, K, Hd, perm32);
     else          launch2Wg256F16<4, 0>(x, w, out, T, K, Hd, perm32);
   }
