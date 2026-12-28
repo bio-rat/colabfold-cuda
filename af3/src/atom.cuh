@@ -17,7 +17,16 @@
 inline LF_TLS bool ADA_RAW = false;
 inline void setAdaMode(bool chai) { ADA_RAW = chai; }
 struct Gather { const int* idx; const float* mask; int count; };
+struct AtomShape { int tokens, dense, subsets, queries, keys; };
+#include "atom_toma.cuh"
 inline Gather gatherOf(const std::string& name) {
+  if (ATOM_TOMA_OVR) {
+    if (name == "batch.tokenAtomsToQueries") return ATOM_TOMA_OVR->t2q;
+    if (name == "batch.queriesToTokenAtoms") return ATOM_TOMA_OVR->q2t;
+    if (name == "batch.queriesToKeys")       return ATOM_TOMA_OVR->q2k;
+    if (name == "batch.tokensToQueries")     return ATOM_TOMA_OVR->tq;
+    if (name == "batch.tokensToKeys")        return ATOM_TOMA_OVR->tk;
+  }
   return { Idev(name + ".indices"), Fdev(name + ".mask"), (int)M.len(name + ".indices") };
 }
 // Diffusion samples in flight through the denoiser's per-step path: every per-sample tensor is
@@ -206,8 +215,8 @@ __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b,
   }
 }
 
-struct AtomShape { int tokens, dense, subsets, queries, keys; };
 inline AtomShape atomShape() {
+  if (ATOM_TOMA_OVR) return ATOM_TOMA_OVR->sh;
   return { (int)M.meta("batch.shape.tokens"), (int)M.meta("batch.shape.dense"), (int)M.meta("batch.shape.subsets"),
            (int)M.meta("batch.shape.queries"), (int)M.meta("batch.shape.keys") };
 }
@@ -1251,7 +1260,8 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8Dec16K(const __gri
 //           where the tensor map ends, so the copy engine zero-fills it as the old kernel's masked copies did.
 struct Plan { bool ok; int kBase, kLo, kHi, rows; };
 inline Plan plan(int subsets, int keys, int queries, size_t q1) {
-  const int* q2k = M.i("batch.queriesToKeys.indices"); const float* q2km = M.f("batch.queriesToKeys.mask");
+  const int* q2k = ATOM_TOMA_OVR ? ATOM_TOMA_OVR->h_q2kIdx : M.i("batch.queriesToKeys.indices");
+  const float* q2km = ATOM_TOMA_OVR ? ATOM_TOMA_OVR->h_q2kMask : M.f("batch.queriesToKeys.mask");
   const size_t n = (size_t)subsets * keys;
   long rows = 0, c0 = 0; bool any = false, allLive = true;
   for (size_t i = 0; i < n; ++i) {
@@ -3124,10 +3134,11 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
     fprintf(stderr, "atom gathers %d/%d against %zu/%zu rows\n", t2q.count, q2k.count, qRows, kRows); lfExit(1);
   }
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
+  const float* refMaskDev = ATOM_TOMA_OVR ? ATOM_TOMA_OVR->d_refMask : Fdev("batch.refMask");
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
   convert(t2q, cond, o.qCond, C);
   o.qMask = scratch<float>(E + ".qMask", qRows);
-  convert(t2q, Fdev("batch.refMask"), o.qMask, 1);
+  convert(t2q, refMaskDev, o.qMask, 1);
   o.qStart = o.qCond;
   const bool chai = M.flag("trunk.dialect.chaiAtomStack");
   // (chai separates them in the target_feat encoder too, which has no trunk term: there its conditioning is
@@ -3192,7 +3203,7 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   intToFloatK<<<blocks(M.len("batch.refSpaceUid")), 256, 0, STREAM>>>(Idev("batch.refSpaceUid"), uidF, M.len("batch.refSpaceUid"));
   convert(t2q, uidF, qUid, 1);
   // (stock AF3: the keys' uid gathered with queries_to_keys from the TOKEN layout - dialect.js keysUidFromQueriesLayout off)
-  if (!M.flag("trunk.dialect.keysUidFromQueriesLayout"))
+  if (!M.flag("trunk.dialect.keysUidFromQueriesLayout") && (!ATOM_TOMA_OVR || ATOM_TOMA_OVR->idMode))
     convertClampK<<<blocks(q2k.count), 256, 0, STREAM>>>(q2k.idx, q2k.mask, uidF, M.len("batch.refSpaceUid"), kUid, q2k.count);
   else convert(q2k, qUid, kUid, 1);
   size_t pairRows = qRows * sh.keys;
@@ -3455,6 +3466,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   }
   o.skip = didSkipAct32 ? nullptr : act;
   o.skip16 = (didAct16 && wantSkip16) ? act16 : nullptr;
+  const float* refMaskDev = ATOM_TOMA_OVR ? ATOM_TOMA_OVR->d_refMask : Fdev("batch.refMask");
   if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
     if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
@@ -3469,19 +3481,19 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       __nv_bfloat16* out16 = nullptr;
       if (ENC_ACT16_ARM) { out16 = scratch<__nv_bfloat16>("dt.act16", rows * o.perToken); ENC_ACT16 = out16; ENC_ACT16_N = rows * o.perToken; ENC_ACT16_IS_F16 = ENC_ACT16_F16_ARM; }
       if (diffBndOn && ENC_AGG_LN && ENC_AGG_LN(gridAg, dim3((unsigned)(o.perToken >> 3)), projected, q2t.idx, q2t.mask,
-            Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16)) {
+            refMaskDev, o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16)) {
       } else if (diffBndOn) {
         auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
         pdlLaunch(ka, gridAg, dim3((unsigned)(o.perToken >> 3)), 0, projected, q2t.idx, q2t.mask,
-          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
+          refMaskDev, o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
       } else {
         auto ka = (out16 && ENC_ACT16_F16_ARM) ? aggregateGatherHK8<true> : aggregateGatherHK8<false>;
         ka<<<gridAg, (unsigned)(o.perToken >> 3), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-          Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
+          refMaskDev, o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj, out16);
       }
     } else {
       aggregateGatherHK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-        Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+        refMaskDev, o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
     }
     return;
   }
@@ -3497,11 +3509,11 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
   if ((o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024) {
     aggregateGatherK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      refMaskDev, o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
   } else {
     size_t aggrWork = (o.perToken & 3) == 0 ? rows * (o.perToken >> 2) : rows * o.perToken;
     aggregateGatherK<<<blocks(aggrWork), 256, 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      refMaskDev, o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
   }
 }
 inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix, const float* trunkSingle,

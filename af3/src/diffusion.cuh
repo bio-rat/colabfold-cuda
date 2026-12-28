@@ -6063,7 +6063,8 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   }
   if (DEC_RAW_UPD) return upd;
   float* out = scratch<float>("dec.out", atoms * NS * 3);
-  convert(q2t, upd, out, 3, q1, NS);
+  const Gather q2tOut = ATOM_TOMA_OVR ? ATOM_TOMA_OVR->q2tBcast : q2t;
+  convert(q2tOut, upd, out, 3, q1, NS);
   return out;
 }
 
@@ -6106,13 +6107,36 @@ struct TomaPlan {
   std::vector<uint8_t*> bias8;
 };
 
+struct AtomTomaPlan {
+  bool ready = false;
+  int fullReal = 0, coarseReal = 0, fullSubsets = 0, coarseSubsets = 0, mergedToks = 0;
+  size_t q1C = 0;
+  atom_toma::Ovr ovr{};
+  EncoderOut enc{};
+  DecoderCache dec{};
+  std::shared_ptr<std::vector<int>> h_q2kIdx;
+  std::shared_ptr<std::vector<float>> h_q2kMask;
+  int* d_repAtom = nullptr;
+  uint8_t* d_isMerged = nullptr;
+};
+
+inline bool atomTomaEnabled() {
+  const int m = atom_toma::modeEnv();
+  if (m == 0) return false;
+  if (!DIFF_HALF || !ATOM_HALF) return false;
+  if (m >= 2 || atom_toma::identity()) return true;
+  if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  return true;
+}
+
 // Everything the denoiser computes once per fold.
 struct DiffusionFold {
   const float *trunkSingle, *trunkPair, *targetFeat, *seqMask;
   int n;
   EncoderOut enc; DecoderCache dec;
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false;
-  const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false;   // the shape the last eager (allocating) call ran at
+  AtomTomaPlan atoma{};
+  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false;
+  const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -6158,6 +6182,246 @@ inline size_t diffusionBiasBytes(size_t n) {
   const int pitch = diffusionBiasStride((int)n, (int)heads, (int)M.meta(T + ".channels"));      // (#930: the pitch the planes will have)
   return nSB * perSuper * heads * n * (size_t)pitch * 2;
 }
+inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* tpGiven, const float* condPair) {
+  f.atoma = AtomTomaPlan{};
+  if (!atomTomaEnabled()) return;
+  if (M.flag("trunk.dialect.structuralTokens") || M.flag("trunk.dialect.chaiAtomStack") ||
+      M.flag("diffusion.encoder.blocks.0.diffusionNoResidual") || splitTokens() || sh::DLO >= 0 || ADA_RAW) return;
+  const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out") ||
+                       M.has("oracle.stages.stages.decoder.update");
+  if (needTap) return;
+  const bool idMode = atom_toma::identity();
+  AtomShape shFull = atomShape();
+  const int n = shFull.tokens, dense = shFull.dense, queries = shFull.queries, keys = shFull.keys;
+  if (!idMode && n < atom_toma::minN()) return;
+  if (queries != 32 || keys <= 0 || dense <= 0 || dense > 32) return;
+  const size_t atoms = (size_t)n * (size_t)dense;
+  const float* refMask = M.f("batch.refMask");
+  const float* predMask = M.has("batch.predDenseAtomMask") ? M.f("batch.predDenseAtomMask") : nullptr;
+  const int* atomChars = M.has("batch.refAtomNameChars") ? M.i("batch.refAtomNameChars") : nullptr;
+  const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  const float* seqMaskH = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t seqMaskLen = seqMaskH ? M.len("batch.seqMask") : 0;
+
+  std::vector<uint8_t> hasBond(n, 0);
+  if (!idMode && M.has("batch.bondMatrix") && M.len("batch.bondMatrix") == (size_t)n * n) {
+    const float* bm = M.f("batch.bondMatrix");
+    for (int ii = 0; ii < n; ++ii) {
+      const float* row = bm + (size_t)ii * n;
+      for (int jj = 0; jj < n; ++jj) {
+        if (row[jj] != 0.f) { hasBond[ii] = 1; hasBond[jj] = 1; }
+      }
+    }
+  }
+  auto isStdProt = [&](int t) -> bool {
+    if (idMode) return false;
+    if (seqMaskH && (size_t)t < seqMaskLen && seqMaskH[t] <= 0.f) return false;
+    if (isLig && isLig[t]) return false;
+    if (isDna && isDna[t]) return false;
+    if (isRna && isRna[t]) return false;
+    if (isMod && isMod[t]) return false;
+    if (hasBond[t]) return false;
+    return true;
+  };
+
+  std::vector<int> realAtomsC;
+  realAtomsC.reserve(atoms);
+  std::vector<int> h_repAtom(n, 0);
+  std::vector<uint8_t> h_isMerged(n, 0);
+  std::vector<float> h_refMaskC(atoms, 0.f);
+  int mergedToks = 0, fullRealCount = 0;
+  for (int t = 0; t < n; ++t) {
+    int firstSlot = -1, caSlot = -1, realCnt = 0;
+    for (int s = 0; s < dense; ++s) {
+      const int a = t * dense + s;
+      if (refMask[a] > 0.f) {
+        if (firstSlot < 0) firstSlot = s;
+        ++realCnt;
+        if (atomChars) {
+          const int* ch = atomChars + (size_t)a * 4;
+          if (ch[0] == ('C' - 32) && ch[1] == ('A' - 32) && ch[2] == 0 && ch[3] == 0) {
+            if (!predMask || predMask[a] > 0.f) caSlot = s;
+          }
+        }
+      }
+    }
+    fullRealCount += realCnt;
+    if (realCnt == 0) continue;
+    // Require a live, unmasked CA anchor to merge; missing/masked CA falls back cleanly to 1:1!
+    if (!idMode && isStdProt(t) && realCnt >= 2 && caSlot >= 0) {
+      const int repA = t * dense + caSlot;
+      h_repAtom[t] = repA;
+      h_isMerged[t] = 1;
+      h_refMaskC[repA] = 1.f;
+      realAtomsC.push_back(repA);
+      ++mergedToks;
+    } else {
+      h_repAtom[t] = t * dense + firstSlot;
+      h_isMerged[t] = 0;
+      for (int s = 0; s < dense; ++s) {
+        const int a = t * dense + s;
+        if (refMask[a] > 0.f) {
+          h_refMaskC[a] = 1.f;
+          realAtomsC.push_back(a);
+        }
+      }
+    }
+  }
+  const int atomCountC = (int)realAtomsC.size();
+  if (atomCountC < keys || (!idMode && mergedToks < 16)) return;
+  const int subsetsC = std::max(1, (atomCountC + queries - 1) / queries);
+  const int qRowsC = subsetsC * queries;
+  const int kRowsC = subsetsC * keys;
+
+  const float* stockQ2km = M.f("batch.queriesToKeys.mask");
+  const bool paddedKeys = (stockQ2km[0] == 0.f);
+
+  std::vector<int> h_t2qI(qRowsC, 0), h_q2tI(atoms, 0), h_q2tBcastI(atoms, 0), h_tqI(qRowsC, 0), h_tkI(kRowsC, 0);
+  std::vector<float> h_t2qM(qRowsC, 0.f), h_q2tM(atoms, 0.f), h_q2tBcastM(atoms, 0.f), h_tqM(qRowsC, 0.f), h_tkM(kRowsC, 0.f);
+  auto h_q2kI = std::make_shared<std::vector<int>>(kRowsC, 0);
+  auto h_q2kM = std::make_shared<std::vector<float>>(kRowsC, 0.f);
+
+  std::vector<int> tokOfQ(atomCountC);
+  for (int q = 0; q < atomCountC; ++q) {
+    const int a = realAtomsC[q];
+    h_t2qI[q] = a; h_t2qM[q] = 1.f;
+    h_q2tI[a] = q; h_q2tM[a] = 1.f;
+    tokOfQ[q] = a / dense;
+  }
+  // q2tBcast: maps every live real atom of a merged residue to its coarse query q (0 mask on masked/padded slots).
+  for (int t = 0; t < n; ++t) {
+    if (h_isMerged[t]) {
+      const int repQ = h_q2tI[h_repAtom[t]];
+      for (int s = 0; s < dense; ++s) {
+        const int a = t * dense + s;
+        if (refMask[a] > 0.f && (!predMask || predMask[a] > 0.f)) {
+          h_q2tBcastI[a] = repQ;
+          h_q2tBcastM[a] = 1.f;
+        }
+      }
+    } else {
+      for (int s = 0; s < dense; ++s) {
+        const int a = t * dense + s;
+        if (refMask[a] > 0.f && (!predMask || predMask[a] > 0.f)) {
+          h_q2tBcastI[a] = h_q2tI[a];
+          h_q2tBcastM[a] = h_q2tM[a];
+        }
+      }
+    }
+  }
+  const int lastStart = std::max(0, atomCountC - keys);
+  for (int s = 0; s < subsetsC; ++s) {
+    const double startD = paddedKeys ? (double)(s * queries + (queries >> 1) - (keys >> 1))
+                                     : std::min(std::max(s * queries - (keys - queries) / 2.0, 0.0), (double)lastStart);
+    for (int k = 0; k < keys; ++k) {
+      const double qD = startD + k;
+      const int at = s * keys + k;
+      if (qD < 0 || qD >= atomCountC || std::floor(qD) != qD) continue;
+      const int q = (int)qD;
+      (*h_q2kI)[at] = q; (*h_q2kM)[at] = 1.f;
+      h_tkI[at] = tokOfQ[q]; h_tkM[at] = 1.f;
+    }
+    for (int slot = 0; slot < queries; ++slot) {
+      const int q = s * queries + slot;
+      if (q >= atomCountC) continue;
+      h_tqI[q] = tokOfQ[q]; h_tqM[q] = 1.f;
+    }
+  }
+
+  // Pack all static metadata into ONE pinned staging buffer + ONE async H2D DMA (zero host syncs!).
+  auto align16 = [](size_t x) -> size_t { return (x + 15) & ~size_t(15); };
+  size_t offRep = 0;
+  size_t offIsM = align16(offRep + (size_t)n * sizeof(int));
+  size_t offRm  = align16(offIsM + (size_t)n);
+  size_t offT2qI = align16(offRm + atoms * sizeof(float));
+  size_t offT2qM = align16(offT2qI + (size_t)qRowsC * sizeof(int));
+  size_t offQ2tI = align16(offT2qM + (size_t)qRowsC * sizeof(float));
+  size_t offQ2tM = align16(offQ2tI + atoms * sizeof(int));
+  size_t offQ2bI = align16(offQ2tM + atoms * sizeof(float));
+  size_t offQ2bM = align16(offQ2bI + atoms * sizeof(int));
+  size_t offQ2kI = align16(offQ2bM + atoms * sizeof(float));
+  size_t offQ2kM = align16(offQ2kI + (size_t)kRowsC * sizeof(int));
+  size_t offTqI  = align16(offQ2kM + (size_t)kRowsC * sizeof(float));
+  size_t offTqM  = align16(offTqI + (size_t)qRowsC * sizeof(int));
+  size_t offTkI  = align16(offTqM + (size_t)qRowsC * sizeof(float));
+  size_t offTkM  = align16(offTkI + (size_t)kRowsC * sizeof(int));
+  size_t totalBytes = align16(offTkM + (size_t)kRowsC * sizeof(float));
+
+  struct PinBuf { uint8_t* ptr = nullptr; size_t cap = 0; };
+  static LF_TLS PinBuf pin;
+  static LF_TLS bool pinHooked = false;
+  if (!pinHooked) {
+    FORGET_HOOKS.push_back([] { if (pin.ptr) { CK(cudaFreeHost(pin.ptr)); pin.ptr = nullptr; pin.cap = 0; } });
+    pinHooked = true;
+  }
+  if (pin.cap < totalBytes) {
+    if (pin.ptr) CK(cudaFreeHost(pin.ptr));
+    CK(cudaMallocHost(&pin.ptr, totalBytes));
+    pin.cap = totalBytes;
+  }
+  memcpy(pin.ptr + offRep,  h_repAtom.data(),   (size_t)n * sizeof(int));
+  memcpy(pin.ptr + offIsM,  h_isMerged.data(),  (size_t)n);
+  memcpy(pin.ptr + offRm,   h_refMaskC.data(),  atoms * sizeof(float));
+  memcpy(pin.ptr + offT2qI, h_t2qI.data(),      (size_t)qRowsC * sizeof(int));
+  memcpy(pin.ptr + offT2qM, h_t2qM.data(),      (size_t)qRowsC * sizeof(float));
+  memcpy(pin.ptr + offQ2tI, h_q2tI.data(),      atoms * sizeof(int));
+  memcpy(pin.ptr + offQ2tM, h_q2tM.data(),      atoms * sizeof(float));
+  memcpy(pin.ptr + offQ2bI, h_q2tBcastI.data(), atoms * sizeof(int));
+  memcpy(pin.ptr + offQ2bM, h_q2tBcastM.data(), atoms * sizeof(float));
+  memcpy(pin.ptr + offQ2kI, h_q2kI->data(),     (size_t)kRowsC * sizeof(int));
+  memcpy(pin.ptr + offQ2kM, h_q2kM->data(),     (size_t)kRowsC * sizeof(float));
+  memcpy(pin.ptr + offTqI,  h_tqI.data(),       (size_t)qRowsC * sizeof(int));
+  memcpy(pin.ptr + offTqM,  h_tqM.data(),       (size_t)qRowsC * sizeof(float));
+  memcpy(pin.ptr + offTkI,  h_tkI.data(),       (size_t)kRowsC * sizeof(int));
+  memcpy(pin.ptr + offTkM,  h_tkM.data(),       (size_t)kRowsC * sizeof(float));
+
+  uint8_t* dMeta = scratch<uint8_t>("atoma.meta", totalBytes);
+  CK(cudaMemcpyAsync(dMeta, pin.ptr, totalBytes, cudaMemcpyHostToDevice, STREAM));
+
+  AtomTomaPlan ap{};
+  ap.fullReal = fullRealCount; ap.coarseReal = atomCountC;
+  ap.fullSubsets = shFull.subsets; ap.coarseSubsets = subsetsC;
+  ap.mergedToks = mergedToks; ap.q1C = (size_t)qRowsC;
+  ap.h_q2kIdx = h_q2kI; ap.h_q2kMask = h_q2kM;
+  ap.d_repAtom  = reinterpret_cast<int*>(dMeta + offRep);
+  ap.d_isMerged = dMeta + offIsM;
+  ap.ovr.sh       = { n, dense, subsetsC, queries, keys };
+  ap.ovr.t2q      = { reinterpret_cast<const int*>(dMeta + offT2qI), reinterpret_cast<const float*>(dMeta + offT2qM), qRowsC };
+  ap.ovr.q2t      = { reinterpret_cast<const int*>(dMeta + offQ2tI), reinterpret_cast<const float*>(dMeta + offQ2tM), (int)atoms };
+  ap.ovr.q2tBcast = { reinterpret_cast<const int*>(dMeta + offQ2bI), reinterpret_cast<const float*>(dMeta + offQ2bM), (int)atoms };
+  ap.ovr.q2k      = { reinterpret_cast<const int*>(dMeta + offQ2kI), reinterpret_cast<const float*>(dMeta + offQ2kM), kRowsC };
+  ap.ovr.tq       = { reinterpret_cast<const int*>(dMeta + offTqI),  reinterpret_cast<const float*>(dMeta + offTqM),  qRowsC };
+  ap.ovr.tk       = { reinterpret_cast<const int*>(dMeta + offTkI),  reinterpret_cast<const float*>(dMeta + offTkM),  kRowsC };
+  ap.ovr.h_q2kIdx  = ap.h_q2kIdx->data();
+  ap.ovr.h_q2kMask = ap.h_q2kMask->data();
+  ap.ovr.d_refMask = reinterpret_cast<const float*>(dMeta + offRm);
+  ap.ovr.idMode    = idMode ? 1 : 0;
+
+  {
+    const char* prevNs = SCRATCH_NS;
+    const bool prevPriv = SCRATCH_PRIVATE;
+    SCRATCH_NS = "@atoma";
+    SCRATCH_PRIVATE = true;
+    AtomTomaScope sc(&ap.ovr);
+    float* prevTp = ENC_TP_GIVEN;
+    if (tpGiven) ENC_TP_GIVEN = tpGiven;
+    ap.enc = prepareEncoder("diffusion.encoder", "atomReference", trunkSingle, tpGiven ? nullptr : condPair);
+    ENC_TP_GIVEN = prevTp;
+    ap.dec = prepareDecoder(ap.enc);
+    SCRATCH_NS = prevNs;
+    SCRATCH_PRIVATE = prevPriv;
+  }
+  ap.ready = true;
+  f.atoma = std::move(ap);
+  if (atom_toma::traceOn()) {
+    fprintf(stderr, "[ATOM_TOMA] n=%d fullReal=%d -> coarseReal=%d (subsets %d -> %d, mergedToks=%d, sigma=%.1f id=%d padded=%d)\n",
+            n, fullRealCount, atomCountC, shFull.subsets, subsetsC, mergedToks, atom_toma::sigma(), (int)idMode, (int)paddedKeys);
+  }
+}
+
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
   DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
@@ -6190,6 +6454,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
       ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
       f.dec = prepareDecoder(f.enc);
+      prepareAtomToma(f, trunkSingle, tp, nullptr);
       encodeAllBias8(TCACHE, n);
       return f;
     }
@@ -6233,6 +6498,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
     if (shardedPair) mg::release({ "sh.enc.tp" });   // (read by the encoder's preparation alone, folded into its atom pairs)
     f.dec = prepareDecoder(f.enc);
+    if (!shardedPair) prepareAtomToma(f, trunkSingle, tp, nullptr);
     PN16_GIVEN = pn16;
     prepareTransformer(nullptr, n);
     PN16_GIVEN = nullptr;
@@ -6241,6 +6507,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
   Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
   f.enc = prepareEncoder(E, "atomReference", trunkSingle, cond.pair);
   f.dec = prepareDecoder(f.enc);
+  prepareAtomToma(f, trunkSingle, nullptr, cond.pair);
   prepareTransformer(cond.pair, n);
   return f;
 }
@@ -7496,8 +7763,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
   static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
   const bool tomaRun = TOMA_ACTIVE && f.toma.ready && DIFF_HALF && !tok && !needTap && perToken == 768;
+  const bool atomaRun = ATOM_TOMA_ACTIVE && f.atoma.ready && !tok && !needTap;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
-  const bool sideOk = !tomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk = !tomaRun && !atomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
@@ -7520,12 +7788,20 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   ENC_AGG_LN = (ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
                 DT_LN_PLAN.scale == DT_PRE_GN) ? aggLnLaunch : nullptr;
   ENC_AGG_PROJ = (DIFF_HALF && !needTap) ? aggProjLaunch : nullptr;
-  encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+  if (atomaRun) {
+    float* scaledC = scratch<float>("atoma.scaledC", total * 3);
+    atom_toma::launchPoolPos(scaled, scaledC, f.atoma.d_repAtom, f.atoma.d_isMerged,
+                             Fdev("batch.refMask"), atomMask, n, dense, NS, STREAM);
+    AtomTomaScope sc(&f.atoma.ovr);
+    encoderStep("diffusion.encoder", f.atoma.enc, scaledC, snProj); stage("d.encoder");
+  } else {
+    encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+  }
   ENC_ACT16_ARM = false; ENC_ACT16_F16_ARM = false; ENC_ACT32_SKIP_ARM = false; ENC_AGG_LN = nullptr; ENC_AGG_PROJ = nullptr;
   if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
-  float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
+  float* act = needTap ? scratch<float>("dn.act", rp) : (atomaRun ? f.atoma.enc.tokenAct : f.enc.tokenAct);
   if (needTap) {
     dtap("encoder.tokenAct", f.enc.tokenAct, rp);
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
@@ -7636,7 +7912,13 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
     ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
   }
-  float* upd = atomDecoder(actn, f.enc, f.dec, actH);
+  float* upd = nullptr;
+  if (atomaRun) {
+    AtomTomaScope sc(&f.atoma.ovr);
+    upd = atomDecoder(actn, f.atoma.enc, f.atoma.dec, actH);
+  } else {
+    upd = atomDecoder(actn, f.enc, f.dec, actH);
+  }
   ATOM_S0 = ATOM_S1 = 0;
   if (tok) {                     // every rank's tokens' atoms' updates
     mg::Shared& uS = mg::shared("sh.dn.upd", atoms * 3 * 4);
@@ -7715,11 +7997,11 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
-  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready;
-  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma;
-  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma;
+  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma;
+  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
-    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow;
+    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (needGraph) {     // (a batch of another size or phase: its own graph)
@@ -7730,7 +8012,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaStreamEndCapture(STREAM, &g));
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow;
+    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow; f.graphAtoma = atomaNow;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
