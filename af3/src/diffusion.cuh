@@ -6124,7 +6124,7 @@ inline bool atomTomaEnabled() {
   const int m = atom_toma::modeEnv();
   if (m == 0) return false;
   if (!DIFF_HALF || !ATOM_HALF) return false;
-  if (m >= 2 || atom_toma::identity()) return true;
+  if (atom_toma::identity()) return true;
   if (!lfmath::allowApprox2() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   return true;
 }

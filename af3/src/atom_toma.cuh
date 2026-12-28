@@ -80,9 +80,14 @@ inline bool identity() {
   return v;
 }
 
-// Default OFF (opt-in AF3_ATOM_TOMA=1 under --approx=2; AF3_ATOM_TOMA=2 allows testing on exact16).
+// Default OFF (opt-in AF3_ATOM_TOMA=1 under --approx=2; AF3_ATOM_TOMA_ID=1 enables 1:1 identity verification).
 inline int modeEnv() {
   static const int v = getenv("AF3_ATOM_TOMA") ? atoi(getenv("AF3_ATOM_TOMA")) : 0;
+  return v;
+}
+
+inline bool align4() {
+  static const bool v = !(getenv("AF3_ATOM_TOMA_ALIGN4") && atoi(getenv("AF3_ATOM_TOMA_ALIGN4")) == 0);
   return v;
 }
 

@@ -1162,6 +1162,26 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
   const int loopSteps = steps - 1;
   const int unroll = unrollAsked <= loopSteps / 4 ? unrollAsked : 1;      // (at least four bodies' worth of steps)
+  if (atomTomaReady && atom_toma::align4() && !atom_toma::identity() && unroll > 1 && atomTomaCut > 2 && atomTomaCut <= steps) {
+    const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
+    const int c2 = (lateEligible && cutStep > 2 && cutStep <= steps) ? cutStep : (steps + 1);
+    const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
+    const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
+    int prevCut = 0, nextCut = steps + 1;
+    for (int c : {c0, c1, c2, steps + 1}) {
+      if (c > 2 && c < atomTomaCut) prevCut = std::max(prevCut, c);
+      if (c >= atomTomaCut && c <= steps + 1) nextCut = std::min(nextCut, c);
+    }
+    const bool gridOk = (prevCut > 0) ? (((nextCut - prevCut) % unroll) == 0) : true;
+    if (gridOk) {
+      const int rem = (atomTomaCut - (prevCut > 0 ? prevCut : nextCut)) % unroll;
+      const int remPos = (rem + unroll) % unroll;
+      if (remPos > 0) {
+        const int aligned = atomTomaCut - remPos;
+        if (aligned > 1 && (prevCut == 0 || aligned >= prevCut)) atomTomaCut = aligned;
+      }
+    }
+  }
   if (dfOpt) dfOpt->preWinWant = loopPath ? unroll : 0;
 #else
   if (dfOpt) dfOpt->preWinWant = 0;
@@ -1477,6 +1497,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             pushSpan(st, en, phToma, phAtoma, phLate, phFine);
           }
           st = cuts[ci];
+        }
+        if (atom_toma::traceOn()) {
+          fprintf(stderr, "[ATOM_TOMA_PHASES] captures=%d (head=%d outer=%zu) align4=%d preG=%d noRes=%d:",
+                  (headExec ? 1 : 0) + (int)ph.size(), headExec ? 1 : 0, ph.size(),
+                  atom_toma::align4() ? 1 : 0, dfOpt->preG ? 1 : 0, M.flag("diffusion.transformer.noResidual") ? 1 : 0);
+          for (const auto& p : ph) {
+            fprintf(stderr, " [stop=%d b=%d t=%d a=%d l=%d f=%d]",
+                    p.stopAt, p.bodySteps, p.toma ? 1 : 0, p.atoma ? 1 : 0, p.late ? 1 : 0, p.fine ? 1 : 0);
+          }
+          fprintf(stderr, "\n");
         }
         cudaGraph_t outer = nullptr;
         CK(cudaGraphCreate(&outer, 0));
