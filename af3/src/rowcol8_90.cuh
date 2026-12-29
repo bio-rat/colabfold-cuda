@@ -2021,7 +2021,11 @@ template <typename F>
 inline void ensureSmemAttr(uint64_t& attrMask, F fn, size_t smemBytes) {
   int dev = 0;
   CK(cudaGetDevice(&dev));
-  const uint64_t bit = 1ull << (dev & 63);
+  if (dev < 0 || dev >= 64) {
+    CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes));
+    return;
+  }
+  const uint64_t bit = 1ull << dev;
   if (!(attrMask & bit)) {
     CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes));
     attrMask |= bit;

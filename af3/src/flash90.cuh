@@ -14716,4 +14716,49 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
     }
   }
 }
+
+// Exact host predicate mirroring 8-bit runR(n, heads=4, D=32, rows=n) with GATE_OUT.in && k8 && q8
+// reaching the streamRows8_4x4 path that sets GATE_OUT.out8 = true.
+inline bool willOut8_8(int n) {
+  if (!use(n, (size_t)n) || n < 64 || !lfmath::allowApprox2() || PV_HACC_OFF || PV_HACC_HOLD) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114) return false;
+  static const long perEnv = getenv("AF3_FL_PER") ? atol(getenv("AF3_FL_PER")) : -1L;
+  const bool autoSliceBase = ((sms >= 132 && n >= 1345 && n <= 1400) || n >= 3072);
+  bool will4x3Rh = false;
+  if (autoSliceBase) {
+    const PvHaccPlan plA = pvHaccPlan(n, 4, 32, true, true);
+    if (plA.use4x3) {
+      static const int s8RhA = getenv("AF3_FL_S8_4X2_RH") ? atoi(getenv("AF3_FL_S8_4X2_RH")) : -1;
+      will4x3Rh = (s8RhA < 0 || s8RhA != 0);
+    }
+  }
+  const bool autoSlice = autoSliceBase && !will4x3Rh;
+  const size_t autoPer = n >= 3072 ? (size_t)(2 * sms) : (size_t)360;
+  const size_t per = perEnv > 0 ? (size_t)perEnv : (perEnv == 0 ? ((size_t)1 << 20) : (autoSlice ? autoPer : ((size_t)1 << 20)));
+  if (per < (size_t)n) return false;
+  static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+  static const bool mixedOn = !(getenv("AF3_FL_MIXED") && !atoi(getenv("AF3_FL_MIXED")));
+  static const bool s600_4x2 = !(getenv("AF3_FL_600_4X2") && !atoi(getenv("AF3_FL_600_4X2")));
+  static const bool s8_4x2Env = !(getenv("AF3_FL_S8_4X2") && !atoi(getenv("AF3_FL_S8_4X2")));
+  static const bool med8On = !(getenv("AF3_FL_MED8") && !atoi(getenv("AF3_FL_MED8")));
+  static const bool long4x2On = long4x2Enabled();
+  static const int fl4x3Env8 = getenv("AF3_FL_4X3") ? atoi(getenv("AF3_FL_4X3")) : -1;
+  static const int fl4x4Env8 = getenv("AF3_FL_4X4") ? atoi(getenv("AF3_FL_4X4")) : -1;
+  const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = 4 * qtp;
+  const int rg2 = (n + 1) / 2, rg4 = (n + 3) / 4;
+  const bool mixed = mixedOn && rb && (qt1 == 5 || qt1 == 7 || qt1 == 9);
+  const bool s8Low = flS8_400(n);
+  const bool s8LoSkip = s8LoWin(n) && s8_4x2Env;
+  if (mixed && !s8Low && !s8LoSkip) return false;
+  if (rb && n <= 512 && !s8Low && !s8LoSkip) {
+    const int g1 = std::min(4 * rg4, sms / qt1);
+    if (((qt1 & 1) && qt1 >= 3 && g1 >= 4 && 4 * rg4 >= g1) || (nc <= sms && rg2 >= 1)) return false;
+  }
+  if (!s600_4x2 && med8On && rb && n >= 577 && n <= 640 && (sms % 20 != 0 || rg2 % (sms / 20) == 0)) return false;
+  if (!(s8_4x2Env && ((n >= 769 && (n <= flFastMax(true) || long4x2On)) || s8NewRange(n) || (s600_4x2 && n >= 577 && n <= 640) || s8Low) && qt1 >= 4)) return false;
+  const PvHaccPlan pl8 = pvHaccPlan(n, 4, 32, true, true);
+  return (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
+         fl4x3Env8 <= 0 && pl8.mode >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= flFastMax(true);
+}
 }  // namespace fl90

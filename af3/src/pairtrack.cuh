@@ -3076,14 +3076,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         const float vs_rc8 = fl90::pvHaccVScale(n, heads, D, true, true);
         const bool rc8Whole721 = fl90::edgeV8T(n) && fl90::pvHaccPlan(n, 4, 32, true, true).mode == 3;
         const bool rc8UseEdge = ((n % 64) >= 1 && (n % 64) <= 16) && !(pv8_rc8 >= 4 && fl90::flS8_400(n)) && !rc8Whole721;
+        static const bool rc8Gin90On = !(getenv("AF3_GIN90") && !atoi(getenv("AF3_GIN90")));
         const bool rc8CanColOnly = gout90::rowCol8Env() && fp8TriHopper() && rc8K8On && rc8Q8On &&
-            n >= fl90::qkv8MinL() && fl90::v8tWindow(n, pv8_rc8) &&
+            n >= fl90::qkv8MinL() && pv8_rc8 >= 4 && fl90::v8tWindow(n, pv8_rc8) &&
             fl90::kv8pOn(n) && !rc8UseEdge && fl90::compactQEnv() > 0 && fl90::v8onlyEnv() &&
             fl90::v8onlySafe(vs_rc8);
-        const bool rc8CanK2 = gout90::rowCol8Env() && fp8TriHopper() && hopperKernels() && bf16Tensor() &&
-            rc8K8On && rc8Q8On && rc8BlockOk && !fl90::CONF_LAST_BLOCK && !fl90::TRI_KEY_PASS &&
-            PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
+        const bool rc8CanK2 = (rc8CanColOnly || rc8K2Only) &&
+            gout90::rowCol8Env() && fp8TriHopper() && hopperKernels() && bf16Tensor() &&
+            rc8K8On && rc8Q8On && rc8Gin90On && rc8BlockOk && !fl90::CONF_LAST_BLOCK && !fl90::TRI_KEY_PASS &&
+            PAIR16 && C == 128 && heads == 4 && D == 32 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED &&
+            MASK_ALL_ONES && !fp8Attn() && lfmath::allowApprox2() &&
+            !mg::splitting(pair) && !RESIDUAL_INTO &&
             n >= h90Min() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !shortPair((size_t)n * n, C) && !TIGHT_STACK &&
+            fl90::willOut8_8(n) &&
             !hasW(rowPre + ".gatingQueryBias") && !hasW(rowPre + ".outputProjectionBias") &&
             !hasW(colPre + ".gatingQueryBias") && !hasW(colPre + ".outputProjectionBias") &&
             !hasW(pre + ".pairTransition.transition1Bias") && !hasW(pre + ".pairTransition.transition2Bias") &&
@@ -3094,7 +3099,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                   W(rowPre + ".actNormScale"), W(rowPre + ".actNormOffset"),
                                   Wh(colPre + ".outputProjection"), Wh(colQkvg), W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"),
                                   Wh(pre + ".pairTransition.transition1"), Wh(pre + ".pairTransition.transition2"));
-        if ((rcCanK2 && (tout90::FUSE_GIN_COL.done || rcK2Only)) || (rc8CanK2 && (rc8CanColOnly || rc8K2Only))) {
+        if ((rcCanK2 && (tout90::FUSE_GIN_COL.done || rcK2Only)) || rc8CanK2) {
           gout90::ROWCOL.want = true;
           gout90::FUSE_GIN.want = false;
         } else if (tout90::FUSE_GIN_COL.done) {

@@ -822,6 +822,7 @@ inline bool goutTrans3F16AbOn() {
 // Pack a [128][128] K-major f16 weight into [128][128] e4m3 (packE8K K order) at power-of-two sw <= 448/max|w|.
 // Returns {nullptr, 0.f} on capture cache miss or if any element is non-finite (caller falls back to f16).
 inline std::pair<uint8_t*, float> packGoE8(const half* wKm) {
+  if (!wKm) return { nullptr, 0.f };
   const int tr = w8TrimE8(2);
   static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
@@ -4393,7 +4394,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 }
 
 // #951: the folded gate of goutTrans3F16K (its GFOLD form).
-inline const half* gtGateFold(const half* Wq, const float* g, const float* b);
+inline const half* gtGateFold(const half* Wq, const float* g, const float* b, bool capMissNull = false);
 // Default from 513 tokens (trunk, GH200/H100 SXM, 16-bit level 2: 513..576 -0.05..-0.49%, 600 / 1,000 / 1,400 -0.2 / -0.3 / -0.2%, level at 200..448); AF3_GT3_GF=0 off, 1 every length.
 inline bool gt3GateFold(int n) { static const int v = getenv("AF3_GT3_GF") ? atoi(getenv("AF3_GT3_GF")) : -1; return v != 0 && (v > 0 || n >= 513) && lfmath::allowApprox2(); }
 // goutTrans3K or goutTrans90K: a 3-warpgroup pass costs ~1.40-1.43x a 2-warpgroup one with W1's gate and up paired in n64 (AB;
@@ -4534,8 +4535,9 @@ inline TransW8 getTransW8(const half* trW1, const half* trW2) {
   auto key = std::make_pair(trW1, trT + 4 * trT2 + cvKey);
   auto it = w8made.find(key);
   if (it != w8made.end() && it->second.w1) return it->second;
-  cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(STREAM, &capSt) == cudaSuccess && capSt != cudaStreamCaptureStatusNone) return {};
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap != cudaStreamCaptureStatusNone) return {};
   TransW8& m = w8made[key];
   if (!m.w1) {
     const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
@@ -4609,9 +4611,10 @@ inline bool willRowCol8K2(int n, const half* woutRow, const half* wqRow, const f
   if (!w8.w1) return false;
   const float inv1 = 1.f / (16.f * w8.s1), inv2 = 1.f / (4.f * w8.s2);
   if (!(inv1 >= 1.f / (16.f * 512.f) && inv2 >= 1.f / 512.f && (8.f / AF3_GT3_TSC) * inv1 <= 16384.f)) return false;
+  // Trunk pass 0 warms both caches eagerly before pass-1 capture; capMissNull=true prevents cudaMalloc on any cold-gate capture miss.
   auto okPair = [&](const half* wo, const half* wq, const float* g, const float* b) -> bool {
     auto wo8 = packGoE8(ptc::kMajor(wo, C, C));
-    auto wg8 = packGoE8(gtGateFold(wq, g, b));
+    auto wg8 = packGoE8(gtGateFold(wq, g, b, /*capMissNull=*/true));
     if (!wo8.first || !wg8.first) return false;
     const float e8hg = 0.5f / (4.f * wg8.second), e8io = 1.f / (2.f * wo8.second);
     return e8hg >= 1.f / 2048.f && e8io >= 1.f / 512.f && (4.f / AF3_GT3_GSC) * e8hg <= 16384.f;
@@ -4705,6 +4708,9 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   const bool e8Model = !hasW("trunk.embedder.helicoContact");      // (Helico carries its contact table; asked each call - a server may change models)
   // (E8_HOLD holds the transition's operands only: the gate and output projection's e4m3 form - goutE8On - is not held)
   bool e8 = e8On && !E8_HOLD && e8Model && !ft.relu && !ft.b1 && !ft.b2;
+  // Finalize e8 before gtWpack/gtFold so a capture-miss fallback to f16 builds matching f16 ring descriptors.
+  TransW8 w8 = e8 ? getTransW8(ft.W1, ft.W2) : TransW8{};
+  if (e8 && !w8.w1) e8 = false;
   static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
   static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
   static const bool gtWpackEnv = !(getenv("AF3_GT_WPACK") && !atoi(getenv("AF3_GT_WPACK")));
@@ -4802,8 +4808,6 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   // (dev/af3.md, 2026-12-13)
   // (not Helico: its structures stay inside the spread but its mean pLDDT falls 2.5 on every
   // seed, 87.91 -> 85.40 over twelve on 6MRR without an alignment, where AlphaFold 3 loses 0.29)
-  TransW8 w8 = e8 ? getTransW8(ft.W1, ft.W2) : TransW8{};
-  if (e8 && !w8.w1) e8 = false;
   auto fillE8 = [&](ParamsT& p) {
     if (!e8) return;
     const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;

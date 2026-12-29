@@ -2407,7 +2407,7 @@ inline float qkvVShift(float vScalePlan, int n, bool v8tPlan) {
   if (set8) return c8;
   return (v8tPlan && n >= min8 && n <= 1408) ? big8 : 0.f;
 }
-inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kshift = 0.f, float vshift = 0.f) {
+inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kshift = 0.f, float vshift = 0.f, bool capMissNull = false) {
   struct Key {
     const half* w; int ldN, n0, N; const float *g, *b; float ks, vs; int rnd;   // (the K and V shifts and the rounding are part of the key)
     bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ks, vs, rnd) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ks, o.vs, o.rnd); }
@@ -2419,9 +2419,10 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   const Key key{ src, ldN, n0, N, g, b, kshift, vshift, rnd };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (capMissNull && cap != cudaStreamCaptureStatusNone) return nullptr;
+  half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
   packMark();
   if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d, kshift, vshift, rnd);
   else {
@@ -2433,7 +2434,7 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   return made[key] = d;
 }
 
-inline const half* gtGateFold(const half* Wq, const float* g, const float* b) { return foldZeroSumRows(Wq, gin90::NQ, 384, 128, g, b); }
+inline const half* gtGateFold(const half* Wq, const float* g, const float* b, bool capMissNull) { return foldZeroSumRows(Wq, gin90::NQ, 384, 128, g, b, 0.f, 0.f, capMissNull); }
 inline bool willGath8Gin(const half* Wout) {
   static const bool on = !(getenv("AF3_FUSE_GOUT_GIN") && !atoi(getenv("AF3_FUSE_GOUT_GIN"))) &&
                          !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));   // (runGateGin's own switch: off = nobody reads the E4M3 tile)
