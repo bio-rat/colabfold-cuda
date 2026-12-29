@@ -2584,6 +2584,9 @@ inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ
   fl90::TRI_KEY_FUSED_IRREG = nullptr; fl90::TRI_KEY_FUSED_NIRREG = 0;
   fl90::Q_COMPACT = false; fl90::Q_PACKED = false; fl90::Q8_16_ARMED = false; fl90::BIAST16 = false;
   if (!pair || !gmQ || !btQ || !WqCol || !WbCol || !out || !bias || qs <= 0.f || n < fl90::qkv8MinL()) return false;
+  static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+  static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
+  if (!k8on || !q8on) return false;
   static const int pv8 = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
   const float vs = fl90::pvHaccVScale(n, 4, 32, true, true);
   if (!(pv8 >= 4 && fl90::v8tWindow(n, pv8) && fl90::kv8pOn(n) && fl90::compactQEnv() > 0 &&

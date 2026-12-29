@@ -4522,8 +4522,54 @@ inline bool willGath8Trans(int n, const half* Wout) {
   auto wg8 = packGoE8(ptc::kMajor(fl90::GATE_OUT.Wq, C, gin90::NQ) + (size_t)384 * C);
   return wo8.first != nullptr && wg8.first != nullptr;
 }
+struct TransW8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr, *w2q = nullptr; uint8_t* w1p = nullptr; float s1 = 1.f, s2 = 1.f; };
+inline TransW8 getTransW8(const half* trW1, const half* trW2) {
+  static LF_TLS std::map<std::pair<const half*, int>, TransW8> w8made;
+  static LF_TLS bool w8hook = false;
+  if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); CK(cudaFreeAsync(kv.second.w2q, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
+  if (!trW1 || !trW2) return {};
+  const int trT = covTrim("tr1.", COV_BLOCK, C, w8TrimE8(1));
+  const int trT2 = covTrim("tr2.", COV_BLOCK, tr90::I, w8TrimE8(1));
+  const int cvKey = (covHas("tr1.", COV_BLOCK, C) ? 16 : 0) + (covHas("tr2.", COV_BLOCK, tr90::I) ? 32 : 0);
+  auto key = std::make_pair(trW1, trT + 4 * trT2 + cvKey);
+  auto it = w8made.find(key);
+  if (it != w8made.end() && it->second.w1) return it->second;
+  cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(STREAM, &capSt) == cudaSuccess && capSt != cudaStreamCaptureStatusNone) return {};
+  TransW8& m = w8made[key];
+  if (!m.w1) {
+    const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
+    const half* k1 = ptc::kMajor(trW1, C, n1); const half* k2 = ptc::kMajor(trW2, tr90::I, C);
+    auto scaleOf = [&](const half* w, size_t cnt) {
+      static LF_TLS int* mx = nullptr; if (!mx) CK(cudaMalloc(&mx, 4));
+      CK(cudaMemsetAsync(mx, 0, 4, STREAM));
+      absMaxBitsK<<<(unsigned)((cnt + 255) / 256), 256, 0, STREAM>>>(w, cnt, mx);
+      int bits = 0; CK(cudaMemcpyAsync(&bits, mx, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+      float v; memcpy(&v, &bits, 4);
+      return v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
+    };
+    m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
+    CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
+    CovTmp cv1, cv2;
+    k1 = covRound(cv1, "tr1.", COV_BLOCK, k1, 1, C, C, n1, m.s1, trT, STREAM);
+    k2 = covRound(cv2, "tr2.", COV_BLOCK, k2, 1, tr90::I, tr90::I, C, m.s2, trT2, STREAM);
+    packMark();
+    packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C, trT);
+    CK(cudaMalloc(&m.w1p, (size_t)n1 * C));
+    for (int b = 0; b < tr90::I / 32; ++b)
+      for (int u = 0; u < 2; ++u)
+        packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C, trT);
+    for (int j = 0; j < NH / 2; ++j)
+      packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128, trT2);
+    CK(cudaMalloc(&m.w2q, (size_t)(NH / 2) * C * 128));
+    for (int j = 0; j < NH / 2; ++j)
+      packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128, trT2);
+  }
+  return m;
+}
 inline bool willRowCol8K2(int n, const half* woutRow, const half* wqRow, const float* gRow, const float* bRow,
-                          const half* woutCol, const half* wqCol, const float* gCol, const float* bCol) {
+                          const half* woutCol, const half* wqCol, const float* gCol, const float* bCol,
+                          const half* trW1, const half* trW2) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
   static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
   static const bool e8On = fp8TriHopper() && !(getenv("AF3_GT_E8") && !atoi(getenv("AF3_GT_E8")));
@@ -4559,6 +4605,10 @@ inline bool willRowCol8K2(int n, const half* woutRow, const half* wqRow, const f
     use3 = gt3Use(n * tilesRow, sms);
   }
   if (!use3) return false;
+  const TransW8 w8 = getTransW8(trW1, trW2);
+  if (!w8.w1) return false;
+  const float inv1 = 1.f / (16.f * w8.s1), inv2 = 1.f / (4.f * w8.s2);
+  if (!(inv1 >= 1.f / (16.f * 512.f) && inv2 >= 1.f / 512.f && (8.f / AF3_GT3_TSC) * inv1 <= 16384.f)) return false;
   auto okPair = [&](const half* wo, const half* wq, const float* g, const float* b) -> bool {
     auto wo8 = packGoE8(ptc::kMajor(wo, C, C));
     auto wg8 = packGoE8(gtGateFold(wq, g, b));
@@ -4654,7 +4704,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   static const bool e8On = fp8TriHopper() && !(getenv("AF3_GT_E8") && !atoi(getenv("AF3_GT_E8")));
   const bool e8Model = !hasW("trunk.embedder.helicoContact");      // (Helico carries its contact table; asked each call - a server may change models)
   // (E8_HOLD holds the transition's operands only: the gate and output projection's e4m3 form - goutE8On - is not held)
-  const bool e8 = e8On && !E8_HOLD && e8Model && !ft.relu && !ft.b1 && !ft.b2;
+  bool e8 = e8On && !E8_HOLD && e8Model && !ft.relu && !ft.b1 && !ft.b2;
   static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
   static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
   static const bool gtWpackEnv = !(getenv("AF3_GT_WPACK") && !atoi(getenv("AF3_GT_WPACK")));
@@ -4752,48 +4802,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   // (dev/af3.md, 2026-12-13)
   // (not Helico: its structures stay inside the spread but its mean pLDDT falls 2.5 on every
   // seed, 87.91 -> 85.40 over twelve on 6MRR without an alignment, where AlphaFold 3 loses 0.29)
-  struct W8 { uint8_t* w1 = nullptr; uint8_t* w2 = nullptr, *w2q = nullptr; uint8_t* w1p = nullptr; float s1 = 1.f, s2 = 1.f; };
-  static LF_TLS std::map<std::pair<const half*, int>, W8> w8made;
-  static LF_TLS bool w8hook = false;
-  if (!w8hook) { FORGET_HOOKS.push_back([] { for (auto& kv : w8made) { CK(cudaFreeAsync(kv.second.w1, STREAM)); CK(cudaFreeAsync(kv.second.w2, STREAM)); CK(cudaFreeAsync(kv.second.w2q, STREAM)); if (kv.second.w1p) CK(cudaFreeAsync(kv.second.w1p, STREAM)); } w8made.clear(); }); w8hook = true; }
-  W8 w8;
-  if (e8) {
-    const int trT = covTrim("tr1.", COV_BLOCK, C, w8TrimE8(1));
-    const int trT2 = covTrim("tr2.", COV_BLOCK, tr90::I, w8TrimE8(1));
-    // Defensively key both two-bit trims and both sites, even when the trim is zero.
-    const int cvKey = (covHas("tr1.", COV_BLOCK, C) ? 16 : 0) + (covHas("tr2.", COV_BLOCK, tr90::I) ? 32 : 0);
-    W8& m = w8made[std::make_pair(ft.W1, trT + 4 * trT2 + cvKey)];
-    if (!m.w1) {
-      const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
-      const half* k1 = ptc::kMajor(ft.W1, C, n1); const half* k2 = ptc::kMajor(ft.W2, tr90::I, C);
-      auto scaleOf = [&](const half* w, size_t cnt) {
-        static LF_TLS int* mx = nullptr; if (!mx) CK(cudaMalloc(&mx, 4));
-        CK(cudaMemsetAsync(mx, 0, 4, STREAM));
-        absMaxBitsK<<<(unsigned)((cnt + 255) / 256), 256, 0, STREAM>>>(w, cnt, mx);
-        int bits = 0; CK(cudaMemcpyAsync(&bits, mx, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-        float v; memcpy(&v, &bits, 4);
-        return v > 0.f ? exp2f(floorf(log2f(448.f / v))) : 1.f;
-      };
-      m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
-      CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
-      CovTmp cv1, cv2;
-      k1 = covRound(cv1, "tr1.", COV_BLOCK, k1, 1, C, C, n1, m.s1, trT, STREAM);
-      k2 = covRound(cv2, "tr2.", COV_BLOCK, k2, 1, tr90::I, tr90::I, C, m.s2, trT2, STREAM);
-      packMark();
-      packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C, trT);
-      // (goutTrans3K AB: row 64 b + 32 u + t <- W1 row u * I + 32 b + t, gate u = 0, up u = 1)
-      CK(cudaMalloc(&m.w1p, (size_t)n1 * C));
-      for (int b = 0; b < tr90::I / 32; ++b)
-        for (int u = 0; u < 2; ++u)
-          packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C, trT);
-      for (int j = 0; j < NH / 2; ++j)      // (step j: [C outputs][the step's 128 hidden])
-        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128, trT2);
-      CK(cudaMalloc(&m.w2q, (size_t)(NH / 2) * C * 128));
-      for (int j = 0; j < NH / 2; ++j)      // (the same at s2 / 4: goutTrans3K HACC_ALL)
-        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128, trT2);
-    }
-    w8 = m;
-  }
+  TransW8 w8 = e8 ? getTransW8(ft.W1, ft.W2) : TransW8{};
+  if (e8 && !w8.w1) e8 = false;
   auto fillE8 = [&](ParamsT& p) {
     if (!e8) return;
     const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
@@ -4841,9 +4851,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       bool goE8 = false;
+      std::pair<const uint8_t*, float> wg8{ nullptr, 1.f };
       if (gt3Ab() && goutE8On()) {
         auto wo8 = packGoE8(ptc::kMajor(Wout, C, C));
-        auto wg8 = packGoE8(ptc::kMajor(go.Wq, C, gin90::NQ) + (size_t)384 * C);
+        wg8 = packGoE8(ROWCOL.have ? gtGateFold(go.Wq, go.gamma, go.beta) : (ptc::kMajor(go.Wq, C, gin90::NQ) + (size_t)384 * C));
         if (wo8.first && wg8.first) {
           p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wo8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
           p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wg8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -4875,11 +4886,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
               if (!q.x8 || !tr || q0 != 0 || rows != (size_t)n * n) { fprintf(stderr, "goutTrans3: 8a2 row+col cannot launch here (edge n=%d x8=%d)\n", n, (int)q.x8); lfExit(1); }
               auto woR8 = packGoE8(ptc::kMajor(ROWCOL.Wout, C, C));
               auto wgR8 = packGoE8(gtGateFold(ROWCOL.Wq, ROWCOL.gamma, ROWCOL.beta));
-              auto wgC8 = packGoE8(gtGateFold(go.Wq, go.gamma, go.beta));
+              const auto wgC8 = wg8;
               if (!woR8.first || !wgR8.first || !wgC8.first) { fprintf(stderr, "goutTrans3: 8a2 row+col packGoE8 failed (edge n=%d)\n", n); lfExit(1); }
-              const float e8hgC = 0.5f / (4.f * wgC8.second);
+              const float e8hgC = q.e8hg;
               const float e8hgR = 0.5f / (4.f * wgR8.second), e8ioR = 1.f / (2.f * woR8.second);
-              const CUtensorMap mwgColF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgC8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const CUtensorMap mwgColF = q.mwg;
               const CUtensorMap mwRowF  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, woR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
               const CUtensorMap mwgRowF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
               const bool pdl = (trunkPdlMask(true, n) & (1 << 5)) && pdlNow();
@@ -5126,9 +5137,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     }
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
     bool goE8 = false;
+    std::pair<const uint8_t*, float> wg8{ nullptr, 1.f };
     if (gt3Ab() && goutE8On()) {
       auto wo8 = packGoE8(ptc::kMajor(Wout, C, C));
-      auto wg8 = packGoE8(ptc::kMajor(go.Wq, C, gin90::NQ) + (size_t)384 * C);
+      wg8 = packGoE8(ROWCOL.have ? gtGateFold(go.Wq, go.gamma, go.beta) : (ptc::kMajor(go.Wq, C, gin90::NQ) + (size_t)384 * C));
       if (wo8.first && wg8.first) {
         p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wo8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
         p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wg8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -5157,11 +5169,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
               if (!q.x8 || !tr || q0 != 0 || rows != (size_t)n * n) { fprintf(stderr, "goutTrans3: 8a2 row+col cannot launch here (n=%d x8=%d)\n", n, (int)q.x8); lfExit(1); }
               auto woR8 = packGoE8(ptc::kMajor(ROWCOL.Wout, C, C));
               auto wgR8 = packGoE8(gtGateFold(ROWCOL.Wq, ROWCOL.gamma, ROWCOL.beta));
-              auto wgC8 = packGoE8(gtGateFold(go.Wq, go.gamma, go.beta));
+              const auto wgC8 = wg8;
               if (!woR8.first || !wgR8.first || !wgC8.first) { fprintf(stderr, "goutTrans3: 8a2 row+col packGoE8 failed (n=%d)\n", n); lfExit(1); }
-              const float e8hgC = 0.5f / (4.f * wgC8.second);
+              const float e8hgC = q.e8hg;
               const float e8hgR = 0.5f / (4.f * wgR8.second), e8ioR = 1.f / (2.f * woR8.second);
-              const CUtensorMap mwgColF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgC8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const CUtensorMap mwgColF = q.mwg;
               const CUtensorMap mwRowF  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, woR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
               const CUtensorMap mwgRowF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
               const bool pdl = (trunkPdlMask(true, n) & (1 << 5)) && pdlNow();

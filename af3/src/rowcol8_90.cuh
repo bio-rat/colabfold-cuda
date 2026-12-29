@@ -19,6 +19,13 @@
 #include <type_traits>
 #include "zstream.cuh"
 
+#ifndef LF_TLS
+#define LF_TLS thread_local
+#endif
+#ifndef CK
+#define CK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { fprintf(stderr, "CUDA %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); std::abort(); } } while (0)
+#endif
+
 #ifndef AF3_GT3_GSC
 #define AF3_GT3_GSC 0.03125f
 #endif
@@ -83,11 +90,6 @@ struct ParamsGT3TinB8 {
   float e8hgCol, e8ioCol, e8hgRow, e8ioRow;
   bool prePair;
 };
-
-inline bool genieOn() {
-  static const bool on = !(getenv("AF3_ROWCOL8_GENIE") && atoi(getenv("AF3_ROWCOL8_GENIE")) == 0);
-  return on;
-}
 
 #if defined(AF3_ROWCOL8_COMPILE_TU) || !__has_include("rowcol8_90_ext.flag")
 
@@ -227,64 +229,21 @@ __device__ __forceinline__ uint32_t packS8x4(float a, float b, float c, float d,
   return __byte_perm(__byte_perm(u0, u1, 0x0040u), __byte_perm(u2, u3, 0x0040u), 0x5410u);
 }
 
-// GENIE #8175981180 wgmma-arbitration-friendly moments: on f16 stream (zs::F16), pairs 2x f16x2
-// via HADD2 (max 2*10.8k = 21.6k << 65504, exact no-overflow) cutting FP32 FADD arbitration by 2x
-// with zero fallback branch; on bf16 stream, #433 bf16x2 HADD2/HFMA2.
-template <bool GENIE>
+template <bool GENIE = false>
 __device__ __forceinline__ void tileMoments16(const uint32_t (&x0)[16], const uint32_t (&x1)[16],
                                               float& s0, float& s1, float& q0, float& q1) {
-  if constexpr (GENIE && zs::F16) {
-    s0 = s1 = q0 = q1 = 0.f;
+  (void)GENIE;
+  s0 = s1 = q0 = q1 = 0.f;
 #pragma unroll
-    for (int nb = 0; nb < 16; nb += 2) {
-      const __half2 h0a = *reinterpret_cast<const __half2*>(&x0[nb]);
-      const __half2 h0b = *reinterpret_cast<const __half2*>(&x0[nb + 1]);
-      const __half2 h1a = *reinterpret_cast<const __half2*>(&x1[nb]);
-      const __half2 h1b = *reinterpret_cast<const __half2*>(&x1[nb + 1]);
-      const float2 ps0 = __half22float2(__hadd2(h0a, h0b));
-      const float2 ps1 = __half22float2(__hadd2(h1a, h1b));
-      s0 += ps0.x + ps0.y;
-      s1 += ps1.x + ps1.y;
-      const float2 f0a = __half22float2(h0a), f0b = __half22float2(h0b);
-      const float2 f1a = __half22float2(h1a), f1b = __half22float2(h1b);
-      q0 = fmaf(f0a.x, f0a.x, fmaf(f0a.y, f0a.y, fmaf(f0b.x, f0b.x, fmaf(f0b.y, f0b.y, q0))));
-      q1 = fmaf(f1a.x, f1a.x, fmaf(f1a.y, f1a.y, fmaf(f1b.x, f1b.x, fmaf(f1b.y, f1b.y, q1))));
-    }
-    s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
-    s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
-    q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
-    q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
-  } else if constexpr (GENIE && !zs::F16) {
-    __nv_bfloat162 sa0 = __float2bfloat162_rn(0.f), qa0 = sa0;
-    __nv_bfloat162 sa1 = sa0, qa1 = sa0;
-#pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      const __nv_bfloat162 u0 = *reinterpret_cast<const __nv_bfloat162*>(&x0[nb]);
-      const __nv_bfloat162 u1 = *reinterpret_cast<const __nv_bfloat162*>(&x1[nb]);
-      sa0 = __hadd2(sa0, u0); qa0 = __hfma2(u0, u0, qa0);
-      sa1 = __hadd2(sa1, u1); qa1 = __hfma2(u1, u1, qa1);
-    }
-    const float2 fs0 = __bfloat1622float2(sa0), fq0 = __bfloat1622float2(qa0);
-    const float2 fs1 = __bfloat1622float2(sa1), fq1 = __bfloat1622float2(qa1);
-    s0 = fs0.x + fs0.y; q0 = fq0.x + fq0.y;
-    s1 = fs1.x + fs1.y; q1 = fq1.x + fq1.y;
-    s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
-    s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
-    q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
-    q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
-  } else {
-    s0 = s1 = q0 = q1 = 0.f;
-#pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
-      s0 += a + b; s1 += c + d;
-      q0 = fmaf(a, a, fmaf(b, b, q0)); q1 = fmaf(c, c, fmaf(d, d, q1));
-    }
-    s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
-    s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
-    q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
-    q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
+  for (int nb = 0; nb < 16; ++nb) {
+    const float a = zs::lo(x0[nb]), b = zs::hi(x0[nb]), c = zs::lo(x1[nb]), d = zs::hi(x1[nb]);
+    s0 += a + b; s1 += c + d;
+    q0 = fmaf(a, a, fmaf(b, b, q0)); q1 = fmaf(c, c, fmaf(d, d, q1));
   }
+  s0 += __shfl_xor_sync(~0u, s0, 1); s0 += __shfl_xor_sync(~0u, s0, 2);
+  s1 += __shfl_xor_sync(~0u, s1, 1); s1 += __shfl_xor_sync(~0u, s1, 2);
+  q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
+  q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
 }
 
 template <int OFF, int SD>
@@ -2059,14 +2018,21 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
 }
 
 template <typename F>
-inline void setSmemAttr(F fn, size_t smemBytes) {
-  cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes);
+inline void ensureSmemAttr(uint64_t& attrMask, F fn, size_t smemBytes) {
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  const uint64_t bit = 1ull << (dev & 63);
+  if (!(attrMask & bit)) {
+    CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes));
+    attrMask |= bit;
+  }
 }
 
 template <typename F, typename P>
 inline void launchPdl(F fn, unsigned grid, unsigned block, size_t smemBytes, const P& p, cudaStream_t stream, bool pdl) {
   if (!pdl) {
     fn<<<dim3(grid), dim3(block), smemBytes, stream>>>(p);
+    CK(cudaGetLastError());
     return;
   }
   cudaLaunchAttribute attr{};
@@ -2079,7 +2045,7 @@ inline void launchPdl(F fn, unsigned grid, unsigned block, size_t smemBytes, con
   cfg.stream = stream;
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
-  cudaLaunchKernelEx(&cfg, fn, p);
+  CK(cudaLaunchKernelEx(&cfg, fn, p));
 }
 
 } // namespace detail
@@ -2089,8 +2055,8 @@ RC8_LINK void launch_ginColOnly90K8(const ParamsGC8& p, bool useLm, int sms, cud
   const int need = (p.tiles + detail::LayGC8::RW - 1) / detail::LayGC8::RW;
   const unsigned grid = (unsigned)(need < sms ? need : sms);
   constexpr size_t SM = (size_t)detail::LayGC8::SMEM;
-  static thread_local bool attr = false;
-  if (!attr) { detail::setSmemAttr(detail::ginColOnly90K8, SM); attr = true; }
+  static LF_TLS uint64_t attrMask = 0;
+  detail::ensureSmemAttr(attrMask, detail::ginColOnly90K8, SM);
   detail::launchPdl(detail::ginColOnly90K8, grid, 512u, SM, p, stream, pdl);
 }
 
@@ -2099,8 +2065,8 @@ RC8_LINK void launch_goutTrans3K8Both(const ParamsGT3B8& p, bool edge, int sms, 
   constexpr size_t SM = (size_t)detail::LayGT3B8::SMEM;
   auto go = [&](auto eTag) {
     constexpr bool E = decltype(eTag)::value;
-    static thread_local bool attr = false;
-    if (!attr) { detail::setSmemAttr(detail::goutTrans3K8Both<E, false>, SM); attr = true; }
+    static LF_TLS uint64_t attrMask = 0;
+    detail::ensureSmemAttr(attrMask, detail::goutTrans3K8Both<E, false>, SM);
     detail::launchPdl(detail::goutTrans3K8Both<E, false>, grid, 512u, SM, p, stream, pdl);
   };
   if (edge) go(std::true_type{});
@@ -2112,8 +2078,8 @@ RC8_LINK void launch_goutTrans3TinE8KBoth(const ParamsGT3TinB8& p, bool useI8, b
   constexpr size_t SM = (size_t)detail::LayGT3TinB8::SMEM;
   auto go = [&](auto iTag, auto eTag) {
     constexpr bool I = decltype(iTag)::value, E = decltype(eTag)::value;
-    static thread_local bool attr = false;
-    if (!attr) { detail::setSmemAttr(detail::goutTrans3TinE8KBoth<I, E, false>, SM); attr = true; }
+    static LF_TLS uint64_t attrMask = 0;
+    detail::ensureSmemAttr(attrMask, detail::goutTrans3TinE8KBoth<I, E, false>, SM);
     detail::launchPdl(detail::goutTrans3TinE8KBoth<I, E, false>, grid, 512u, SM, p, stream, pdl);
   };
   if (useI8) { if (edge) go(std::true_type{}, std::true_type{});  else go(std::true_type{}, std::false_type{}); }
