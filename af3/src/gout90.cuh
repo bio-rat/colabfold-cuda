@@ -7,6 +7,7 @@
 #pragma once
 #include <cuda/annotated_ptr>
 #include "gin90.cuh"
+#include "rowcol8_90.cuh"
 
 namespace gout90 {
 // ---- (fable #1176: the LN rows of the HACC_ALL transition kernels in e4m3's SUBNORMAL range) ----
@@ -387,6 +388,7 @@ struct RowCol {
 };
 inline LF_TLS RowCol ROWCOL;
 inline bool rowColEnv() { static const bool on = !(getenv("AF3_ROWCOL1") && !atoi(getenv("AF3_ROWCOL1"))); return on && lfmath::allowApprox2(); }
+inline bool rowCol8Env() { static const bool on = getenv("AF3_ROWCOL8") && atoi(getenv("AF3_ROWCOL8")) != 0; return on && lfmath::allowApprox2(); }
 // (#976 Step 2, AF3_GT_TIN=1: fuse PairTransition(block k) -> TriIn_Outgoing(block k+1) + inline LNH(block k))
 struct FuseTin8 {
   bool want = false, done = false;
@@ -4520,6 +4522,52 @@ inline bool willGath8Trans(int n, const half* Wout) {
   auto wg8 = packGoE8(ptc::kMajor(fl90::GATE_OUT.Wq, C, gin90::NQ) + (size_t)384 * C);
   return wo8.first != nullptr && wg8.first != nullptr;
 }
+inline bool willRowCol8K2(int n, const half* woutRow, const half* wqRow, const float* gRow, const float* bRow,
+                          const half* woutCol, const half* wqCol, const float* gCol, const float* bCol) {
+  static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
+  static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
+  static const bool e8On = fp8TriHopper() && !(getenv("AF3_GT_E8") && !atoi(getenv("AF3_GT_E8")));
+  static const bool pkOn = !(getenv("AF3_TR_PK") && !atoi(getenv("AF3_TR_PK")));
+  static const bool gtOptEnv = !(getenv("AF3_GT_OPT") && !atoi(getenv("AF3_GT_OPT")));
+  static const bool w2Res = !(getenv("AF3_GT3_W2RES") && !atoi(getenv("AF3_GT3_W2RES")));
+  static const bool gath8On = !(getenv("AF3_GATH8") && !atoi(getenv("AF3_GATH8")));
+  if (!rowCol8Env() || !enabled || !e8On || E8_HOLD || !gtOptEnv || !pkOn || !gt3Ab() || !goutE8On() || !gath8On) return false;
+  if (!goutTrans3W1hOn() || !w2Res || !goutTrans3HaccAllOn() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (hasW("trunk.embedder.helicoContact") || n < 64) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int rem = n & 63, bodyTilesRow = n / 64, tilesRow = (n + 63) / 64;
+  const int fullPairs = (n * tilesRow + 1) / 2;
+  const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
+  const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
+  static const bool e32On = !(getenv("AF3_GT_E32") && !atoi(getenv("AF3_GT_E32")));
+  const int erQ = rem <= 16 ? 4 : 2;
+  static const int e48Env = getenv("AF3_GT_E48") ? atoi(getenv("AF3_GT_E48")) : -1;
+  const bool e48 = (e48Env > 0 || (e48Env < 0 && gtE48Auto(n, sms))) && rem > 32 && rem <= 48;
+  const int fullEdgePairs = (n * bodyTilesRow + (e48 ? 3 * ((n + 3) / 4) : (n + erQ - 1) / erQ) + 1) / 2;
+  const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
+  static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
+  const bool edgeShape = edgeEnabled && rem > 0 && (rem <= 16 || (e32On && rem <= 32) || e48) && n >= 64;
+  const bool useEdge = edgeShape && (((edgeWaves < fWaves || (edgeWaves == fWaves && n >= 256)) && edgeWaves * 100 <= tWaves * 110) ||
+                                     (edgeOverUnfused && fWaves * 100 > tWaves * 110));
+  if (!useEdge && fWaves * 100 > tWaves * 110 && !gtNeverSplit()) return false;
+  bool use3 = false;
+  if (useEdge) {
+    const int er = (rem <= 16 || e48) ? 4 : 2;
+    const int tiles = n * bodyTilesRow + (e48 ? 3 * ((n + 3) / 4) : (n + er - 1) / er);
+    use3 = gt3Use(tiles, sms, true, er == 4 && !e48);
+  } else {
+    use3 = gt3Use(n * tilesRow, sms);
+  }
+  if (!use3) return false;
+  auto okPair = [&](const half* wo, const half* wq, const float* g, const float* b) -> bool {
+    auto wo8 = packGoE8(ptc::kMajor(wo, C, C));
+    auto wg8 = packGoE8(gtGateFold(wq, g, b));
+    if (!wo8.first || !wg8.first) return false;
+    const float e8hg = 0.5f / (4.f * wg8.second), e8io = 1.f / (2.f * wo8.second);
+    return e8hg >= 1.f / 2048.f && e8io >= 1.f / 512.f && (4.f / AF3_GT3_GSC) * e8hg <= 16384.f;
+  };
+  return okPair(woutRow, wqRow, gRow, bRow) && okPair(woutCol, wqCol, gCol, bCol);
+}
 inline bool willGath8Trans16(int n) {
   static const bool colO8On = !(getenv("AF3_COL_O8") && !atoi(getenv("AF3_COL_O8")));
   static const bool o8On = !(getenv("AF3_O8_E4M3") && !atoi(getenv("AF3_O8_E4M3")));
@@ -4823,7 +4871,63 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
             // (W2 at a quarter of its scale, the hidden values 4x larger: they stay above e4m3's subnormals and under its 448)
             auto q = p; q.inv2 = 4.f * p.inv2;
             q.m2e = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.w2q, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C, 1 }, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C * 128 }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-            if (gtTinEdgeOn(n) && FUSE_TIN8.want && !FUSE_TIN8.done && tr && q0 == 0 && rows == (size_t)n * n &&
+            if (ROWCOL.have) {
+              if (!q.x8 || !tr || q0 != 0 || rows != (size_t)n * n) { fprintf(stderr, "goutTrans3: 8a2 row+col cannot launch here (edge n=%d x8=%d)\n", n, (int)q.x8); lfExit(1); }
+              auto woR8 = packGoE8(ptc::kMajor(ROWCOL.Wout, C, C));
+              auto wgR8 = packGoE8(gtGateFold(ROWCOL.Wq, ROWCOL.gamma, ROWCOL.beta));
+              auto wgC8 = packGoE8(gtGateFold(go.Wq, go.gamma, go.beta));
+              if (!woR8.first || !wgR8.first || !wgC8.first) { fprintf(stderr, "goutTrans3: 8a2 row+col packGoE8 failed (edge n=%d)\n", n); lfExit(1); }
+              const float e8hgC = 0.5f / (4.f * wgC8.second);
+              const float e8hgR = 0.5f / (4.f * wgR8.second), e8ioR = 1.f / (2.f * woR8.second);
+              const CUtensorMap mwgColF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgC8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const CUtensorMap mwRowF  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, woR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const CUtensorMap mwgRowF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const bool pdl = (trunkPdlMask(true, n) & (1 << 5)) && pdlNow();
+              if (gtTinEdgeOn(n) && FUSE_TIN8.want && !FUSE_TIN8.done && FUSE_TIN8.L == n && FUSE_TIN8.win8 && FUSE_TIN8.a8 && FUSE_TIN8.b8 &&
+                  lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+                if (FUSE_TIN8.beforeLaunch) FUSE_TIN8.beforeLaunch();
+                rowcol8_90::ParamsGT3TinB8 pt{};
+                pt.mw = q.mw; pt.mwg = mwgColF; pt.m1p = q.m1p; pt.m2e = q.m2e;
+                pt.mwRow = mwRowF; pt.mwgRow = mwgRowF;
+                pt.mp     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.mx     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 1, (uint32_t)ew }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.m2     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ROWCOL.rowO, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.m2Edge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ROWCOL.rowO, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, (uint32_t)ew, (uint32_t)er }, CU_TENSOR_MAP_SWIZZLE_128B);
+                const int Lp = FUSE_TIN8.Lp;
+                const uint64_t plane = (uint64_t)Lp * Lp;
+                pt.mwtin  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.win8, { (uint64_t)C, 512, 1 }, { (uint64_t)C, (uint64_t)512 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.ma     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.a8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
+                pt.mb     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
+                pt.maEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.a8, { (uint64_t)Lp, (uint64_t)n, (uint64_t)C }, { (uint64_t)Lp, plane }, { (uint32_t)ew, (uint32_t)er, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+                pt.mbEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)n, (uint64_t)C }, { (uint64_t)Lp, plane }, { (uint32_t)ew, (uint32_t)er, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+                pt.gmT = q.gmT; pt.btT = q.btT; pt.mask = FUSE_TIN8.mask; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
+                pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhStride = FUSE_TIN8.lnhStride; pt.lnhHalf = FUSE_TIN8.lnhHalf;
+                pt.pvOvf = fl90::pvOvfPtr(); pt.xProp = q.xProp; pt.pOutProp = goutL2Prop(1);
+                pt.n = q.n; pt.a0 = q.a0; pt.tilesRow = q.tilesRow; pt.tiles = q.tiles; pt.pairs = q.pairs; pt.narrow = q.narrow;
+                pt.bodyTiles = q.bodyTiles; pt.er = q.er; pt.esub = q.esub; pt.Lp = Lp; pt.i8t = i8TrimMode();
+                pt.eps = q.eps; pt.inv1 = q.inv1; pt.inv2 = q.inv2;
+                pt.e8hgCol = e8hgC; pt.e8ioCol = q.e8io; pt.e8hgRow = e8hgR; pt.e8ioRow = e8ioR; pt.prePair = q.prePair != 0;
+                const bool useI8 = pt.i8A != nullptr && pt.i8B != nullptr;
+                rowcol8_90::launch_goutTrans3TinE8KBoth(pt, useI8, true, sms, STREAM, pdl);
+                FUSE_TIN8.done = true; FUSE_TIN8.i8Ran = useI8; FUSE_TIN8.i8Able = true; FUSE_TIN8.lnhDone = pt.lnhW != nullptr;
+              } else {
+                rowcol8_90::ParamsGT3B8 pb{};
+                pb.mx = q.mx; pb.mp = q.mp; pb.mw = q.mw; pb.mwg = mwgColF; pb.m1p = q.m1p; pb.m2e = q.m2e;
+                pb.mwRow = mwRowF; pb.mwgRow = mwgRowF; pb.mxEdge = q.mxEdge; pb.mpEdge = q.mpEdge;
+                pb.m2     = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ROWCOL.rowO, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pb.m2Edge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ROWCOL.rowO, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 1, (uint32_t)ew }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pb.gmT = q.gmT; pb.btT = q.btT; pb.pvOvf = fl90::pvOvfPtr();
+                pb.xProp = q.xProp; pb.pOutProp = q.pOutProp; pb.pOutFrac = q.pOutFrac;
+                pb.n = q.n; pb.a0 = q.a0; pb.tilesRow = q.tilesRow; pb.tiles = q.tiles; pb.pairs = q.pairs; pb.narrow = q.narrow;
+                pb.bodyTiles = q.bodyTiles; pb.er = q.er; pb.esub = q.esub;
+                pb.eps = q.eps; pb.inv1 = q.inv1; pb.inv2 = q.inv2;
+                pb.e8hgCol = e8hgC; pb.e8ioCol = q.e8io; pb.e8hgRow = e8hgR; pb.e8ioRow = e8ioR; pb.prePair = q.prePair != 0;
+                rowcol8_90::launch_goutTrans3K8Both(pb, true, sms, STREAM, pdl);
+              }
+              ROWCOL = {};
+            } else if (gtTinEdgeOn(n) && FUSE_TIN8.want && !FUSE_TIN8.done && tr && q0 == 0 && rows == (size_t)n * n &&
                 FUSE_TIN8.L == n && FUSE_TIN8.win8 && FUSE_TIN8.a8 && FUSE_TIN8.b8 &&
                 lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
               static LF_TLS bool attrTinE = false;
@@ -5049,7 +5153,56 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
             // (W2 at a quarter of its scale, the hidden values 4x larger: they stay above e4m3's subnormals and under its 448)
             auto q = p; q.inv2 = 4.f * p.inv2;
             q.m2e = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.w2q, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C, 1 }, { 128, (uint64_t)(tr90::I / tr90::BH / 2) * gout90::C * 128 }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-            if (FUSE_TIN8.want && !FUSE_TIN8.done && tr && q0 == 0 && rows == (size_t)n * n &&
+            if (ROWCOL.have) {
+              if (!q.x8 || !tr || q0 != 0 || rows != (size_t)n * n) { fprintf(stderr, "goutTrans3: 8a2 row+col cannot launch here (n=%d x8=%d)\n", n, (int)q.x8); lfExit(1); }
+              auto woR8 = packGoE8(ptc::kMajor(ROWCOL.Wout, C, C));
+              auto wgR8 = packGoE8(gtGateFold(ROWCOL.Wq, ROWCOL.gamma, ROWCOL.beta));
+              auto wgC8 = packGoE8(gtGateFold(go.Wq, go.gamma, go.beta));
+              if (!woR8.first || !wgR8.first || !wgC8.first) { fprintf(stderr, "goutTrans3: 8a2 row+col packGoE8 failed (n=%d)\n", n); lfExit(1); }
+              const float e8hgC = 0.5f / (4.f * wgC8.second);
+              const float e8hgR = 0.5f / (4.f * wgR8.second), e8ioR = 1.f / (2.f * woR8.second);
+              const CUtensorMap mwgColF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgC8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const CUtensorMap mwRowF  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, woR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const CUtensorMap mwgRowF = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, wgR8.first, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+              const bool pdl = (trunkPdlMask(true, n) & (1 << 5)) && pdlNow();
+              if (FUSE_TIN8.want && !FUSE_TIN8.done && FUSE_TIN8.L == n && FUSE_TIN8.win8 && FUSE_TIN8.a8 && FUSE_TIN8.b8 &&
+                  lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+                if (FUSE_TIN8.beforeLaunch) FUSE_TIN8.beforeLaunch();
+                rowcol8_90::ParamsGT3TinB8 pt{};
+                pt.mw = q.mw; pt.mwg = mwgColF; pt.m1p = q.m1p; pt.m2e = q.m2e;
+                pt.mwRow = mwRowF; pt.mwgRow = mwgRowF;
+                pt.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ROWCOL.rowO, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                const int Lp = FUSE_TIN8.Lp;
+                const uint64_t plane = (uint64_t)Lp * Lp;
+                pt.mwtin = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.win8, { (uint64_t)C, 512, 1 }, { (uint64_t)C, (uint64_t)512 * C }, { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pt.ma    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.a8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
+                pt.mb    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_TIN8.b8, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_64B);
+                pt.gmT = q.gmT; pt.btT = q.btT; pt.mask = FUSE_TIN8.mask; pt.i8A = FUSE_TIN8.i8A; pt.i8B = FUSE_TIN8.i8B;
+                pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhStride = FUSE_TIN8.lnhStride; pt.lnhHalf = FUSE_TIN8.lnhHalf;
+                pt.pvOvf = fl90::pvOvfPtr(); pt.xProp = q.xProp; pt.pOutProp = goutL2Prop(1);
+                pt.n = q.n; pt.a0 = q.a0; pt.tilesRow = q.tilesRow; pt.tiles = q.tiles; pt.pairs = q.pairs; pt.narrow = q.narrow;
+                pt.Lp = Lp; pt.i8t = i8TrimMode();
+                pt.eps = q.eps; pt.inv1 = q.inv1; pt.inv2 = q.inv2;
+                pt.e8hgCol = e8hgC; pt.e8ioCol = q.e8io; pt.e8hgRow = e8hgR; pt.e8ioRow = e8ioR; pt.prePair = q.prePair != 0;
+                const bool useI8 = pt.i8A != nullptr && pt.i8B != nullptr;
+                rowcol8_90::launch_goutTrans3TinE8KBoth(pt, useI8, false, sms, STREAM, pdl);
+                FUSE_TIN8.done = true; FUSE_TIN8.i8Ran = useI8; FUSE_TIN8.i8Able = true; FUSE_TIN8.lnhDone = pt.lnhW != nullptr;
+              } else {
+                rowcol8_90::ParamsGT3B8 pb{};
+                pb.mx = q.mx; pb.mp = q.mp; pb.mw = q.mw; pb.mwg = mwgColF; pb.m1p = q.m1p; pb.m2e = q.m2e;
+                pb.mwRow = mwRowF; pb.mwgRow = mwgRowF;
+                pb.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ROWCOL.rowO, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C, (uint64_t)n * C }, { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                pb.gmT = q.gmT; pb.btT = q.btT; pb.pvOvf = fl90::pvOvfPtr();
+                pb.xProp = q.xProp; pb.pOutProp = q.pOutProp; pb.pOutFrac = q.pOutFrac;
+                pb.n = q.n; pb.a0 = q.a0; pb.tilesRow = q.tilesRow; pb.tiles = q.tiles; pb.pairs = q.pairs; pb.narrow = q.narrow;
+                pb.eps = q.eps; pb.inv1 = q.inv1; pb.inv2 = q.inv2;
+                pb.e8hgCol = e8hgC; pb.e8ioCol = q.e8io; pb.e8hgRow = e8hgR; pb.e8ioRow = e8ioR; pb.prePair = q.prePair != 0;
+                rowcol8_90::launch_goutTrans3K8Both(pb, false, sms, STREAM, pdl);
+              }
+              ROWCOL = {};
+            } else if (FUSE_TIN8.want && !FUSE_TIN8.done && tr && q0 == 0 && rows == (size_t)n * n &&
                 FUSE_TIN8.L == n && FUSE_TIN8.win8 && FUSE_TIN8.a8 && FUSE_TIN8.b8 &&
                 lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
               static LF_TLS bool attrTin = false;

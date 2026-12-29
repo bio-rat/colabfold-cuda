@@ -2467,6 +2467,206 @@ inline int ggCf(const ParamsGG& p) {
   if (!p.tt && !p.tto && !p.v8t && !p.v8only && !p.kv8p && !p.k8tOn && !p.blk32kOn && !p.blk32kOnly) return 1;
   return 0;
 }
+struct GgQkvS8W { const int8_t* wQkv = nullptr; const int8_t* wB = nullptr; const float* dSc = nullptr; };
+inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB) {
+  static LF_TLS std::map<std::pair<const half*, const half*>, GgQkvS8W> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& e : made) if (e.second.wQkv) CK(cudaFreeAsync(const_cast<int8_t*>(e.second.wQkv), STREAM));
+      made.clear();
+    });
+    hooked = true;
+  }
+  const std::pair<const half*, const half*> key{ dQkv, dB };
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  static LF_TLS cudaStream_t side = nullptr;
+  cudaStream_t strm = STREAM;
+  if (cap != cudaStreamCaptureStatusNone) {
+    if (!side) CK(cudaStreamCreate(&side));
+    strm = side;
+  } else {
+    CK(cudaStreamSynchronize(STREAM));
+  }
+  std::vector<half> hQkv(384 * 128), hB(4 * 128);
+  CK(cudaMemcpyAsync(hQkv.data(), dQkv, hQkv.size() * 2, cudaMemcpyDeviceToHost, strm));
+  CK(cudaMemcpyAsync(hB.data(), dB, hB.size() * 2, cudaMemcpyDeviceToHost, strm));
+  CK(cudaStreamSynchronize(strm));
+  auto quantRowComp = [](const half* srcRow, double st, int8_t* dstPerm) {
+    double v[128], dl[128], S = 0.0;
+    int t[128];
+    for (int k = 0; k < 128; ++k) {
+      v[k] = (double)__half2float(srcRow[k]) / st;
+      int qv = (int)std::nearbyint(v[k]);
+      if (qv < -127) qv = -127;
+      if (qv > 127) qv = 127;
+      t[k] = qv;
+      dl[k] = (double)qv - v[k];
+      S += dl[k];
+    }
+    const double kD = 128.0 / 127.0, kS = 1.0 / 16.0 - 1.0 / 127.0;
+    for (int iter = 0; iter < 512; ++iter) {
+      const int dir = S > 0.0 ? -1 : 1;
+      double best = 0.0;
+      int bk = -1;
+      for (int k = 0; k < 128; ++k) {
+        const int u = t[k] + dir;
+        if (u < -127 || u > 127) continue;
+        const double d2 = (double)u - v[k];
+        const double nS = S - dl[k] + d2;
+        const double dJ = kD * (d2 * d2 - dl[k] * dl[k]) + kS * (nS * nS - S * S);
+        if (dJ < best) { best = dJ; bk = k; }
+      }
+      if (bk < 0) break;
+      t[bk] += dir;
+      const double d2 = (double)t[bk] - v[bk];
+      S += d2 - dl[bk];
+      dl[bk] = d2;
+    }
+    for (int k = 0; k < 128; ++k) {
+      const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+      dstPerm[k] = (int8_t)t[ch];
+    }
+  };
+  std::vector<uint8_t> packed(384 * 128 + 4 * 128 + 16 * 4, 0);
+  int8_t* pQkv = reinterpret_cast<int8_t*>(packed.data());
+  int8_t* pB   = pQkv + 384 * 128;
+  float*  pSc  = reinterpret_cast<float*>(packed.data() + 384 * 128 + 4 * 128);
+  for (int grp = 0; grp < 12; ++grp) {
+    double gmx = 0.0;
+    for (int r = 0; r < 32; ++r) {
+      const half* row = hQkv.data() + (size_t)(grp * 32 + r) * 128;
+      for (int k = 0; k < 128; ++k) {
+        const double av = std::fabs((double)__half2float(row[k]));
+        if (!std::isfinite(av)) return made[key] = GgQkvS8W{};
+        if (av > gmx) gmx = av;
+      }
+    }
+    const double st = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
+    pSc[grp] = (gmx > 0.0) ? (float)st : 0.f;
+    for (int r = 0; r < 32; ++r) {
+      const int n = grp * 32 + r;
+      if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)n * 128, st, pQkv + (size_t)n * 128);
+    }
+  }
+  for (int r = 0; r < 4; ++r) {
+    double rmx = 0.0;
+    const half* row = hB.data() + (size_t)r * 128;
+    for (int k = 0; k < 128; ++k) {
+      const double av = std::fabs((double)__half2float(row[k]));
+      if (!std::isfinite(av)) return made[key] = GgQkvS8W{};
+      if (av > rmx) rmx = av;
+    }
+    const double st = (rmx > 0.0) ? (rmx / 127.0) : 1.0;
+    pSc[12 + r] = (rmx > 0.0) ? (float)st : 0.f;
+    if (rmx > 0.0) quantRowComp(row, st, pB + (size_t)r * 128);
+  }
+  uint8_t* dev = nullptr;
+  CK(cudaMalloc(&dev, packed.size()));
+  CK(cudaMemcpyAsync(dev, packed.data(), packed.size(), cudaMemcpyHostToDevice, strm));
+  CK(cudaStreamSynchronize(strm));
+  GgQkvS8W out{ reinterpret_cast<const int8_t*>(dev),
+                reinterpret_cast<const int8_t*>(dev + 384 * 128),
+                reinterpret_cast<const float*>(dev + 384 * 128 + 4 * 128) };
+  return made[key] = out;
+}
+
+inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ,
+                           const half* WqCol, const half* WbCol, half* out, half* bias,
+                           int n, int stride, bool swapBias, float qs) {
+  fl90::V8T_BUF = nullptr; fl90::V8T_L = 0; fl90::V8T_T = 0; fl90::V8T_ONLY = false; fl90::V8T_BIAST = false;
+  fl90::BLK32K_BUF = nullptr; fl90::BLK32K_L = 0; fl90::BLK32K_T = 0; fl90::BLK32K_ONLY = false;
+  fl90::LM64_KV_BUF = nullptr; fl90::LM64_KV_L = 0;
+  fl90::LM64_BLK32K_BUF = nullptr; fl90::LM64_BLK32K_L = 0;
+  fl90::TRI_KEY_FUSED_IRREG = nullptr; fl90::TRI_KEY_FUSED_NIRREG = 0;
+  fl90::Q_COMPACT = false; fl90::Q_PACKED = false; fl90::Q8_16_ARMED = false; fl90::BIAST16 = false;
+  if (!pair || !gmQ || !btQ || !WqCol || !WbCol || !out || !bias || qs <= 0.f || n < fl90::qkv8MinL()) return false;
+  static const int pv8 = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
+  const float vs = fl90::pvHaccVScale(n, 4, 32, true, true);
+  if (!(pv8 >= 4 && fl90::v8tWindow(n, pv8) && fl90::kv8pOn(n) && fl90::compactQEnv() > 0 &&
+        fl90::v8onlyEnv() && fl90::v8onlySafe(vs) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)) return false;
+  const float vShiftC = qkvVShift(vs, n, true);
+  const half* wqF = foldZeroSumRows(WqCol, gin90::NQ, 0, 384, gmQ, btQ, qkvKShift(n, vs != 1.f), vShiftC * (1.f / 32.f));
+  const half* wbF = foldZeroSumRows(WbCol, 16, 0, 4, gmQ, btQ);
+  const GgQkvS8W qs8 = ggQkvS8Pack(wqF, wbF);
+  if (!qs8.wQkv || !qs8.wB || !qs8.dSc) return false;
+  const int T = (n + 63) / 64;
+  const int n4 = fl90::kv8pRows(n);
+  const uint64_t RT = (uint64_t)(n4 >> 2) * (uint64_t)T;
+  if (fl90::compactQEnv() >= 2) fl90::kv8pRoom(n, T);
+  uint8_t* buf = (fl90::compactQEnv() >= 2) ? reinterpret_cast<uint8_t*>(out) + (size_t)128 * n * n
+               : fl90::v8tScratch(0, (size_t)2 * n4 * T * 8192u);
+  if (!buf) return false;
+  fl90::kv8pPadFill(buf, n, T);
+  rowcol8_90::ParamsGC8 p{};
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
+                    { (uint64_t)C, (uint64_t)n, (uint64_t)n },
+                    { (uint64_t)C * 2, (uint64_t)n * C * 2 },
+                    { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qs8.wQkv,
+                       { (uint64_t)C, 384, 1 },
+                       { (uint64_t)C, (uint64_t)384 * C },
+                       { 128, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mk8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf,
+                      { 128, 32 * RT, 4 }, { 512, 16384 * RT },
+                      { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mv8t = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, buf,
+                      { 512, 8 * RT, 4 }, { 2048, 16384 * RT },
+                      { 128, 4, 4 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  const bool qPk = fl90::qPackedOn(n);
+  if (qPk) {
+    p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, out,
+                       { 32, (uint64_t)n, (uint64_t)n, 4 },
+                       { 32, (uint64_t)n * 32, (uint64_t)n * n * 32 },
+                       { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  } else {
+    p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out,
+                       { 128, (uint64_t)n, (uint64_t)n },
+                       { 128, (uint64_t)n * 128 },
+                       { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  }
+  p.wbKm = qs8.wB; p.dSc = qs8.dSc; p.bias = bias;
+  p.n = n; p.T = T; p.tiles = n * T; p.stride = stride;
+  p.q8s = 0.25f * qs; p.qPk = qPk;
+  p.kvrnd8 = kvRnd8Mode(n);
+  if (p.kvrnd8) p.pvOvf = fl90::pvOvfPtr();
+  p.qkvProp = goutL2Prop((goutL2Mask() & 8) ? 2 : 0);
+  const bool biasT = fl90::biasTEnv() && !swapBias &&
+      ((n >= 769 && (T == 13 || (n >= 961 && (T % 4) != 1))) ||
+       fl90::s8New4(n) || fl90::s8Q4(n) || fl90::flS8_400(n) ||
+       (fl90::flS8_4x4_600() && n >= 577 && n <= 640));
+  p.swap = biasT ? false : !swapBias;
+  if (p.swap) CK(cudaMemsetAsync(bias, 0, (size_t)4 * n * stride * 2, STREAM));
+  if (fl90::SPARSE_PASS && !fl90::TRI_KEY_PASS && fl90::spLm64Env() > 0 && fl90::spLm64FuseEnv() > 0 &&
+      (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 9) && n >= fl90::spMinNEnv() && T >= 4 && T <= 32) {
+    const int rg4Lm = n4 >> 2;
+    uint8_t* lmBuf = fl90::lm64Scratch(0, (size_t)4 * (size_t)rg4Lm * 16384u);
+    fl90::lm64PadZero(lmBuf, n);
+    p.lmKvDst = lmBuf; p.lmRg4 = rg4Lm;
+    fl90::LM64_KV_BUF = lmBuf; fl90::LM64_KV_L = n;
+  }
+  fl90::V8T_BUF = buf; fl90::V8T_L = n; fl90::V8T_T = T;
+  fl90::V8T_ONLY = true; fl90::V8T_BIAST = biasT;
+  fl90::Q_COMPACT = true; fl90::Q_PACKED = qPk;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const bool pdl = (trunkPdlMask(true, n) & (1 << 4)) && pdlNow();
+  rowcol8_90::launch_ginColOnly90K8(p, p.lmKvDst != nullptr, sms, STREAM, pdl);
+  fl90::GATE_OUT.in = true;
+  fl90::GATE_OUT.k8 = true;
+  fl90::GATE_OUT.q8 = true;
+  fl90::GATE_OUT.qh = false;
+  fl90::GATE_OUT.vScale = vs;
+  fl90::GATE_OUT.vShift = vShiftC;
+  fl90::GATE_OUT.Wq = WqCol;
+  fl90::GATE_OUT.gamma = gmQ;
+  fl90::GATE_OUT.beta = btQ;
+  fl90::GATE_OUT.qb = nullptr;
+  return true;
+}
+
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -2507,112 +2707,6 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   bool goE8 = false;
   const half* wqFoldPtr = nullptr;
   const half* wbFoldPtr = nullptr;
-  struct GgQkvS8W { const int8_t* wQkv = nullptr; const int8_t* wB = nullptr; const float* dSc = nullptr; };
-  auto ggQkvS8Pack = [](const half* dQkv, const half* dB) -> GgQkvS8W {
-    static LF_TLS std::map<std::pair<const half*, const half*>, GgQkvS8W> made;
-    static LF_TLS bool hooked = false;
-    if (!hooked) {
-      FORGET_HOOKS.push_back([] {
-        for (auto& e : made) if (e.second.wQkv) CK(cudaFreeAsync(const_cast<int8_t*>(e.second.wQkv), STREAM));
-        made.clear();
-      });
-      hooked = true;
-    }
-    const std::pair<const half*, const half*> key{ dQkv, dB };
-    auto it = made.find(key);
-    if (it != made.end()) return it->second;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    CK(cudaStreamIsCapturing(STREAM, &cap));
-    static LF_TLS cudaStream_t side = nullptr;
-    cudaStream_t strm = STREAM;
-    if (cap != cudaStreamCaptureStatusNone) {
-      if (!side) CK(cudaStreamCreate(&side));
-      strm = side;
-    } else {
-      CK(cudaStreamSynchronize(STREAM));
-    }
-    std::vector<half> hQkv(384 * 128), hB(4 * 128);
-    CK(cudaMemcpyAsync(hQkv.data(), dQkv, hQkv.size() * 2, cudaMemcpyDeviceToHost, strm));
-    CK(cudaMemcpyAsync(hB.data(), dB, hB.size() * 2, cudaMemcpyDeviceToHost, strm));
-    CK(cudaStreamSynchronize(strm));
-    auto quantRowComp = [](const half* srcRow, double st, int8_t* dstPerm) {
-      double v[128], dl[128], S = 0.0;
-      int t[128];
-      for (int k = 0; k < 128; ++k) {
-        v[k] = (double)__half2float(srcRow[k]) / st;
-        int qv = (int)std::nearbyint(v[k]);
-        if (qv < -127) qv = -127;
-        if (qv > 127) qv = 127;
-        t[k] = qv;
-        dl[k] = (double)qv - v[k];
-        S += dl[k];
-      }
-      const double kD = 128.0 / 127.0, kS = 1.0 / 16.0 - 1.0 / 127.0;
-      for (int iter = 0; iter < 512; ++iter) {
-        const int dir = S > 0.0 ? -1 : 1;
-        double best = 0.0;
-        int bk = -1;
-        for (int k = 0; k < 128; ++k) {
-          const int u = t[k] + dir;
-          if (u < -127 || u > 127) continue;
-          const double d2 = (double)u - v[k];
-          const double nS = S - dl[k] + d2;
-          const double dJ = kD * (d2 * d2 - dl[k] * dl[k]) + kS * (nS * nS - S * S);
-          if (dJ < best) { best = dJ; bk = k; }
-        }
-        if (bk < 0) break;
-        t[bk] += dir;
-        const double d2 = (double)t[bk] - v[bk];
-        S += d2 - dl[bk];
-        dl[bk] = d2;
-      }
-      for (int k = 0; k < 128; ++k) {
-        const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
-        dstPerm[k] = (int8_t)t[ch];
-      }
-    };
-    std::vector<uint8_t> packed(384 * 128 + 4 * 128 + 16 * 4, 0);
-    int8_t* pQkv = reinterpret_cast<int8_t*>(packed.data());
-    int8_t* pB   = pQkv + 384 * 128;
-    float*  pSc  = reinterpret_cast<float*>(packed.data() + 384 * 128 + 4 * 128);
-    for (int grp = 0; grp < 12; ++grp) {
-      double gmx = 0.0;
-      for (int r = 0; r < 32; ++r) {
-        const half* row = hQkv.data() + (size_t)(grp * 32 + r) * 128;
-        for (int k = 0; k < 128; ++k) {
-          const double av = std::fabs((double)__half2float(row[k]));
-          if (!std::isfinite(av)) return made[key] = GgQkvS8W{};
-          if (av > gmx) gmx = av;
-        }
-      }
-      const double st = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
-      pSc[grp] = (gmx > 0.0) ? (float)st : 0.f;
-      for (int r = 0; r < 32; ++r) {
-        const int n = grp * 32 + r;
-        if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)n * 128, st, pQkv + (size_t)n * 128);
-      }
-    }
-    for (int r = 0; r < 4; ++r) {
-      double rmx = 0.0;
-      const half* row = hB.data() + (size_t)r * 128;
-      for (int k = 0; k < 128; ++k) {
-        const double av = std::fabs((double)__half2float(row[k]));
-        if (!std::isfinite(av)) return made[key] = GgQkvS8W{};
-        if (av > rmx) rmx = av;
-      }
-      const double st = (rmx > 0.0) ? (rmx / 127.0) : 1.0;
-      pSc[12 + r] = (rmx > 0.0) ? (float)st : 0.f;
-      if (rmx > 0.0) quantRowComp(row, st, pB + (size_t)r * 128);
-    }
-    uint8_t* dev = nullptr;
-    CK(cudaMalloc(&dev, packed.size()));
-    CK(cudaMemcpyAsync(dev, packed.data(), packed.size(), cudaMemcpyHostToDevice, strm));
-    CK(cudaStreamSynchronize(strm));
-    GgQkvS8W out{ reinterpret_cast<const int8_t*>(dev),
-                  reinterpret_cast<const int8_t*>(dev + 384 * 128),
-                  reinterpret_cast<const float*>(dev + 384 * 128 + 4 * 128) };
-    return made[key] = out;
-  };
   static const int ggQkv8Env = getenv("AF3_GG_QKV8") ? atoi(getenv("AF3_GG_QKV8")) : 1;
   auto armGgQkv8 = [&](ParamsGG& p) -> bool {
     if (!wqFoldPtr || !wbFoldPtr) return false;
