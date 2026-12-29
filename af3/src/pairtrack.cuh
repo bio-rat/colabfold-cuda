@@ -3141,7 +3141,6 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       };
       const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
       if (gtTinOn && (gout90::FUSE_GIN.done || (gout90::ROWCOL.have && fp8TriHopper())) &&
-          !(gout90::ROWCOL.have && (n & 63) != 0 && !gout90::gtTinEdgeOn(n)) &&
           tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
           gout90::canFuseTin8(n) &&
           !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
