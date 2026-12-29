@@ -850,17 +850,20 @@ inline double effectiveAtomTomaSigma() {
 }
 
 // Opt-in host-only per-fold MSA C^occ / recursive per-chain C^span guard context for diffusion + atom-ToMA
-// (all flags default 0 = off -> zero work, byte-exact stock C358).
+// (all flags default 0 = off -> zero work, byte-exact stock C360; AF3_COCC_SPAN and AF3_TOMA_SHORT_MAX are
+//  sub-options of AF3_TOMA_COCC / AF3_ATOM_TOMA_COCC).
 struct TomaCoccCtx {
   bool valid = false;
   bool hasNA = false;
   bool hasWeakIface = false;
+  bool spanKeepExplicit = false;
   int n = 0;
   int nCh = 0;
   int spanMode = 0;
   int nDomains = 0;
   int nOverhangs = 0;
   float minChainCocc = 1.f;
+  float spanKeep = -1.f;
   std::vector<float> chainPct;
 };
 inline LF_TLS TomaCoccCtx TOMA_COCC_CTX;
@@ -885,29 +888,35 @@ inline void prepareTomaCoccCtx(int n) {
   const int* isMod = (M.has("batch.isModified") && M.len("batch.isModified") >= sn) ? M.i("batch.isModified") : nullptr;
   auto isLive = [&](int i) -> bool { return !seqMask || (size_t)i >= seqMaskLen || seqMask[i] > 0.f; };
 
+  // Group standard protein tokens by distinct asymId so internal PTMs / masked residues do not split a chain.
   std::vector<uint8_t> stdProt(n, 0);
-  std::vector<int> chainIdOf(n, -1), chainStart, chainEnd;
+  std::vector<int> chainIdOf(n, -1), chainAsym;
+  std::vector<std::vector<int>> chainToks;
+  std::map<int, int> asymToCid, asymFullLen;
   bool hasNA = false;
   for (int i = 0; i < n; ++i) {
     if ((isDna && isDna[i]) || (isRna && isRna[i])) hasNA = true;
-    const bool sp = isLive(i) && !(isLig && isLig[i]) && !(isDna && isDna[i]) &&
-                    !(isRna && isRna[i]) && !(isMod && isMod[i]);
+    const bool liveProtChain = isLive(i) && !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]);
+    if (asymId && liveProtChain) asymFullLen[asymId[i]]++;
+    const bool sp = liveProtChain && !(isMod && isMod[i]);
     stdProt[i] = sp ? 1 : 0;
-  }
-  if (asymId) {
-    int i = 0;
-    while (i < n) {
-      if (!stdProt[i]) { ++i; continue; }
-      int segEnd = i + 1;
+    if (asymId && sp) {
       const int ch = asymId[i];
-      while (segEnd < n && stdProt[segEnd] && asymId[segEnd] == ch) ++segEnd;
-      const int cid = (int)chainStart.size();
-      chainStart.push_back(i); chainEnd.push_back(segEnd);
-      for (int k = i; k < segEnd; ++k) chainIdOf[k] = cid;
-      i = segEnd;
+      auto it = asymToCid.find(ch);
+      int cid = -1;
+      if (it == asymToCid.end()) {
+        cid = (int)chainToks.size();
+        asymToCid[ch] = cid;
+        chainAsym.push_back(ch);
+        chainToks.emplace_back();
+      } else {
+        cid = it->second;
+      }
+      chainToks[cid].push_back(i);
+      chainIdOf[i] = cid;
     }
   }
-  const int nCh = (int)chainStart.size();
+  const int nCh = (int)chainToks.size();
   ctx.valid = true; ctx.n = n; ctx.nCh = nCh; ctx.hasNA = hasNA; ctx.spanMode = spMode;
   ctx.chainPct.assign(n, 0.f);
   if (nCh <= 0) return;
@@ -968,12 +977,12 @@ inline void prepareTomaCoccCtx(int n) {
     return (float)inter / sqrtf(wDiag[i] * wDiag[j]);
   };
 
-  // Global pass: per-chain core pivot & cross-chain co-occurrence (hasWeakIface)
+  // Global pass: per-chain core pivot & cross-chain co-occurrence across distinct asymIds (hasWeakIface)
   std::vector<int> chainCorePivot(nCh, -1);
   for (int c = 0; c < nCh; ++c) {
-    const int a = chainStart[c], b = chainEnd[c];
-    int bestP = a; float bestW = -1.f;
-    for (int i = a; i < b; ++i) if (wDiag[i] > bestW) { bestW = wDiag[i]; bestP = i; }
+    const auto& toks = chainToks[c];
+    int bestP = toks[0]; float bestW = -1.f;
+    for (int i : toks) if (wDiag[i] > bestW) { bestW = wDiag[i]; bestP = i; }
     chainCorePivot[c] = bestP;
   }
   float minCC = 1.f;
@@ -990,29 +999,30 @@ inline void prepareTomaCoccCtx(int n) {
     std::vector<float> pureScore(n, 0.f);
     float winBuf[33];
     for (int c = 0; c < nCh; ++c) {
-      const int a = chainStart[c], b = chainEnd[c], L = b - a;
+      const auto& toks = chainToks[c];
+      const int L = (int)toks.size();
       std::vector<float> adj(std::max(1, L), 1.f), locCoh(L, 1.f), covDip(L, 0.f), wcholRes(L, 0.f);
-      for (int j = 0; j + 1 < L; ++j) adj[j] = coccPair(a + j, a + j + 1);
+      for (int j = 0; j + 1 < L; ++j) adj[j] = coccPair(toks[j], toks[j + 1]);
       for (int j = 0; j < L; ++j) {
         float mn = 1.f;
         if (j > 0) mn = std::min(mn, adj[j - 1]);
         if (j + 1 < L) mn = std::min(mn, adj[j]);
         locCoh[j] = mn;
-        const int lo = std::max(a, a + j - 16), hi = std::min(b, a + j + 17), wLen = hi - lo;
-        for (int u = 0; u < wLen; ++u) winBuf[u] = wDiag[lo + u];
+        const int lo = std::max(0, j - 16), hi = std::min(L, j + 17), wLen = hi - lo;
+        for (int u = 0; u < wLen; ++u) winBuf[u] = wDiag[toks[lo + u]];
         const int k90 = (int)(0.9f * (wLen - 1));
         std::nth_element(winBuf, winBuf + k90, winBuf + wLen);
-        covDip[j] = std::max(0.f, 1.f - wDiag[a + j] / std::max(1.f, winBuf[k90]));
+        covDip[j] = std::max(0.f, 1.f - wDiag[toks[j]] / std::max(1.f, winBuf[k90]));
       }
       const int rank = std::clamp((L + 89) / 90, 1, 4);
       std::vector<double> d(L, 1.0), Lmat((size_t)L * rank, 0.0);
       for (int r = 0; r < rank; ++r) {
         int pLoc = -1; double bestSc = -1.0;
-        for (int j = 0; j < L; ++j) { double sc = d[j] * (double)wDiag[a + j]; if (sc > bestSc) { bestSc = sc; pLoc = j; } }
+        for (int j = 0; j < L; ++j) { double sc = d[j] * (double)wDiag[toks[j]]; if (sc > bestSc) { bestSc = sc; pLoc = j; } }
         if (pLoc < 0 || d[pLoc] <= 0.05) break;
         const double s = sqrt(d[pLoc]);
         for (int j = 0; j < L; ++j) {
-          double v = (j == pLoc) ? 1.0 : (double)coccPair(a + j, a + pLoc);
+          double v = (j == pLoc) ? 1.0 : (double)coccPair(toks[j], toks[pLoc]);
           for (int k = 0; k < r; ++k) v -= Lmat[(size_t)j * rank + k] * Lmat[(size_t)pLoc * rank + k];
           v /= s; Lmat[(size_t)j * rank + r] = v; d[j] = std::max(0.0, d[j] - v * v);
         }
@@ -1023,10 +1033,9 @@ inline void prepareTomaCoccCtx(int n) {
       for (int j = 0; j < L; ++j) {
         const float l = (j > 0) ? raw[j - 1] : raw[j];
         const float r = (j + 1 < L) ? raw[j + 1] : raw[j];
-        pureScore[a + j] = 0.25f * l + 0.50f * raw[j] + 0.25f * r;
+        pureScore[toks[j]] = 0.25f * l + 0.50f * raw[j] + 0.25f * r;
       }
-      std::vector<int> idx(L);
-      for (int j = 0; j < L; ++j) idx[j] = a + j;
+      std::vector<int> idx(toks.begin(), toks.end());
       std::sort(idx.begin(), idx.end(), [&](int x, int y) {
         return (pureScore[x] != pureScore[y]) ? (pureScore[x] < pureScore[y]) : (x < y);
       });
@@ -1040,16 +1049,21 @@ inline void prepareTomaCoccCtx(int n) {
     //  - Recursively splits uneven multidomain chains at C^span < 0.65 domain cuts so each real domain normalizes against
     //    its own local median span depth (never crushed by a deeper neighboring domain) and isolates terminal overhangs.
     //  - Allocates chain budget proportionally across real domains and across local W=32 spans within each domain.
-    static const float keepBud = getenv("AF3_COCC_SPAN_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_KEEP")), 0.05f, 0.50f)
-                        : (getenv("AF3_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.05f, 0.50f) : 0.25f);
+    static const bool hasSpanKeepEnv = getenv("AF3_COCC_SPAN_KEEP") != nullptr;
+    static const float keepBud = hasSpanKeepEnv ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_KEEP")), 0.05f, 0.50f)
+                        : (getenv("AF3_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.05f, 0.50f)
+                        : (getenv("AF3_ATOM_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.05f, 0.50f) : 0.25f));
     static const float winSz = getenv("AF3_COCC_SPAN_WIN") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_WIN")), 16.f, 256.f) : 32.f;
     static const float capFrac = getenv("AF3_COCC_SPAN_CAP") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_CAP")), 0.25f, 0.75f) : 0.45f;
     static const float floorMul = getenv("AF3_COCC_SPAN_FLOOR") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_FLOOR")), 0.0f, 1.0f) : 0.50f;
     const float* prof = (M.has("batch.profile") && M.len("batch.profile") >= (size_t)n * 31) ? M.f("batch.profile") : nullptr;
     const float thresh = 1.0f - keepBud;
+    ctx.spanKeep = keepBud;
+    ctx.spanKeepExplicit = hasSpanKeepEnv;
 
     for (int c = 0; c < nCh; ++c) {
-      const int a = chainStart[c], b = chainEnd[c], L = b - a;
+      const auto& toks = chainToks[c];
+      const int L = (int)toks.size();
       if (L <= 2) continue;
       std::vector<uint64_t> spBits((size_t)L * (size_t)std::max(1, nWords), 0ull);
       std::vector<float> wSpan(L, 1.f), wOcc(L, 1.f), sCoh(L, 1.f), indel(L, 0.f), ent(L, 0.f);
@@ -1057,14 +1071,14 @@ inline void prepareTomaCoccCtx(int n) {
         std::vector<uint64_t> pref(L, 0ull), suff(L, 0ull);
         for (int w = 0; w < nWords; ++w) {
           uint64_t p = 0ull;
-          for (int j = 0; j < L; ++j) { p |= occ[(size_t)(a + j) * nWords + w]; pref[j] = p; }
+          for (int j = 0; j < L; ++j) { p |= occ[(size_t)toks[j] * nWords + w]; pref[j] = p; }
           uint64_t s = 0ull;
-          for (int j = L - 1; j >= 0; --j) { s |= occ[(size_t)(a + j) * nWords + w]; suff[j] = s; }
+          for (int j = L - 1; j >= 0; --j) { s |= occ[(size_t)toks[j] * nWords + w]; suff[j] = s; }
           for (int j = 0; j < L; ++j) spBits[(size_t)j * nWords + w] = pref[j] & suff[j];
         }
         for (int j = 0; j < L; ++j) {
           int cOcc = 0, cSp = 0;
-          const uint64_t* oi = occ.data() + (size_t)(a + j) * nWords;
+          const uint64_t* oi = occ.data() + (size_t)toks[j] * nWords;
           const uint64_t* si = spBits.data() + (size_t)j * nWords;
           for (int w = 0; w < nWords; ++w) { cOcc += __builtin_popcountll(oi[w]); cSp += __builtin_popcountll(si[w]); }
           wOcc[j] = (float)cOcc;
@@ -1073,8 +1087,8 @@ inline void prepareTomaCoccCtx(int n) {
         }
         std::vector<float> sAdj(std::max(1, L), 1.f);
         for (int j = 0; j + 1 < L; ++j) {
-          const uint64_t* o0 = occ.data() + (size_t)(a + j) * nWords;
-          const uint64_t* o1 = occ.data() + (size_t)(a + j + 1) * nWords;
+          const uint64_t* o0 = occ.data() + (size_t)toks[j] * nWords;
+          const uint64_t* o1 = occ.data() + (size_t)toks[j + 1] * nWords;
           const uint64_t* s0 = spBits.data() + (size_t)j * nWords;
           const uint64_t* s1 = spBits.data() + (size_t)(j + 1) * nWords;
           int cL = 0, cR = 0, cI = 0;
@@ -1095,7 +1109,7 @@ inline void prepareTomaCoccCtx(int n) {
       if (spMode >= 2 && prof) {
         const float invLog20 = 1.f / logf(20.f);
         for (int j = 0; j < L; ++j) {
-          const int i = a + j;
+          const int i = toks[j];
           float sum = 0.f;
           for (int k = 0; k < 20; ++k) sum += std::max(0.f, prof[(size_t)i * 31 + k]);
           if (sum > 1e-6f) {
@@ -1157,15 +1171,9 @@ inline void prepareTomaCoccCtx(int n) {
       float chainMaxSp = 1.f;
       for (int j = 0; j < L; ++j) chainMaxSp = std::max(chainMaxSp, wSpan[j]);
       std::vector<uint8_t> isOv(doms.size(), 0);
-      std::vector<float> spScore(L, 0.f);
-      int realLenSum = 0;
-      for (size_t di = 0; di < doms.size(); ++di) {
-        const int dLo = doms[di].first, dHi = doms[di].second, dL = dHi - dLo;
-        std::vector<float> tmp(wSpan.begin() + dLo, wSpan.begin() + dHi);
-        std::nth_element(tmp.begin(), tmp.begin() + dL / 2, tmp.end());
-        const float medSp = std::max(1.f, tmp[dL / 2]);
-        const bool ov = (dLo == 0 || dHi == L) && dL <= 20 && medSp < std::max(15.f, 0.08f * chainMaxSp);
-        isOv[di] = ov ? 1 : 0;
+      std::vector<float> domMedSp(doms.size(), 1.f), spScore(L, 0.f);
+      auto fillDomScore = [&](int dLo, int dHi, float medSp) {
+        const int dL = dHi - dLo;
         std::vector<float> raw(dL, 0.f);
         for (int j = 0; j < dL; ++j) {
           const int u = dLo + j;
@@ -1177,15 +1185,36 @@ inline void prepareTomaCoccCtx(int n) {
           const float r = (j + 1 < dL) ? raw[j + 1] : raw[j];
           spScore[dLo + j] = 0.25f * l + 0.50f * raw[j] + 0.25f * r;
         }
-        if (ov) { ++ctx.nOverhangs; }
-        else { ++ctx.nDomains; realLenSum += dL; }
+      };
+      int realLenSum = 0;
+      for (size_t di = 0; di < doms.size(); ++di) {
+        const int dLo = doms[di].first, dHi = doms[di].second, dL = dHi - dLo;
+        std::vector<float> tmp(wSpan.begin() + dLo, wSpan.begin() + dHi);
+        std::nth_element(tmp.begin(), tmp.begin() + dL / 2, tmp.end());
+        const float medSp = std::max(1.f, tmp[dL / 2]);
+        domMedSp[di] = medSp;
+        const bool ov = (dLo == 0 || dHi == L) && dL <= 20 && medSp < std::max(15.f, 0.08f * chainMaxSp);
+        isOv[di] = ov ? 1 : 0;
+        if (ov) {
+          ++ctx.nOverhangs;
+        } else {
+          fillDomScore(dLo, dHi, medSp);
+          ++ctx.nDomains;
+          realLenSum += dL;
+        }
       }
       if (realLenSum <= 0) {
         ctx.nOverhangs -= (int)doms.size();
         ctx.nDomains += (int)doms.size();
-        for (size_t di = 0; di < doms.size(); ++di) isOv[di] = 0;
+        for (size_t di = 0; di < doms.size(); ++di) {
+          isOv[di] = 0;
+          fillDomScore(doms[di].first, doms[di].second, domMedSp[di]);
+        }
         realLenSum = L;
       }
+      std::vector<uint8_t> isOvTok(L, 0);
+      for (size_t di = 0; di < doms.size(); ++di)
+        if (isOv[di]) for (int j = doms[di].first; j < doms[di].second; ++j) isOvTok[j] = 1;
 
       // Allocate chain budget proportionally across real leaf domains, then proportionally across W=32 local spans inside each domain
       const int cKeep = std::clamp((int)lroundf(keepBud * (float)L), 1, L);
@@ -1264,7 +1293,11 @@ inline void prepareTomaCoccCtx(int n) {
         }
       }
       std::vector<int> sIdx, uIdx;
-      for (int j = 0; j < L; ++j) if (sel[j]) sIdx.push_back(j); else uIdx.push_back(j);
+      for (int j = 0; j < L; ++j) {
+        if (isOvTok[j]) ctx.chainPct[toks[j]] = 0.f;
+        else if (sel[j]) sIdx.push_back(j);
+        else uIdx.push_back(j);
+      }
       std::sort(sIdx.begin(), sIdx.end(), [&](int x, int y) {
         return (spScore[x] != spScore[y]) ? (spScore[x] < spScore[y]) : (x < y);
       });
@@ -1272,16 +1305,16 @@ inline void prepareTomaCoccCtx(int n) {
         return (spScore[x] != spScore[y]) ? (spScore[x] < spScore[y]) : (x < y);
       });
       for (size_t k = 0; k < uIdx.size(); ++k)
-        ctx.chainPct[a + uIdx[k]] = (thresh - 0.002f) * (float)k / (float)std::max((size_t)1, uIdx.size());
+        ctx.chainPct[toks[uIdx[k]]] = (thresh - 0.002f) * (float)k / (float)std::max((size_t)1, uIdx.size());
       for (size_t k = 0; k < sIdx.size(); ++k)
-        ctx.chainPct[a + sIdx[k]] = (thresh + 0.002f) + (1.0f - thresh - 0.002f) * (float)k / (float)std::max((size_t)1, sIdx.size() - 1);
+        ctx.chainPct[toks[sIdx[k]]] = (thresh + 0.002f) + (1.0f - thresh - 0.002f) * (float)k / (float)std::max((size_t)1, sIdx.size() - 1);
     }
   }
 
   if (shortMax > 0) {
     for (int c = 0; c < nCh; ++c) {
-      const int a = chainStart[c], b = chainEnd[c];
-      if (b - a <= shortMax) for (int i = a; i < b; ++i) ctx.chainPct[i] = 1.0f;
+      if (asymFullLen[chainAsym[c]] <= shortMax)
+        for (int i : chainToks[c]) ctx.chainPct[i] = 1.0f;
     }
   }
   static const bool guardTrace = getenv("AF3_TOMA_TRACE") && atoi(getenv("AF3_TOMA_TRACE")) != 0;
@@ -6924,10 +6957,13 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
     if (isMod && isMod[t]) return false;
     if (hasBond[t]) return false;
     static const int atomaCocc = getenv("AF3_ATOM_TOMA_COCC") ? atoi(getenv("AF3_ATOM_TOMA_COCC")) : 0;
-    static const float atomaCoccKeep = getenv("AF3_ATOM_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
+    static const bool hasAtomaKeepEnv = getenv("AF3_ATOM_TOMA_COCC_KEEP") != nullptr;
+    static const float atomaCoccKeep = hasAtomaKeepEnv ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
     static const float atomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
     if (atomaCocc > 0 && TOMA_COCC_CTX.valid && TOMA_COCC_CTX.n == n) {
-      const float effKeep = (atomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(atomaCoccKeep, atomaWeakKeep) : atomaCoccKeep;
+      const float baseKeep = (TOMA_COCC_CTX.spanKeep >= 0.f && (TOMA_COCC_CTX.spanKeepExplicit || !hasAtomaKeepEnv))
+                           ? TOMA_COCC_CTX.spanKeep : atomaCoccKeep;
+      const float effKeep = (atomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(baseKeep, atomaWeakKeep) : baseKeep;
       const float pct = TOMA_COCC_CTX.chainPct[t];
       if (pct >= 0.9999f || pct >= (1.f - effKeep)) return false;
     }
@@ -7985,7 +8021,8 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
     }
     static const int grp = getenv("AF3_TOMA_GROUP") ? std::clamp(atoi(getenv("AF3_TOMA_GROUP")), 2, 8) : 4;
     static const int tomaCocc = getenv("AF3_TOMA_COCC") ? atoi(getenv("AF3_TOMA_COCC")) : 0;
-    static const float tomaCoccKeep = getenv("AF3_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
+    static const bool hasTomaKeepEnv = getenv("AF3_TOMA_COCC_KEEP") != nullptr;
+    static const float tomaCoccKeep = hasTomaKeepEnv ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
     static const float tomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
     const bool useTomaCocc = (tomaCocc > 0 && TOMA_COCC_CTX.valid && TOMA_COCC_CTX.n == n);
     if (!useTomaCocc) {
@@ -8001,7 +8038,9 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
         ++pairs; p += 2;
       }
     } else {
-      const float effKeep = (tomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(tomaCoccKeep, tomaWeakKeep) : tomaCoccKeep;
+      const float baseKeep = (TOMA_COCC_CTX.spanKeep >= 0.f && (TOMA_COCC_CTX.spanKeepExplicit || !hasTomaKeepEnv))
+                           ? TOMA_COCC_CTX.spanKeep : tomaCoccKeep;
+      const float effKeep = (tomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(baseKeep, tomaWeakKeep) : baseKeep;
       auto isProtTok = [&](int idx) -> bool {
         const float pct = TOMA_COCC_CTX.chainPct[idx];
         return pct >= 0.9999f || pct >= (1.f - effKeep);
