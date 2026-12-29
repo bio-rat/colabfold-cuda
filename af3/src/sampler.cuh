@@ -1073,7 +1073,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   int tomaCut = 1;
   bool monoToma = true;
   if (tomaWant) {
-    const double tSig = tomaSigma();
+    const double tSig = effectiveTomaSigma();
     tomaCut = steps + 1;
     for (int step = 1; step <= steps; ++step) {
       if (levels[step - 1] < tSig) { tomaCut = step; break; }
@@ -1095,7 +1095,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   int atomTomaCut = 1;
   bool monoAtomToma = true;
   if (dfOpt && dfOpt->atoma.ready) {
-    const double aSig = atom_toma::sigma();
+    const double aSig = effectiveAtomTomaSigma();
     atomTomaCut = steps + 1;
     for (int step = 1; step <= steps; ++step) {
       if (levels[step - 1] < aSig) { atomTomaCut = step; break; }
@@ -1109,6 +1109,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   auto isAtomToma = [&](int step) -> bool { return atomTomaReady && step < atomTomaCut; };
   int *dTomaTrace = nullptr, *dTomaNm = nullptr;
   const bool anyTrace = tomaTraceOn() || atom_toma::traceOn();
+  if (anyTrace) {
+    fprintf(stderr, "[TOMA_STEPS] steps=%d tomaCut=%d (tomaSteps=%d, sig=%.1f) atomTomaCut=%d (atomSteps=%d, sig=%.1f)\n",
+            steps, tomaCut, tomaReady ? (tomaCut - 1) : 0, effectiveTomaSigma(),
+            atomTomaCut, atomTomaReady ? (atomTomaCut - 1) : 0, effectiveAtomTomaSigma());
+  }
   if (anyTrace) {
     dTomaTrace = scratch<int>("toma.trace", steps);
     dTomaNm = scratch<int>("toma.traceNm", steps);

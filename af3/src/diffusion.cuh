@@ -823,6 +823,464 @@ inline double tomaSigma() {
   }();
   return v;
 }
+inline bool batchHasNucleicAcid() {
+  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  if (isDna) {
+    const size_t L = M.len("batch.isDna");
+    for (size_t i = 0; i < L; ++i) if (isDna[i]) return true;
+  }
+  if (isRna) {
+    const size_t L = M.len("batch.isRna");
+    for (size_t i = 0; i < L; ++i) if (isRna[i]) return true;
+  }
+  return false;
+}
+inline double effectiveTomaSigma() {
+  double v = tomaSigma();
+  static const double naSig = getenv("AF3_TOMA_NA_SIGMA") ? atof(getenv("AF3_TOMA_NA_SIGMA")) : 0.0;
+  if (naSig > 0.0 && batchHasNucleicAcid()) v = std::max(v, naSig);
+  return v;
+}
+inline double effectiveAtomTomaSigma() {
+  double v = atom_toma::sigma();
+  static const double naSig = getenv("AF3_ATOM_TOMA_NA_SIGMA") ? atof(getenv("AF3_ATOM_TOMA_NA_SIGMA")) : 0.0;
+  if (naSig > 0.0 && batchHasNucleicAcid()) v = std::max(v, naSig);
+  return v;
+}
+
+// Opt-in host-only per-fold MSA C^occ / recursive per-chain C^span guard context for diffusion + atom-ToMA
+// (all flags default 0 = off -> zero work, byte-exact stock C358).
+struct TomaCoccCtx {
+  bool valid = false;
+  bool hasNA = false;
+  bool hasWeakIface = false;
+  int n = 0;
+  int nCh = 0;
+  int spanMode = 0;
+  int nDomains = 0;
+  int nOverhangs = 0;
+  float minChainCocc = 1.f;
+  std::vector<float> chainPct;
+};
+inline LF_TLS TomaCoccCtx TOMA_COCC_CTX;
+
+inline void prepareTomaCoccCtx(int n) {
+  auto& ctx = TOMA_COCC_CTX;
+  ctx = TomaCoccCtx{};
+  const int tomaCocc = getenv("AF3_TOMA_COCC") ? atoi(getenv("AF3_TOMA_COCC")) : 0;
+  const int atomaCocc = getenv("AF3_ATOM_TOMA_COCC") ? atoi(getenv("AF3_ATOM_TOMA_COCC")) : 0;
+  const int spMode = getenv("AF3_COCC_SPAN") ? atoi(getenv("AF3_COCC_SPAN")) : 0;
+  const int shortMax = getenv("AF3_TOMA_SHORT_MAX") ? atoi(getenv("AF3_TOMA_SHORT_MAX")) : 0;
+  const bool anyWanted = lfmath::allowToma() && (tomaCocc > 0 || atomaCocc > 0 || spMode > 0 || shortMax > 0);
+  if (!anyWanted || n <= 0) return;
+
+  const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
+  const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+  const size_t seqMaskLen = seqMask ? M.len("batch.seqMask") : 0;
+  const int* isLig = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
+  const int* isDna = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
+  const int* isRna = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
+  const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  auto isLive = [&](int i) -> bool { return !seqMask || (size_t)i >= seqMaskLen || seqMask[i] > 0.f; };
+
+  std::vector<uint8_t> stdProt(n, 0);
+  std::vector<int> chainIdOf(n, -1), chainStart, chainEnd;
+  bool hasNA = false;
+  for (int i = 0; i < n; ++i) {
+    if ((isDna && isDna[i]) || (isRna && isRna[i])) hasNA = true;
+    const bool sp = isLive(i) && !(isLig && isLig[i]) && !(isDna && isDna[i]) &&
+                    !(isRna && isRna[i]) && !(isMod && isMod[i]);
+    stdProt[i] = sp ? 1 : 0;
+  }
+  if (asymId) {
+    int i = 0;
+    while (i < n) {
+      if (!stdProt[i]) { ++i; continue; }
+      int segEnd = i + 1;
+      const int ch = asymId[i];
+      while (segEnd < n && stdProt[segEnd] && asymId[segEnd] == ch) ++segEnd;
+      const int cid = (int)chainStart.size();
+      chainStart.push_back(i); chainEnd.push_back(segEnd);
+      for (int k = i; k < segEnd; ++k) chainIdOf[k] = cid;
+      i = segEnd;
+    }
+  }
+  const int nCh = (int)chainStart.size();
+  ctx.valid = true; ctx.n = n; ctx.nCh = nCh; ctx.hasNA = hasNA; ctx.spanMode = spMode;
+  ctx.chainPct.assign(n, 0.f);
+  if (nCh <= 0) return;
+
+  const int coccPMax = getenv("AF3_COCC_PMAX") ? std::clamp(atoi(getenv("AF3_COCC_PMAX")), 64, 16384) : 2048;
+  int P = 0;
+  const int32_t* msaPacked = M.has("batch.msaPacked") ? M.i("batch.msaPacked") : nullptr;
+  const int* msaCodes = (!msaPacked && M.has("batch.msa")) ? M.i("batch.msa") : nullptr;
+  const float* msaMask = (!msaPacked && M.has("batch.msaMask")) ? M.f("batch.msaMask") : nullptr;
+  if (msaPacked && M.len("batch.msaPacked") >= (size_t)n) P = (int)(M.len("batch.msaPacked") / (size_t)n);
+  else if (msaCodes && M.len("batch.msa") >= (size_t)n) P = (int)(M.len("batch.msa") / (size_t)n);
+  const int Puse = std::min(P, coccPMax);
+  const int nWords = (Puse + 63) / 64;
+
+  std::vector<uint64_t> occ((size_t)n * (size_t)std::max(1, nWords), 0ull);
+  std::vector<float> wDiag(n, 1.f);
+  if (Puse > 0 && (msaPacked || msaCodes)) {
+    const int Phead = (P <= Puse) ? Puse : std::min(Puse / 4, P);
+    const int Ptail = Puse - Phead;
+    const int Prem = P - Phead;
+    for (int r = 0; r < Puse; ++r) {
+      const int srcR = (r < Phead) ? r : (Phead + (int)((int64_t)(r - Phead) * Prem / std::max(1, Ptail)));
+      const int w = r >> 6;
+      const uint64_t bit = 1ull << (r & 63);
+      if (msaPacked) {
+        const int32_t* row = msaPacked + (size_t)srcR * (size_t)n;
+        for (int i = 0; i < n; ++i) {
+          if (!stdProt[i]) continue;
+          const int32_t v = row[i];
+          if (v & 0x10000) {
+            const int c = (int8_t)(v & 0xff);
+            if (c >= 0 && c < 20) occ[(size_t)i * nWords + w] |= bit;
+          }
+        }
+      } else {
+        const int* row = msaCodes + (size_t)srcR * (size_t)n;
+        const float* mrow = msaMask ? (msaMask + (size_t)srcR * (size_t)n) : nullptr;
+        for (int i = 0; i < n; ++i) {
+          if (!stdProt[i]) continue;
+          if ((!mrow || mrow[i] > 0.f) && row[i] >= 0 && row[i] < 20) occ[(size_t)i * nWords + w] |= bit;
+        }
+      }
+    }
+    for (int i = 0; i < n; ++i) {
+      if (!stdProt[i]) continue;
+      int cnt = 0;
+      const uint64_t* oi = occ.data() + (size_t)i * nWords;
+      for (int w = 0; w < nWords; ++w) cnt += __builtin_popcountll(oi[w]);
+      wDiag[i] = (float)std::max(1, cnt);
+    }
+  }
+  auto coccPair = [&](int i, int j) -> float {
+    if (nWords <= 0 || Puse <= 0) return (chainIdOf[i] == chainIdOf[j]) ? 1.f : 0.f;
+    const uint64_t* oi = occ.data() + (size_t)i * nWords;
+    const uint64_t* oj = occ.data() + (size_t)j * nWords;
+    int inter = 0;
+    for (int w = 0; w < nWords; ++w) inter += __builtin_popcountll(oi[w] & oj[w]);
+    return (float)inter / sqrtf(wDiag[i] * wDiag[j]);
+  };
+
+  // Global pass: per-chain core pivot & cross-chain co-occurrence (hasWeakIface)
+  std::vector<int> chainCorePivot(nCh, -1);
+  for (int c = 0; c < nCh; ++c) {
+    const int a = chainStart[c], b = chainEnd[c];
+    int bestP = a; float bestW = -1.f;
+    for (int i = a; i < b; ++i) if (wDiag[i] > bestW) { bestW = wDiag[i]; bestP = i; }
+    chainCorePivot[c] = bestP;
+  }
+  float minCC = 1.f;
+  for (int c1 = 0; c1 < nCh; ++c1) {
+    for (int c2 = c1 + 1; c2 < nCh; ++c2) {
+      minCC = std::min(minCC, coccPair(chainCorePivot[c1], chainCorePivot[c2]));
+    }
+  }
+  ctx.minChainCocc = minCC;
+  ctx.hasWeakIface = hasNA || (nCh >= 2 && minCC < 0.05f);
+
+  if (spMode <= 0) {
+    // Legacy global chain-wide raw C^occ ranking (matches dea540f9)
+    std::vector<float> pureScore(n, 0.f);
+    float winBuf[33];
+    for (int c = 0; c < nCh; ++c) {
+      const int a = chainStart[c], b = chainEnd[c], L = b - a;
+      std::vector<float> adj(std::max(1, L), 1.f), locCoh(L, 1.f), covDip(L, 0.f), wcholRes(L, 0.f);
+      for (int j = 0; j + 1 < L; ++j) adj[j] = coccPair(a + j, a + j + 1);
+      for (int j = 0; j < L; ++j) {
+        float mn = 1.f;
+        if (j > 0) mn = std::min(mn, adj[j - 1]);
+        if (j + 1 < L) mn = std::min(mn, adj[j]);
+        locCoh[j] = mn;
+        const int lo = std::max(a, a + j - 16), hi = std::min(b, a + j + 17), wLen = hi - lo;
+        for (int u = 0; u < wLen; ++u) winBuf[u] = wDiag[lo + u];
+        const int k90 = (int)(0.9f * (wLen - 1));
+        std::nth_element(winBuf, winBuf + k90, winBuf + wLen);
+        covDip[j] = std::max(0.f, 1.f - wDiag[a + j] / std::max(1.f, winBuf[k90]));
+      }
+      const int rank = std::clamp((L + 89) / 90, 1, 4);
+      std::vector<double> d(L, 1.0), Lmat((size_t)L * rank, 0.0);
+      for (int r = 0; r < rank; ++r) {
+        int pLoc = -1; double bestSc = -1.0;
+        for (int j = 0; j < L; ++j) { double sc = d[j] * (double)wDiag[a + j]; if (sc > bestSc) { bestSc = sc; pLoc = j; } }
+        if (pLoc < 0 || d[pLoc] <= 0.05) break;
+        const double s = sqrt(d[pLoc]);
+        for (int j = 0; j < L; ++j) {
+          double v = (j == pLoc) ? 1.0 : (double)coccPair(a + j, a + pLoc);
+          for (int k = 0; k < r; ++k) v -= Lmat[(size_t)j * rank + k] * Lmat[(size_t)pLoc * rank + k];
+          v /= s; Lmat[(size_t)j * rank + r] = v; d[j] = std::max(0.0, d[j] - v * v);
+        }
+      }
+      for (int j = 0; j < L; ++j) wcholRes[j] = (float)d[j];
+      std::vector<float> raw(L, 0.f);
+      for (int j = 0; j < L; ++j) raw[j] = 3.0f * (1.f - locCoh[j]) + wcholRes[j] + covDip[j];
+      for (int j = 0; j < L; ++j) {
+        const float l = (j > 0) ? raw[j - 1] : raw[j];
+        const float r = (j + 1 < L) ? raw[j + 1] : raw[j];
+        pureScore[a + j] = 0.25f * l + 0.50f * raw[j] + 0.25f * r;
+      }
+      std::vector<int> idx(L);
+      for (int j = 0; j < L; ++j) idx[j] = a + j;
+      std::sort(idx.begin(), idx.end(), [&](int x, int y) { return pureScore[x] < pureScore[y]; });
+      const float denom = (float)std::max(1, L - 1);
+      for (int k = 0; k < L; ++k) ctx.chainPct[idx[k]] = (float)k / denom;
+    }
+  } else {
+    // Recursive per-chain C^span domain decomposition + local normalization + proportional within-domain W=32 allocation:
+    //  - Exact per-chain bitwise span mask (pref[j] & suff[j], 64 seqs/op) exposes internal indels & span-conditioned
+    //    coherence breaks while masking external overhangs / His-tags.
+    //  - Recursively splits uneven multidomain chains at C^span < 0.65 domain cuts so each real domain normalizes against
+    //    its own local median span depth (never crushed by a deeper neighboring domain) and isolates terminal overhangs.
+    //  - Allocates chain budget proportionally across real domains and across local W=32 spans within each domain.
+    const float keepBud = getenv("AF3_COCC_SPAN_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_KEEP")), 0.05f, 0.50f)
+                        : (getenv("AF3_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.05f, 0.50f) : 0.25f);
+    const float winSz = getenv("AF3_COCC_SPAN_WIN") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_WIN")), 16.f, 256.f) : 32.f;
+    const float capFrac = getenv("AF3_COCC_SPAN_CAP") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_CAP")), 0.25f, 0.75f) : 0.45f;
+    const float floorMul = getenv("AF3_COCC_SPAN_FLOOR") ? std::clamp((float)atof(getenv("AF3_COCC_SPAN_FLOOR")), 0.0f, 1.0f) : 0.50f;
+    const float* prof = (M.has("batch.profile") && M.len("batch.profile") >= (size_t)n * 31) ? M.f("batch.profile") : nullptr;
+    const float thresh = 1.0f - keepBud;
+
+    for (int c = 0; c < nCh; ++c) {
+      const int a = chainStart[c], b = chainEnd[c], L = b - a;
+      if (L <= 2) continue;
+      std::vector<uint64_t> spBits((size_t)L * (size_t)std::max(1, nWords), 0ull);
+      std::vector<float> wSpan(L, 1.f), wOcc(L, 1.f), sCoh(L, 1.f), indel(L, 0.f), ent(L, 0.f);
+      if (Puse > 0 && nWords > 0) {
+        std::vector<uint64_t> pref(L, 0ull), suff(L, 0ull);
+        for (int w = 0; w < nWords; ++w) {
+          uint64_t p = 0ull;
+          for (int j = 0; j < L; ++j) { p |= occ[(size_t)(a + j) * nWords + w]; pref[j] = p; }
+          uint64_t s = 0ull;
+          for (int j = L - 1; j >= 0; --j) { s |= occ[(size_t)(a + j) * nWords + w]; suff[j] = s; }
+          for (int j = 0; j < L; ++j) spBits[(size_t)j * nWords + w] = pref[j] & suff[j];
+        }
+        for (int j = 0; j < L; ++j) {
+          int cOcc = 0, cSp = 0;
+          const uint64_t* oi = occ.data() + (size_t)(a + j) * nWords;
+          const uint64_t* si = spBits.data() + (size_t)j * nWords;
+          for (int w = 0; w < nWords; ++w) { cOcc += __builtin_popcountll(oi[w]); cSp += __builtin_popcountll(si[w]); }
+          wOcc[j] = (float)cOcc;
+          wSpan[j] = (float)std::max(1, cSp);
+          indel[j] = std::max(0.f, 1.f - wOcc[j] / wSpan[j]);
+        }
+        std::vector<float> sAdj(std::max(1, L), 1.f);
+        for (int j = 0; j + 1 < L; ++j) {
+          const uint64_t* o0 = occ.data() + (size_t)(a + j) * nWords;
+          const uint64_t* o1 = occ.data() + (size_t)(a + j + 1) * nWords;
+          const uint64_t* s0 = spBits.data() + (size_t)j * nWords;
+          const uint64_t* s1 = spBits.data() + (size_t)(j + 1) * nWords;
+          int cL = 0, cR = 0, cI = 0;
+          for (int w = 0; w < nWords; ++w) {
+            const uint64_t bs = s0[w] & s1[w];
+            const uint64_t ml = o0[w] & bs, mr = o1[w] & bs;
+            cL += __builtin_popcountll(ml); cR += __builtin_popcountll(mr); cI += __builtin_popcountll(ml & mr);
+          }
+          sAdj[j] = (cL > 0 && cR > 0) ? ((float)cI / sqrtf((float)cL * (float)cR)) : 1.f;
+        }
+        for (int j = 0; j < L; ++j) {
+          float mn = 1.f;
+          if (j > 0) mn = std::min(mn, sAdj[j - 1]);
+          if (j + 1 < L) mn = std::min(mn, sAdj[j]);
+          sCoh[j] = mn;
+        }
+      }
+      if (spMode >= 2 && prof) {
+        const float invLog20 = 1.f / logf(20.f);
+        for (int j = 0; j < L; ++j) {
+          const int i = a + j;
+          float sum = 0.f;
+          for (int k = 0; k < 20; ++k) sum += std::max(0.f, prof[(size_t)i * 31 + k]);
+          if (sum > 1e-6f) {
+            float h = 0.f;
+            for (int k = 0; k < 20; ++k) {
+              const float pk = prof[(size_t)i * 31 + k] / sum;
+              if (pk > 1e-7f) h -= pk * logf(pk);
+            }
+            ent[j] = h * invLog20;
+          }
+        }
+      }
+
+      auto spanCos = [&](int u, int v) -> float {
+        if (Puse <= 0 || nWords <= 0) return 1.f;
+        const uint64_t* su = spBits.data() + (size_t)u * nWords;
+        const uint64_t* sv = spBits.data() + (size_t)v * nWords;
+        int inter = 0;
+        for (int w = 0; w < nWords; ++w) inter += __builtin_popcountll(su[w] & sv[w]);
+        return (float)inter / sqrtf(std::max(1.f, wSpan[u] * wSpan[v]));
+      };
+
+      std::vector<std::pair<int, int>> doms;
+      auto splitDom = [&](auto&& self, int lo, int hi) -> void {
+        const int len = hi - lo;
+        if (len < 8 || Puse <= 0 || nWords <= 0) { doms.push_back({lo, hi}); return; }
+        int p1 = lo;
+        for (int j = lo + 1; j < hi; ++j) if (wSpan[j] > wSpan[p1]) p1 = j;
+        std::vector<float> c1(len, 1.f);
+        int p2 = lo; float minC12 = 1.f;
+        for (int j = lo; j < hi; ++j) {
+          float cv = spanCos(j, p1);
+          c1[j - lo] = cv;
+          if (cv < minC12) { minC12 = cv; p2 = j; }
+        }
+        if (minC12 >= 0.65f) { doms.push_back({lo, hi}); return; }
+        const int minLeft  = (lo == 0 && minC12 < 0.25f) ? 4 : 24;
+        const int minRight = (hi == L && minC12 < 0.25f) ? 4 : 24;
+        if (len < minLeft + minRight) { doms.push_back({lo, hi}); return; }
+        std::vector<double> csum(len + 1, 0.0);
+        for (int j = 0; j < len; ++j) csum[j + 1] = csum[j] + (double)(c1[j] - spanCos(lo + j, p2));
+        int bestCut = -1; double bestObj = -1.0;
+        for (int k = minLeft; k <= len - minRight; ++k) {
+          double mL = csum[k] / (double)k;
+          double mR = (csum[len] - csum[k]) / (double)(len - k);
+          double obj = fabs(mL - mR);
+          if (obj > bestObj) { bestObj = obj; bestCut = lo + k; }
+        }
+        if (bestCut < 0 || bestObj < 0.35) { doms.push_back({lo, hi}); return; }
+        int lp = lo, rp = bestCut;
+        for (int j = lo + 1; j < bestCut; ++j) if (wSpan[j] > wSpan[lp]) lp = j;
+        for (int j = bestCut + 1; j < hi; ++j) if (wSpan[j] > wSpan[rp]) rp = j;
+        if (spanCos(lp, rp) >= 0.65f) { doms.push_back({lo, hi}); return; }
+        self(self, lo, bestCut);
+        self(self, bestCut, hi);
+      };
+      splitDom(splitDom, 0, L);
+
+      float chainMaxSp = 1.f;
+      for (int j = 0; j < L; ++j) chainMaxSp = std::max(chainMaxSp, wSpan[j]);
+      std::vector<uint8_t> isOv(doms.size(), 0);
+      std::vector<float> spScore(L, 0.f);
+      int realLenSum = 0;
+      for (size_t di = 0; di < doms.size(); ++di) {
+        const int dLo = doms[di].first, dHi = doms[di].second, dL = dHi - dLo;
+        std::vector<float> tmp(wSpan.begin() + dLo, wSpan.begin() + dHi);
+        std::nth_element(tmp.begin(), tmp.begin() + dL / 2, tmp.end());
+        const float medSp = std::max(1.f, tmp[dL / 2]);
+        const bool ov = (dLo == 0 || dHi == L) && dL <= 20 && medSp < std::max(15.f, 0.08f * chainMaxSp);
+        isOv[di] = ov ? 1 : 0;
+        if (ov) { ++ctx.nOverhangs; continue; }
+        ++ctx.nDomains;
+        realLenSum += dL;
+        std::vector<float> raw(dL, 0.f);
+        for (int j = 0; j < dL; ++j) {
+          const int u = dLo + j;
+          const float sw = std::min(1.f, wSpan[u] / std::max(1.f, 0.25f * medSp));
+          raw[j] = sw * (3.0f * (1.f - sCoh[u]) + 2.0f * indel[u] + (spMode >= 2 ? 0.75f * ent[u] : 0.f));
+        }
+        for (int j = 0; j < dL; ++j) {
+          const float l = (j > 0) ? raw[j - 1] : raw[j];
+          const float r = (j + 1 < dL) ? raw[j + 1] : raw[j];
+          spScore[dLo + j] = 0.25f * l + 0.50f * raw[j] + 0.25f * r;
+        }
+      }
+      if (realLenSum <= 0) {
+        for (size_t di = 0; di < doms.size(); ++di) isOv[di] = 0;
+        realLenSum = L;
+      }
+
+      // Allocate chain budget proportionally across real leaf domains, then proportionally across W=32 local spans inside each domain
+      const int cKeep = std::clamp((int)lroundf(keepBud * (float)L), 1, L);
+      std::vector<int> domBud(doms.size(), 0);
+      int sumDB = 0;
+      for (size_t di = 0; di < doms.size(); ++di) {
+        if (isOv[di]) continue;
+        const int dL = doms[di].second - doms[di].first;
+        domBud[di] = std::clamp((int)lround((double)cKeep * (double)dL / (double)realLenSum), 0, dL);
+        sumDB += domBud[di];
+      }
+      while (sumDB != cKeep) {
+        int bestD = -1; double bestR = (sumDB < cKeep) ? 1e9 : -1.0;
+        for (size_t di = 0; di < doms.size(); ++di) {
+          if (isOv[di]) continue;
+          const int dL = doms[di].second - doms[di].first;
+          double r = (double)domBud[di] / std::max(1, dL);
+          if (sumDB < cKeep && domBud[di] < dL && r < bestR) { bestR = r; bestD = (int)di; }
+          else if (sumDB > cKeep && domBud[di] > 0 && r > bestR) { bestR = r; bestD = (int)di; }
+        }
+        if (bestD < 0) break;
+        domBud[bestD] += (sumDB < cKeep ? 1 : -1);
+        sumDB += (sumDB < cKeep ? 1 : -1);
+      }
+
+      std::vector<uint8_t> sel(L, 0);
+      for (size_t di = 0; di < doms.size(); ++di) {
+        if (isOv[di] || domBud[di] <= 0) continue;
+        const int dLo = doms[di].first, dHi = doms[di].second, dL = dHi - dLo;
+        const int dKeep = domBud[di];
+        const int K = std::max(1, (int)lroundf((float)dL / winSz));
+        std::vector<int> edges(K + 1, 0);
+        for (int k = 0; k <= K; ++k) edges[k] = dLo + (int)((int64_t)k * dL / K);
+        std::vector<int> segAlloc(K, 0), segCap(K, 0);
+        std::vector<double> segMass(K, 0.0);
+        double totMass = 0.0;
+        int baseSum = 0;
+        const float dRate = (float)dKeep / std::max(1, dL);
+        for (int k = 0; k < K; ++k) {
+          const int lo = edges[k], hi = edges[k + 1], sl = hi - lo;
+          const int fl = std::clamp((int)lroundf(floorMul * dRate * (float)sl), 0, sl);
+          segCap[k] = std::clamp((int)lroundf(std::max(capFrac, dRate + 0.15f) * (float)sl), fl, sl);
+          double m = 1e-6;
+          for (int j = lo; j < hi; ++j) m += (double)spScore[j];
+          segMass[k] = m; totMass += m;
+          segAlloc[k] = fl; baseSum += fl;
+        }
+        int rem = dKeep - baseSum;
+        if (rem > 0 && totMass > 0.0) {
+          for (int k = 0; k < K; ++k) {
+            int add = (int)floor((double)rem * segMass[k] / totMass);
+            segAlloc[k] += std::min(add, segCap[k] - segAlloc[k]);
+          }
+        }
+        int sumA = 0; for (int x : segAlloc) sumA += x;
+        while (sumA != dKeep) {
+          int bestK = -1; double bestV = (sumA < dKeep) ? -1.0 : 1e18;
+          for (int k = 0; k < K; ++k) {
+            double v = segMass[k] / (segAlloc[k] + 1.0);
+            if (sumA < dKeep && segAlloc[k] < segCap[k] && v > bestV) { bestV = v; bestK = k; }
+            else if (sumA > dKeep && segAlloc[k] > 0 && v < bestV) { bestV = v; bestK = k; }
+          }
+          if (bestK < 0) break;
+          segAlloc[bestK] += (sumA < dKeep ? 1 : -1);
+          sumA += (sumA < dKeep ? 1 : -1);
+        }
+        for (int k = 0; k < K; ++k) {
+          const int lo = edges[k], hi = edges[k + 1], sl = hi - lo;
+          std::vector<int> ord(sl);
+          for (int j = 0; j < sl; ++j) ord[j] = lo + j;
+          std::sort(ord.begin(), ord.end(), [&](int x, int y) { return spScore[x] > spScore[y]; });
+          const int take = std::min(sl, segAlloc[k]);
+          for (int j = 0; j < take; ++j) sel[ord[j]] = 1;
+        }
+      }
+      std::vector<int> sIdx, uIdx;
+      for (int j = 0; j < L; ++j) if (sel[j]) sIdx.push_back(j); else uIdx.push_back(j);
+      std::sort(sIdx.begin(), sIdx.end(), [&](int x, int y) { return spScore[x] < spScore[y]; });
+      std::sort(uIdx.begin(), uIdx.end(), [&](int x, int y) { return spScore[x] < spScore[y]; });
+      for (size_t k = 0; k < uIdx.size(); ++k)
+        ctx.chainPct[a + uIdx[k]] = (thresh - 0.002f) * (float)k / (float)std::max((size_t)1, uIdx.size());
+      for (size_t k = 0; k < sIdx.size(); ++k)
+        ctx.chainPct[a + sIdx[k]] = (thresh + 0.002f) + (1.0f - thresh - 0.002f) * (float)k / (float)std::max((size_t)1, sIdx.size() - 1);
+    }
+  }
+
+  if (shortMax > 0) {
+    for (int c = 0; c < nCh; ++c) {
+      const int a = chainStart[c], b = chainEnd[c];
+      if (b - a <= shortMax) for (int i = a; i < b; ++i) ctx.chainPct[i] = 1.0f;
+    }
+  }
+  if (getenv("AF3_TOMA_TRACE") && atoi(getenv("AF3_TOMA_TRACE")) != 0) {
+    fprintf(stderr, "[TOMA_GUARD] n=%d nCh=%d hasNA=%d weakIface=%d minCC=%.3f spanMode=%d doms=%d overhangs=%d effTomaSig=%.1f effAtomSig=%.1f\n",
+            n, nCh, (int)hasNA, (int)ctx.hasWeakIface, ctx.minChainCocc, spMode, ctx.nDomains, ctx.nOverhangs,
+            effectiveTomaSigma(), effectiveAtomTomaSigma());
+  }
+}
+
 inline int tomaKeepEnds() {
   static const int v = getenv("AF3_TOMA_KEEP_ENDS") ? atoi(getenv("AF3_TOMA_KEEP_ENDS")) : 1;
   return v;
@@ -6415,6 +6873,7 @@ inline size_t diffusionBiasBytes(size_t n) {
 inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* tpGiven, const float* condPair) {
   f.atoma = AtomTomaPlan{};
   if (!atomTomaEnabled()) return;
+  if (!atom_toma::identity() && effectiveAtomTomaSigma() >= 1000.0) return;
   if (M.flag("trunk.dialect.structuralTokens") || M.flag("trunk.dialect.chaiAtomStack") ||
       M.flag("diffusion.encoder.blocks.0.diffusionNoResidual") || splitTokens() || sh::DLO >= 0 || ADA_RAW) return;
   const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out") ||
@@ -6454,6 +6913,14 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
     if (isRna && isRna[t]) return false;
     if (isMod && isMod[t]) return false;
     if (hasBond[t]) return false;
+    static const int atomaCocc = getenv("AF3_ATOM_TOMA_COCC") ? atoi(getenv("AF3_ATOM_TOMA_COCC")) : 0;
+    static const float atomaCoccKeep = getenv("AF3_ATOM_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_ATOM_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
+    static const float atomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
+    if (atomaCocc > 0 && TOMA_COCC_CTX.valid && TOMA_COCC_CTX.n == n) {
+      const float effKeep = (atomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(atomaCoccKeep, atomaWeakKeep) : atomaCoccKeep;
+      const float pct = TOMA_COCC_CTX.chainPct[t];
+      if (pct >= 0.9999f || pct >= (1.f - effKeep)) return false;
+    }
     return true;
   };
 
@@ -6652,13 +7119,14 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
   f.atoma = std::move(ap);
   if (atom_toma::traceOn()) {
     fprintf(stderr, "[ATOM_TOMA] n=%d fullReal=%d -> coarseReal=%d (subsets %d -> %d, mergedToks=%d, sigma=%.1f id=%d padded=%d qblock=%d)\n",
-            n, fullRealCount, atomCountC, shFull.subsets, subsetsC, mergedToks, atom_toma::sigma(), (int)idMode, (int)paddedKeys, (int)qblockKeys);
+            n, fullRealCount, atomCountC, shFull.subsets, subsetsC, mergedToks, effectiveAtomTomaSigma(), (int)idMode, (int)paddedKeys, (int)qblockKeys);
   }
 }
 
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
   DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
+  prepareTomaCoccCtx(n);
   DiffusionFold f{ trunkSingle, trunkPair, targetFeat, seqMask, n, {}, {} };
   DCACHE.ready = false;
   setNoise(SIGMA_DATA);
@@ -7506,16 +7974,54 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
       pEnd = segEnd - 1;
     }
     static const int grp = getenv("AF3_TOMA_GROUP") ? std::clamp(atoi(getenv("AF3_TOMA_GROUP")), 2, 8) : 4;
-    while (grp > 2 && p + grp <= pEnd) {
-      const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
-      for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
-      ++pairs; p += grp;
-    }
-    while (p + 1 < pEnd) {
-      const int m = (int)h_m0.size();
-      h_m0.push_back(p); h_m1.push_back(p + 1);
-      h_tok2m[p] = m; h_tok2m[p + 1] = m;
-      ++pairs; p += 2;
+    static const int tomaCocc = getenv("AF3_TOMA_COCC") ? atoi(getenv("AF3_TOMA_COCC")) : 0;
+    static const float tomaCoccKeep = getenv("AF3_TOMA_COCC_KEEP") ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
+    static const float tomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
+    const bool useTomaCocc = (tomaCocc > 0 && TOMA_COCC_CTX.valid && TOMA_COCC_CTX.n == n);
+    if (!useTomaCocc) {
+      while (grp > 2 && p + grp <= pEnd) {
+        const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
+        for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
+        ++pairs; p += grp;
+      }
+      while (p + 1 < pEnd) {
+        const int m = (int)h_m0.size();
+        h_m0.push_back(p); h_m1.push_back(p + 1);
+        h_tok2m[p] = m; h_tok2m[p + 1] = m;
+        ++pairs; p += 2;
+      }
+    } else {
+      const float effKeep = (tomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(tomaCoccKeep, tomaWeakKeep) : tomaCoccKeep;
+      auto isProtTok = [&](int idx) -> bool {
+        const float pct = TOMA_COCC_CTX.chainPct[idx];
+        return pct >= 0.9999f || pct >= (1.f - effKeep);
+      };
+      while (p < pEnd) {
+        if (isProtTok(p)) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+          ++singles; ++p;
+          continue;
+        }
+        int runEnd = p + 1;
+        while (runEnd < pEnd && !isProtTok(runEnd)) ++runEnd;
+        while (grp > 2 && p + grp <= runEnd) {
+          const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
+          for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
+          ++pairs; p += grp;
+        }
+        while (p + 1 < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(p + 1);
+          h_tok2m[p] = m; h_tok2m[p + 1] = m;
+          ++pairs; p += 2;
+        }
+        while (p < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+          ++singles; ++p;
+        }
+      }
     }
     while (p < segEnd) {
       const int m = (int)h_m0.size();
