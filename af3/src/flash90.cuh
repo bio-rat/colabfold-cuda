@@ -11,6 +11,7 @@
 #include <cuda.h>
 
 #include <map>
+#include "spsoft_perqt.cuh"
 namespace fl90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_FL90 1
@@ -122,11 +123,30 @@ constexpr size_t SP_SLOT_WORDS = 70656;     // header 16 + masks 512 * 4 * 32 + 
 inline int spShortEnv()    { static const int v = getenv("AF3_FL_SP_SHORT") ? atoi(getenv("AF3_FL_SP_SHORT")) : 64; return v; }
 inline int spShortLvlEnv() { static const int v = getenv("AF3_FL_SP_SHORT_LVL") ? atoi(getenv("AF3_FL_SP_SHORT_LVL")) : 2; return v; }
 inline LF_TLS uint32_t SP_SHORT_TILES = 0u;
+inline LF_TLS uint32_t SP_SHORT_TILES_BASE = 0u;
 inline void spShortTiles(const int* asym, int n) {
   SP_SHORT_TILES = 0u;
-  if (!asym || spShortEnv() <= 0 || n > 2048) return;
-  std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
-  for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
+  SP_SHORT_TILES_BASE = 0u;
+  if (!asym || n <= 0 || n > 2048) return;
+  if (spShortEnv() > 0) {
+    std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
+    for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES_BASE |= 1u << (i >> 6);
+  }
+  if (spShortNoFullEnv() > 0) {
+    const int nT = (n + 63) / 64;
+    std::map<int, int> maxInTile;
+    for (int tl = 0; tl < nT && tl < 32; ++tl) {
+      const int p0 = tl * 64, p1 = (p0 + 64 < n) ? (p0 + 64) : n;
+      std::map<int, int> tCnt;
+      for (int i = p0; i < p1; ++i) ++tCnt[asym[i]];
+      for (const auto& kv : tCnt) {
+        if (kv.second > maxInTile[kv.first]) maxInTile[kv.first] = kv.second;
+      }
+    }
+    for (int i = 0; i < n; ++i) if (maxInTile[asym[i]] < 64) SP_SHORT_TILES |= 1u << (i >> 6);
+  } else {
+    SP_SHORT_TILES = SP_SHORT_TILES_BASE;
+  }
 }
 inline uint32_t spSelEnv() {
   static const uint32_t v = []() -> uint32_t {
@@ -11645,15 +11665,38 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
-      const SpwLay sl = spwLay(pIn.n);
-      static LF_TLS bool wReady = false;
-      if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
-      trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spSoftK, dim3((unsigned)(g8Cnt < 33 ? g8Cnt : 33), (unsigned)pIn.heads), dim3(512), (size_t)sl.total,
-                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc);
-    } else trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
-                          dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
-                          psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
-                          spPStepEnv(), spRStepEnv(), massTgt, qkSc);
+      if (spPerQtEnv() > 0 || spStatsEnv() > 0) {
+        const int pdlUse = (trunkPdlMask(is8, pIn.n) & (1 << 3)) ? 1 : 0;
+        const int flPct = spFloorPctEnv();
+        const float perQtFloor = (spPerQtEnv() > 0) ? ((flPct >= 0 ? (float)flPct : 90.f) * 0.01f) : 0.f;
+        const uint32_t shKeyNew = SP_SHORT_TILES;
+        const uint32_t shAllNew = (spShortLvlEnv() >= 2) ? SP_SHORT_TILES : 0u;
+        const uint32_t shKeyBase = SP_SHORT_TILES_BASE;
+        const uint32_t shAllBase = (spShortLvlEnv() >= 2) ? SP_SHORT_TILES_BASE : 0u;
+        fl90_launchSpSoftPerQt(
+            STREAM, pdlUse, g8Cnt, pIn.heads,
+            spCurDev(), psSel.qBias, qPtr, kPtr,
+            pIn.n, psSel.tailE, psSel.tailHA, psSel.tailHB,
+            qLayout, kStrideInfo, kvRg4,
+            spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc,
+            shKeyNew, shAllNew, shKeyBase, shAllBase, perQtFloor, spStatsEnv());
+      } else {
+        const SpwLay sl = spwLay(pIn.n);
+        static LF_TLS bool wReady = false;
+        if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spSoftK, dim3((unsigned)(g8Cnt < 33 ? g8Cnt : 33), (unsigned)pIn.heads), dim3(512), (size_t)sl.total,
+                              psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc);
+      }
+    } else {
+      if (spPerQtEnv() > 0) {
+        fprintf(stderr, "AF3_FL_SP_PERQT requires AF3_FL_SP_SOFT=1 (C352 softmax selector); refusing ambiguous dispatch\n");
+        lfExit(1);
+      }
+      trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
+                            dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
+                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
+                            spPStepEnv(), spRStepEnv(), massTgt, qkSc);
+    }
   }
 }
 // Byte-exact template-stack D=16 R=4 rows x TQ=2 query tiles (QT=16 / L=1000: beats LONG_BIAS by -13..-17 ms on 132 SMs).

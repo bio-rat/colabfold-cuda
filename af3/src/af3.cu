@@ -995,6 +995,7 @@ static int foldMain(int argc, char** argv) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
       fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n);
+      if (fl90::spStatsEnv() > 0) fl90_resetSpSoftStats(STREAM);
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
         const int bD0 = (t.n + 7) & ~7;
@@ -1503,10 +1504,15 @@ static int foldMain(int argc, char** argv) {
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
+    if (fl90::spStatsEnv() > 0 && fl90::SPARSE_CALLS) {
+      const int flPct = fl90::spFloorPctEnv();
+      fl90_dumpSpSoftStats(STREAM, t.n, M.has("batch.asymId") ? M.i("batch.asymId") : nullptr,
+                           fl90::spShortNoFullEnv(), fl90::spPerQtEnv(), flPct >= 0 ? flPct : 90);
+    }
     if ((fl90::SPARSE_CALLS || fl90::SPARSE_DENSE_CALLS) && getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) {
       const int spTr = atoi(getenv("AF3_FL_SP_TRACE"));
-      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d lm64_cfg=%d calls=%u lm64=%u lm64_qkvg=%u plain_sparse=%u dense=%u\n",
-              t.n, fl90::spModeEnv(), fl90::spLm64Env(),
+      fprintf(stderr, "[FL_SP_TRACE] n=%d mode=%d noFull=%d perqt=%d shortTiles=%08x baseShort=%08x lm64_cfg=%d calls=%u lm64=%u lm64_qkvg=%u plain_sparse=%u dense=%u\n",
+              t.n, fl90::spModeEnv(), fl90::spShortNoFullEnv(), fl90::spPerQtEnv(), fl90::SP_SHORT_TILES, fl90::SP_SHORT_TILES_BASE, fl90::spLm64Env(),
               fl90::SPARSE_CALLS, fl90::SPARSE_LM64_CALLS, fl90::SPARSE_LM64_QKVG_CALLS, fl90::SPARSE_PLAIN_CALLS, fl90::SPARSE_DENSE_CALLS);
       const uint32_t* spTraceBuf = fl90::spReuse() ? ((fl90::SP_SLOT >= 0) ? fl90::spCurDev() : nullptr) : fl90::spBufDev();
       if (spTr >= 2 && fl90::SPARSE_CALLS && spTraceBuf) {
@@ -2384,6 +2390,7 @@ static int foldMain(int argc, char** argv) {
       const unsigned confSpCalls0 = fl90::SPARSE_CALLS;
       if (wantConfSp) {
         (void)fl90::spBufDev();
+        if (fl90::spStatsEnv() > 0) (void)spsoft_perqt_detail::spStatsDev(STREAM);
         if (fl90::spReuse()) {
           (void)fl90::spSlotBase();
           for (int si = fl90::SP_CONF_SLOT_BASE; si < fl90::SP_CONF_SLOT_BASE + fl90::SP_CONF_SLOT_CNT; ++si)
