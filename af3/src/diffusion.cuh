@@ -8140,6 +8140,12 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
         int runEnd = p + 1;
         while (runEnd < pEnd && !isProtTok(runEnd)) ++runEnd;
         int leadShift = phaseShift;
+        while (leadShift >= 2 && p + 1 < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(p + 1);
+          h_tok2m[p] = m; h_tok2m[p + 1] = m;
+          ++pairs; p += 2; leadShift -= 2;
+        }
         while (leadShift > 0 && p < runEnd) {
           const int m = (int)h_m0.size();
           h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
