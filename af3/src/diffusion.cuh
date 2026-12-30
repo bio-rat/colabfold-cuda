@@ -794,6 +794,7 @@ __global__ void f32ToF16ScaleK(const float* __restrict__ src, __nv_bfloat16* __r
 inline LF_TLS bool DT_PRE_ON = false;
 inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
 inline LF_TLS bool TOMA_ACTIVE = false;
+inline LF_TLS int TOMA_PHASE = 0;   // 0 = even (f.toma2[0], shift 0), 1 = odd (f.toma2[1], shift max(1, grp/2))
 inline LF_TLS int DT_SCRATCH_N = 0;
 
 // Within-step 2:1 high-noise diffusion token merging (ToMA): contiguous same-chain standard protein pairs
@@ -1333,10 +1334,39 @@ inline int tomaBmode() {
   static const int v = getenv("AF3_TOMA_BMODE") ? atoi(getenv("AF3_TOMA_BMODE")) : 1;
   return v;
 }
+inline int tomaGroup() {
+  static const int v = getenv("AF3_TOMA_GROUP") ? std::clamp(atoi(getenv("AF3_TOMA_GROUP")), 2, 8) : 4;
+  return v;
+}
+// Opt-in ToMA 2.0 knobs (all default 0/off -> byte-exact parity with stock C361 & PR #1353):
+//   AF3_TOMA_ANCHOR_PCT=20 : pin top <=20% cross-chain interface tokens by max cross-chain TCACHE.biasHalf
+//   AF3_TOMA_STAGGER=1     : alternate even (shift=0) / odd (shift=max(1, grp/2)) merge maps across steps
+//   AF3_TOMA_NA_GUARD=1    : skip diffusion+atom ToMA on nucleic-acid complexes (also achievable via AF3_TOMA_NA_SIGMA=10000)
+inline int tomaAnchorPct() {
+  static const int v = getenv("AF3_TOMA_ANCHOR_PCT") ? std::clamp(atoi(getenv("AF3_TOMA_ANCHOR_PCT")), 0, 100) : 0;
+  return v;
+}
+inline bool tomaStaggerOn() {
+  static const bool v = getenv("AF3_TOMA_STAGGER") && atoi(getenv("AF3_TOMA_STAGGER")) != 0;
+  return v;
+}
+inline bool tomaNaGuardOn() {
+  static const bool v = getenv("AF3_TOMA_NA_GUARD") && atoi(getenv("AF3_TOMA_NA_GUARD")) != 0;
+  return v;
+}
+inline bool tomaStatsOn() {
+  static const bool v = getenv("AF3_TOMA_STATS") && atoi(getenv("AF3_TOMA_STATS")) != 0;
+  return v;
+}
+inline int tomaPhaseForStep(int step, bool staggerActive) {
+  return staggerActive ? ((step - 1) & 1) : 0;
+}
 inline bool tomaTraceOn() {
   static const bool v = getenv("AF3_TOMA_TRACE") && atoi(getenv("AF3_TOMA_TRACE")) != 0;
   return v;
 }
+extern "C" void toma2_cross_chain_scores(const void* const* biasHalfPtrs, int nblocks, int heads, int n, int stride,
+                                         const int* dAsym, float* dScores, cudaStream_t stream);
 
 struct TomaBiasPack24 {
   const half* src[24];
@@ -6868,6 +6898,11 @@ struct DiffusionFold {
   EncoderOut enc; DecoderCache dec;
   AtomTomaPlan atoma{};
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false;
+  cudaGraphExec_t tomaGraph[2] = { nullptr, nullptr };
+  const float* tomaGraphInput[2] = { nullptr, nullptr };
+  int tomaGraphNs[2] = { 0, 0 };
+  bool tomaGraphLate1A[2] = { false, false }, tomaGraphTrimLate[2] = { false, false }, tomaGraphAtoma[2] = { false, false }, tomaGraphQkWin[2] = { false, false };
+  bool eagerTomaDone[2] = { false, false };
   const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -6880,7 +6915,9 @@ struct DiffusionFold {
   int preWinWant = 0;      // (the sampler's loop: the steps one of its bodies takes)
   int preTomaSteps = 0, preTomaNm = 0;
   size_t preTomaBaseRow = 0;
-  TomaPlan toma;
+  TomaPlan toma2[2];
+  int tomaAnchors = 0, tomaAnchorPctCfg = 0, tomaChains = 0;
+  std::string tomaFallback = "none";
   const half *preWn = nullptr, *preBn = nullptr, *preWr = nullptr, *preBr = nullptr;
   const half *preCn = nullptr, *preCondT = nullptr; const uint8_t* preCond8 = nullptr;
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
@@ -6889,6 +6926,12 @@ struct DiffusionFold {
   const float *preWn8Sc = nullptr, *preCn8Sc = nullptr; float* preCn8ScWin = nullptr;
   bool preNorm16Safe = false, preRaw16Safe = false;
 };
+inline void destroyDiffusionGraphs(DiffusionFold& f) {
+  if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
+  for (int ph = 0; ph < 2; ++ph) {
+    if (f.tomaGraph[ph]) { CK(cudaGraphExecDestroy(f.tomaGraph[ph])); f.tomaGraph[ph] = nullptr; }
+  }
+}
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
 inline void dtap(const char* name, const float* d, size_t n) {
@@ -6923,6 +6966,7 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
                        M.has("oracle.stages.stages.decoder.update");
   if (needTap) return;
   const bool idMode = atom_toma::identity();
+  if (!idMode && tomaNaGuardOn() && batchHasNucleicAcid()) return;
   AtomShape shFull = atomShape();
   const int n = shFull.tokens, dense = shFull.dense, queries = shFull.queries, keys = shFull.keys;
   if (!idMode && n < atom_toma::minN()) return;
@@ -7954,12 +7998,16 @@ inline void preGFill(DiffusionFold& f, const int* dStepIdx, int s, int levels, b
   }
 }
 inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
-  f.toma = TomaPlan{};
-  if (tomaSteps <= 0 || !enabled) return false;
+  f.toma2[0] = TomaPlan{};
+  f.toma2[1] = TomaPlan{};
+  f.tomaAnchors = 0; f.tomaAnchorPctCfg = 0; f.tomaChains = 0;
+  f.tomaFallback = "none";
+  if (tomaSteps <= 0 || !enabled) { f.tomaFallback = !enabled ? "disabled" : "tomaSteps=0"; return false; }
+  if (!tomaIdentity() && tomaNaGuardOn() && batchHasNucleicAcid()) { f.tomaFallback = "na_guard"; return false; }
   const std::string Tn = "diffusion.transformer";
   const int n = f.n;
   static const int minN = getenv("AF3_TOMA_MIN_N") ? atoi(getenv("AF3_TOMA_MIN_N")) : (fp8TriHopper() ? 193 : 0);   // (8a2: faster from 182 tokens on, slower at 170 and below)
-  if (!tomaIdentity() && n < minN) return false;
+  if (!tomaIdentity() && n < minN) { f.tomaFallback = "n<minN"; return false; }
   const int C = (int)M.meta(Tn + ".channels");
   const int perToken = (int)M.meta("diffusion.perTokenChannels");
   const int heads = (int)M.meta(Tn + ".heads");
@@ -7967,22 +8015,27 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
   const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out") ||
                        M.has("oracle.stages.stages.transformer.act");
   if (!DIFF_HALF || splitTokens() || sh::DLO >= 0 || ADA_RAW || M.flag(Tn + ".noResidual") ||
-      M.flag("trunk.dialect.structuralTokens") || needTap) return false;
-  if (C != 768 || perToken != 768 || heads != 16 || D != 48) return false;
+      M.flag("trunk.dialect.structuralTokens") || needTap) { f.tomaFallback = "unsupported_mode"; return false; }
+  if (C != 768 || perToken != 768 || heads != 16 || D != 48) { f.tomaFallback = "unsupported_shape"; return false; }
   TransformerCache& tc = TCACHE;
-  if (!tc.ready || tc.pn16 != nullptr || tc.oneBlock || tc.nblocks <= 0 || (int)tc.biasHalf.size() != tc.nblocks || !tc.biasHalf[0]) return false;
+  if (!tc.ready || tc.pn16 != nullptr || tc.oneBlock || tc.nblocks <= 0 || (int)tc.biasHalf.size() != tc.nblocks || !tc.biasHalf[0]) {
+    f.tomaFallback = "tcache_ineligible";
+    return false;
+  }
 
   const bool idMode = tomaIdentity();
   const int keepEnds = tomaKeepEnds();
   const int bmode = tomaBmode();
-  const int* asymId = M.has("batch.asymId") ? M.i("batch.asymId") : nullptr;
-  if (!idMode && !asymId) return false;
+  const int grp = tomaGroup();
+  const size_t sn = (size_t)n;
+  const int* asymId = (M.has("batch.asymId") && M.len("batch.asymId") >= sn) ? M.i("batch.asymId") : nullptr;
+  if (!idMode && !asymId) { f.tomaFallback = "no_asymId"; return false; }
   const float* seqMask = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
   const size_t seqMaskLen = seqMask ? M.len("batch.seqMask") : 0;
-  const int* isLig  = M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr;
-  const int* isDna  = M.has("batch.isDna") ? M.i("batch.isDna") : nullptr;
-  const int* isRna  = M.has("batch.isRna") ? M.i("batch.isRna") : nullptr;
-  const int* isMod  = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
+  const int* isLig  = (M.has("batch.isLigand") && M.len("batch.isLigand") >= sn) ? M.i("batch.isLigand") : nullptr;
+  const int* isDna  = (M.has("batch.isDna") && M.len("batch.isDna") >= sn) ? M.i("batch.isDna") : nullptr;
+  const int* isRna  = (M.has("batch.isRna") && M.len("batch.isRna") >= sn) ? M.i("batch.isRna") : nullptr;
+  const int* isMod  = (M.has("batch.isModified") && M.len("batch.isModified") >= sn) ? M.i("batch.isModified") : nullptr;
 
   auto isLive = [&](int i) -> bool {
     return !seqMask || (size_t)i >= seqMaskLen || seqMask[i] > 0.f;
@@ -7997,54 +8050,86 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
     return true;
   };
 
-  std::vector<int> h_m0, h_m1, h_tok2m(n, -1);
-  h_m0.reserve(n); h_m1.reserve(n);
-  int pairs = 0, singles = 0;
-  int i = 0;
-  while (i < n) {
-    if (!isStdProt(i)) {
-      const int m = (int)h_m0.size();
-      h_m0.push_back(i); h_m1.push_back(-1); h_tok2m[i] = m;
-      ++singles; ++i;
-      continue;
+  // Count distinct live chains; only multichain targets pay cross-chain bias anchor scoring.
+  int nChains = 0;
+  if (asymId) {
+    std::set<int> chSet;
+    for (int ii = 0; ii < n; ++ii) if (isLive(ii)) chSet.insert(asymId[ii]);
+    nChains = (int)chSet.size();
+  }
+  f.tomaChains = nChains;
+
+  // Rung 2 cross-chain t.pair anchor pinning (opt-in via AF3_TOMA_ANCHOR_PCT, default 0=off).
+  const int anchorPct = (!idMode && asymId) ? tomaAnchorPct() : 0;
+  f.tomaAnchorPctCfg = anchorPct;
+  std::vector<uint8_t> isAnchor(n, 0u);
+  int nAnchors = 0;
+  if (anchorPct > 0 && nChains >= 2) {
+    int* dAsym = scratch<int>("toma.asym", n);
+    float* dScores = scratch<float>("toma.scores", n);
+    CK(cudaMemcpyAsync(dAsym, asymId, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    std::vector<const void*> bPtrs(tc.nblocks);
+    for (int bb = 0; bb < tc.nblocks; ++bb) bPtrs[bb] = tc.biasHalf[bb];
+    toma2_cross_chain_scores(bPtrs.data(), tc.nblocks, heads, n, tc.stride, dAsym, dScores, STREAM);
+    std::vector<float> hScores(n, -1e30f);
+    CK(cudaMemcpyAsync(hScores.data(), dScores, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    std::vector<std::pair<float, int>> cand;
+    cand.reserve(n);
+    for (int ii = 0; ii < n; ++ii) {
+      if (isStdProt(ii) && hScores[ii] > -1e20f) cand.push_back({ hScores[ii], ii });
     }
-    int segEnd = i + 1;
-    const int chain = asymId ? asymId[i] : 0;
-    while (segEnd < n && isStdProt(segEnd) && (!asymId || asymId[segEnd] == chain)) ++segEnd;
-    const int segLen = segEnd - i;
-    int p = i, pEnd = segEnd;
-    if (keepEnds && segLen >= 2) {
-      const int m = (int)h_m0.size();
-      h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
-      ++singles; ++p;
-      pEnd = segEnd - 1;
+    const int kAnc = std::min((int)cand.size(), (anchorPct * n) / 100);
+    if (kAnc > 0) {
+      std::nth_element(cand.begin(), cand.begin() + kAnc, cand.end(),
+                       [](const auto& a, const auto& b) {
+                         return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                       });
+      for (int kk = 0; kk < kAnc; ++kk) isAnchor[cand[kk].second] = 1u;
+      nAnchors = kAnc;
     }
-    static const int grp = getenv("AF3_TOMA_GROUP") ? std::clamp(atoi(getenv("AF3_TOMA_GROUP")), 2, 8) : 4;
-    static const int tomaCocc = getenv("AF3_TOMA_COCC") ? atoi(getenv("AF3_TOMA_COCC")) : 0;
-    static const bool hasTomaKeepEnv = getenv("AF3_TOMA_COCC_KEEP") != nullptr;
-    static const float tomaCoccKeep = hasTomaKeepEnv ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
-    static const float tomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
-    const bool useTomaCocc = (tomaCocc > 0 && TOMA_COCC_CTX.valid && TOMA_COCC_CTX.n == n);
-    if (!useTomaCocc) {
-      while (grp > 2 && p + grp <= pEnd) {
-        const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
-        for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
-        ++pairs; p += grp;
-      }
-      while (p + 1 < pEnd) {
+  }
+  f.tomaAnchors = nAnchors;
+
+  // Rung 1 (#1353) per-chain C^span + short-chain protection composes cleanly with Rung 2 cross-chain anchors.
+  static const int tomaCocc = getenv("AF3_TOMA_COCC") ? atoi(getenv("AF3_TOMA_COCC")) : 0;
+  static const bool hasTomaKeepEnv = getenv("AF3_TOMA_COCC_KEEP") != nullptr;
+  static const float tomaCoccKeep = hasTomaKeepEnv ? std::clamp((float)atof(getenv("AF3_TOMA_COCC_KEEP")), 0.f, 0.95f) : 0.25f;
+  static const float tomaWeakKeep = getenv("AF3_COCC_WEAK_KEEP") ? std::clamp((float)atof(getenv("AF3_COCC_WEAK_KEEP")), 0.f, 1.f) : -1.f;
+  const bool useTomaCocc = (tomaCocc > 0 && TOMA_COCC_CTX.valid && TOMA_COCC_CTX.n == n);
+  const float baseKeep = (TOMA_COCC_CTX.spanKeep >= 0.f && (TOMA_COCC_CTX.spanKeepExplicit || !hasTomaKeepEnv))
+                       ? TOMA_COCC_CTX.spanKeep : tomaCoccKeep;
+  const float effKeep = (tomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(baseKeep, tomaWeakKeep) : baseKeep;
+  auto isProtTok = [&](int idx) -> bool {
+    if (isAnchor[idx]) return true;
+    if (!useTomaCocc) return false;
+    const float pct = TOMA_COCC_CTX.chainPct[idx];
+    return pct >= 0.9999f || pct >= (1.f - effKeep);
+  };
+
+  auto buildPlan = [&](int phaseShift, const char* prefix, const char* leverName, TomaPlan& outTp, std::string& failReason) -> bool {
+    std::vector<int> h_m0, h_m1, h_tok2m(n, -1);
+    h_m0.reserve(n); h_m1.reserve(n);
+    int pairs = 0, singles = 0;
+    int i = 0;
+    while (i < n) {
+      if (!isStdProt(i)) {
         const int m = (int)h_m0.size();
-        h_m0.push_back(p); h_m1.push_back(p + 1);
-        h_tok2m[p] = m; h_tok2m[p + 1] = m;
-        ++pairs; p += 2;
+        h_m0.push_back(i); h_m1.push_back(-1); h_tok2m[i] = m;
+        ++singles; ++i;
+        continue;
       }
-    } else {
-      const float baseKeep = (TOMA_COCC_CTX.spanKeep >= 0.f && (TOMA_COCC_CTX.spanKeepExplicit || !hasTomaKeepEnv))
-                           ? TOMA_COCC_CTX.spanKeep : tomaCoccKeep;
-      const float effKeep = (tomaWeakKeep >= 0.f && TOMA_COCC_CTX.hasWeakIface) ? std::max(baseKeep, tomaWeakKeep) : baseKeep;
-      auto isProtTok = [&](int idx) -> bool {
-        const float pct = TOMA_COCC_CTX.chainPct[idx];
-        return pct >= 0.9999f || pct >= (1.f - effKeep);
-      };
+      int segEnd = i + 1;
+      const int chain = asymId ? asymId[i] : 0;
+      while (segEnd < n && isStdProt(segEnd) && (!asymId || asymId[segEnd] == chain)) ++segEnd;
+      const int segLen = segEnd - i;
+      int p = i, pEnd = segEnd;
+      if (keepEnds && segLen >= 2) {
+        const int m = (int)h_m0.size();
+        h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+        ++singles; ++p;
+        pEnd = segEnd - 1;
+      }
       while (p < pEnd) {
         if (isProtTok(p)) {
           const int m = (int)h_m0.size();
@@ -8054,6 +8139,18 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
         }
         int runEnd = p + 1;
         while (runEnd < pEnd && !isProtTok(runEnd)) ++runEnd;
+        int leadShift = phaseShift;
+        while (leadShift >= 2 && p + 1 < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(p + 1);
+          h_tok2m[p] = m; h_tok2m[p + 1] = m;
+          ++pairs; p += 2; leadShift -= 2;
+        }
+        while (leadShift > 0 && p < runEnd) {
+          const int m = (int)h_m0.size();
+          h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+          ++singles; ++p; --leadShift;
+        }
         while (grp > 2 && p + grp <= runEnd) {
           const int m = (int)h_m0.size(); h_m0.push_back(p); h_m1.push_back(p + grp - 1);
           for (int q = 0; q < grp; ++q) h_tok2m[p + q] = m;
@@ -8071,66 +8168,83 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
           ++singles; ++p;
         }
       }
+      while (p < segEnd) {
+        const int m = (int)h_m0.size();
+        h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
+        ++singles; ++p;
+      }
+      i = segEnd;
     }
-    while (p < segEnd) {
-      const int m = (int)h_m0.size();
-      h_m0.push_back(p); h_m1.push_back(-1); h_tok2m[p] = m;
-      ++singles; ++p;
+
+    const int nm = (int)h_m0.size();
+    if (nm <= 0 || (!idMode && (pairs < 4 || nm < 16))) { failReason = "too_few_pairs"; return false; }
+    const int strideM = diffusionBiasStride(nm, heads, C);
+    const size_t bElems = (size_t)heads * nm * strideM;
+    const size_t needBias = (size_t)tc.nblocks * bElems * sizeof(half);
+    if (!lever(leverName, needBias)) { failReason = "vram_lever"; return false; }
+
+    TomaPlan tp{};
+    tp.nm = nm; tp.pairs = pairs; tp.singletons = singles; tp.tomaSteps = tomaSteps;
+    tp.stride = strideM;
+    const std::string pfx(prefix);
+    tp.d_m0 = scratch<int>(pfx + "m0", nm);
+    tp.d_m1 = scratch<int>(pfx + "m1", nm);
+    tp.d_tok2m = scratch<int>(pfx + "tok2m", n);
+    CK(cudaMemcpyAsync(tp.d_m0, h_m0.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(tp.d_m1, h_m1.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(tp.d_tok2m, h_tok2m.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+
+    tp.d_mask = scratch<float>(pfx + "mask", nm);
+    tomaMergeMaskK<<<blocks(nm), 256, 0, STREAM>>>(f.seqMask, tp.d_mask, tp.d_m0, tp.d_m1, nm);
+
+    tp.biasHalf.assign(tc.nblocks, nullptr);
+    for (int b = 0; b < tc.nblocks; ++b)
+      tp.biasHalf[b] = scratch<half>(pfx + "bh." + std::to_string(b), bElems);
+    for (int b0 = 0; b0 < tc.nblocks; b0 += 24) {
+      const int nb = std::min(24, tc.nblocks - b0);
+      TomaBiasPack24 bp{};
+      for (int k = 0; k < nb; ++k) { bp.src[k] = tc.biasHalf[b0 + k]; bp.dst[k] = tp.biasHalf[b0 + k]; }
+      // Keep template BMODE matched with runtime bmode (pairs branch on bmode, groups > 2 on BMODE).
+      if (bmode == 0)
+        tomaPoolBias24K<0><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+            bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+      else if (bmode == 2)
+        tomaPoolBias24K<2><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+            bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+      else
+        tomaPoolBias24K<1><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
+            bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
     }
-    i = segEnd;
+
+    // Optional packed 8-bit bias plane for merged token count nm (reuses tok90 SW64 path at nm >= 385)
+    TransformerCache tcM{};
+    tcM.ready = true; tcM.n = nm; tcM.nblocks = tc.nblocks; tcM.heads = heads; tcM.stride = strideM;
+    tcM.biasHalf = tp.biasHalf;
+    encodeAllBias8(tcM, nm, (pfx + "b8.").c_str());
+    tp.bias8 = std::move(tcM.bias8);
+    tp.stride8 = tcM.stride8;
+    tp.ready = true;
+    outTp = std::move(tp);
+    return true;
+  };
+
+  std::string r0, r1;
+  if (!buildPlan(0, "toma.", "diff.tomaBias", f.toma2[0], r0)) {
+    f.tomaFallback = r0;
+    return false;
   }
-
-  const int nm = (int)h_m0.size();
-  if (nm <= 0 || (!idMode && (pairs < 4 || nm < 16))) return false;
-  const int strideM = diffusionBiasStride(nm, heads, C);
-  const size_t bElems = (size_t)heads * nm * strideM;
-  const size_t needBias = (size_t)tc.nblocks * bElems * sizeof(half);
-  if (!lever("diff.tomaBias", needBias)) return false;
-
-  TomaPlan tp{};
-  tp.nm = nm; tp.pairs = pairs; tp.singletons = singles; tp.tomaSteps = tomaSteps;
-  tp.stride = strideM;
-  tp.d_m0 = scratch<int>("toma.m0", nm);
-  tp.d_m1 = scratch<int>("toma.m1", nm);
-  tp.d_tok2m = scratch<int>("toma.tok2m", n);
-  CK(cudaMemcpyAsync(tp.d_m0, h_m0.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(tp.d_m1, h_m1.data(), (size_t)nm * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(tp.d_tok2m, h_tok2m.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-
-  tp.d_mask = scratch<float>("toma.mask", nm);
-  tomaMergeMaskK<<<blocks(nm), 256, 0, STREAM>>>(f.seqMask, tp.d_mask, tp.d_m0, tp.d_m1, nm);
-
-  tp.biasHalf.assign(tc.nblocks, nullptr);
-  for (int b = 0; b < tc.nblocks; ++b)
-    tp.biasHalf[b] = scratch<half>("toma.bh." + std::to_string(b), bElems);
-  for (int b0 = 0; b0 < tc.nblocks; b0 += 24) {
-    const int nb = std::min(24, tc.nblocks - b0);
-    TomaBiasPack24 bp{};
-    for (int k = 0; k < nb; ++k) { bp.src[k] = tc.biasHalf[b0 + k]; bp.dst[k] = tp.biasHalf[b0 + k]; }
-    // Keep template BMODE matched with runtime bmode (pairs branch on bmode, groups > 2 on BMODE).
-    if (bmode == 0)
-      tomaPoolBias24K<0><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
-          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
-    else if (bmode == 2)
-      tomaPoolBias24K<2><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
-          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
-    else
-      tomaPoolBias24K<1><<<dim3((unsigned)nm, (unsigned)heads, (unsigned)nb), 256, 0, STREAM>>>(
-          bp, tp.d_m0, tp.d_m1, n, tc.stride, nm, strideM, bmode);
+  if (!idMode && tomaStaggerOn()) {
+    const int shift = std::max(1, grp / 2);
+    if (!buildPlan(shift, "toma.p1.", "diff.tomaBias1", f.toma2[1], r1)) {
+      f.toma2[1] = TomaPlan{};
+      f.tomaFallback = std::string("stagger_fallback:") + r1;
+    }
   }
-
-  // Optional packed 8-bit bias plane for merged token count nm (reuses tok90 SW64 path at nm >= 385)
-  TransformerCache tcM{};
-  tcM.ready = true; tcM.n = nm; tcM.nblocks = tc.nblocks; tcM.heads = heads; tcM.stride = strideM;
-  tcM.biasHalf = tp.biasHalf;
-  encodeAllBias8(tcM, nm, "toma.b8.");
-  tp.bias8 = std::move(tcM.bias8);
-  tp.stride8 = tcM.stride8;
-  tp.ready = true;
-  f.toma = std::move(tp);
   if (tomaTraceOn()) {
-    fprintf(stderr, "[TOMA_INIT] n=%d nm=%d pairs=%d singletons=%d stride_m=%d stride8_m=%d tomaSteps=%d bmode=%d id=%d\n",
-            n, f.toma.nm, f.toma.pairs, f.toma.singletons, f.toma.stride, f.toma.stride8, tomaSteps, bmode, (int)idMode);
+    fprintf(stderr, "[TOMA_INIT] n=%d nm_even=%d nm_odd=%d stagger=%d grp=%d anchors=%d(%.1f%%) pairs=%d singletons=%d stride_m=%d stride8_m=%d tomaSteps=%d bmode=%d id=%d\n",
+            n, f.toma2[0].nm, f.toma2[1].ready ? f.toma2[1].nm : f.toma2[0].nm, (int)f.toma2[1].ready, grp,
+            nAnchors, n > 0 ? (100.0 * (double)nAnchors / (double)n) : 0.0,
+            f.toma2[0].pairs, f.toma2[0].singletons, f.toma2[0].stride, f.toma2[0].stride8, tomaSteps, bmode, (int)idMode);
   }
   return true;
 }
@@ -8199,9 +8313,10 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
     const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
-    const bool packToma = f.toma.ready && f.toma.tomaSteps > 0 && f.toma.tomaSteps < S && Cc == Cs;
-    const int tomaSteps = packToma ? f.toma.tomaSteps : 0;
-    const int tomaNm = packToma ? f.toma.nm : 0;
+    const bool packToma = f.toma2[0].ready && f.toma2[0].tomaSteps > 0 && f.toma2[0].tomaSteps < S && Cc == Cs;
+    const bool tomaStag = packToma && f.toma2[1].ready;
+    const int tomaSteps = packToma ? f.toma2[0].tomaSteps : 0;
+    const int tomaNm = packToma ? std::max(f.toma2[0].nm, tomaStag ? f.toma2[1].nm : 0) : 0;
     const size_t tomaBaseRow = (size_t)tomaSteps * tomaNm;
     const size_t gTotalRows = packToma ? (tomaBaseRow + (size_t)(S - tomaSteps) * n) : rows;
     const float* preSinglePrefix = f.preSingle;
@@ -8247,7 +8362,16 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       if (packToma) {
         // Allocate ONLY the merged prefix (~38 MB vs ~391 MB at L=1400); tail rows stay in f.preSingle in place.
         float* packed = scratch<float>("pre.singleToma", tomaBaseRow * Cc);
-        tomaMergeTokensK<<<blocks(tomaBaseRow * Cc), 256, 0, STREAM>>>(f.preSingle, packed, f.toma.d_m0, f.toma.d_m1, n, tomaNm, tomaSteps, Cc);
+        if (!tomaStag) {
+          tomaMergeTokensK<<<blocks(tomaBaseRow * Cc), 256, 0, STREAM>>>(f.preSingle, packed, f.toma2[0].d_m0, f.toma2[0].d_m1, n, tomaNm, tomaSteps, Cc);
+        } else {
+          CK(cudaMemsetAsync(packed, 0, tomaBaseRow * (size_t)Cc * sizeof(float), STREAM));
+          for (int st = 0; st < tomaSteps; ++st) {
+            const TomaPlan& tp = f.toma2[tomaPhaseForStep(st + 1, true)];
+            tomaMergeTokensK<<<blocks((size_t)tp.nm * Cc), 256, 0, STREAM>>>(
+                f.preSingle + (size_t)st * n * Cc, packed + (size_t)st * tomaNm * Cc, tp.d_m0, tp.d_m1, n, tp.nm, 1, Cc);
+          }
+        }
         preSinglePrefix = packed;
       }
       auto forEachSingleSeg = [&](auto&& fn) {
@@ -8439,7 +8563,8 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           static LF_TLS std::set<std::tuple<int, int, int, int, bool, int, bool>> ranEager;      // (rows, the two widths, K, e4m3, nMode, f16R)
           const int f16n = useWn8 ? 2 : ((f.preNorm16Safe && preGF16Active()) ? 1 : 0);
           const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
-          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win }) {
+          for (int lv : { 1, 2, std::max(1, std::min(f.preWinWant, win)), win }) {
+            if (lv > win) continue;
             preGFill(f, nullptr, std::max(1, f.preTomaSteps), lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, false);
             if (packToma)
               preGFill(f, nullptr, 0, lv, !ranEager.insert({ lv * tomaNm, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second, true);
@@ -8559,7 +8684,8 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // (...and on a Hopper card: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2
   // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
   static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
-  const bool tomaRun = TOMA_ACTIVE && f.toma.ready && DIFF_HALF && !tok && !needTap && perToken == 768;
+  const TomaPlan& tomaCur = (TOMA_PHASE != 0 && f.toma2[1].ready) ? f.toma2[1] : f.toma2[0];
+  const bool tomaRun = TOMA_ACTIVE && tomaCur.ready && DIFF_HALF && !tok && !needTap && perToken == 768;
   const bool atomaRun = ATOM_TOMA_ACTIVE && f.atoma.ready && !tok && !needTap;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   const bool sideOk = !tomaRun && !atomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
@@ -8608,10 +8734,10 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   float* tomaActM = nullptr;
   float* tomaActM0 = nullptr;
   if (tomaRun) {
-    const int nm = f.toma.nm;
+    const int nm = tomaCur.nm;
     const size_t rowsM = (size_t)nm * NS;
-    tomaActM = scratch<float>("toma.actM", rowsM * 768);
-    tomaActM0 = scratch<float>("toma.actM0", rowsM * 768);
+    tomaActM = scratch<float>("toma.actM", (size_t)n * NS * 768);
+    tomaActM0 = scratch<float>("toma.actM0", (size_t)n * NS * 768);
     const int ldnT = TCACHE.nblocks * 4 * 768, ldrT = TCACHE.nblocks * 2 * 768;
     const bool mBf16 = actBf16Eligible(nm, (int)rowsM, 768, ldrT, ldnT, false, false);
     const bool mF16  = mBf16 && TCACHE.nblocks <= 24 && actF16Eligible(nm, (int)rowsM, 768, ldrT, ldnT, false, false);
@@ -8621,18 +8747,18 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
       ENC_ACT16 = mAct16; ENC_ACT16_N = rowsM * 768; ENC_ACT16_IS_F16 = mF16;
     }
     if (mF16)
-      tomaMergeAct768K<true, true><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, mAct16, f.toma.d_m0, f.toma.d_m1, n, nm);
+      tomaMergeAct768K<true, true><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, mAct16, tomaCur.d_m0, tomaCur.d_m1, n, nm);
     else if (mBf16)
-      tomaMergeAct768K<true, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, mAct16, f.toma.d_m0, f.toma.d_m1, n, nm);
+      tomaMergeAct768K<true, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, mAct16, tomaCur.d_m0, tomaCur.d_m1, n, nm);
     else
-      tomaMergeAct768K<false, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, nullptr, f.toma.d_m0, f.toma.d_m1, n, nm);
+      tomaMergeAct768K<false, false><<<dim3((unsigned)nm, (unsigned)NS), 192, 0, STREAM>>>(act, tomaActM0, tomaActM, nullptr, tomaCur.d_m0, tomaCur.d_m1, n, nm);
     const float* condM = cond.single;
     const bool savedPre = DT_PRE_ON;
     const bool usePackedPre = savedPre && DT_PRE_GN && f.preTomaSteps > 0;
     if (!usePackedPre) {
       const int Cc = (int)M.meta("diffusion.transformer.condChannels");
-      float* cm = scratch<float>("toma.condM", (size_t)nm * Cc);
-      tomaMergeTokensK<<<blocks((size_t)nm * Cc), 256, 0, STREAM>>>(cond.single, cm, f.toma.d_m0, f.toma.d_m1, n, nm, 1, Cc);
+      float* cm = scratch<float>("toma.condM", (size_t)n * Cc);
+      tomaMergeTokensK<<<blocks((size_t)nm * Cc), 256, 0, STREAM>>>(cond.single, cm, tomaCur.d_m0, tomaCur.d_m1, n, nm, 1, Cc);
       condM = cm;
       DT_PRE_ON = false;
       dtCondOffZero();
@@ -8643,12 +8769,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     std::vector<half*> savedBiasHalf = std::move(TCACHE.biasHalf);
     std::vector<uint8_t*> savedBias8 = std::move(TCACHE.bias8);
     TCACHE.n = nm;
-    TCACHE.stride = f.toma.stride;
-    TCACHE.biasHalf = f.toma.biasHalf;
-    TCACHE.bias8 = f.toma.bias8;
-    TCACHE.stride8 = f.toma.stride8;
+    TCACHE.stride = tomaCur.stride;
+    TCACHE.biasHalf = tomaCur.biasHalf;
+    TCACHE.bias8 = tomaCur.bias8;
+    TCACHE.stride8 = tomaCur.stride8;
     DT_SCRATCH_N = n;
-    diffusionTransformer<half>(tomaActM, condM, f.toma.d_mask, nm);
+    diffusionTransformer<half>(tomaActM, condM, tomaCur.d_mask, nm);
     DT_SCRATCH_N = 0;
     TCACHE.n = savedTcN;
     TCACHE.stride = savedTcStride;
@@ -8666,7 +8792,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   if (tomaRun && !dec16) {
-    tomaUnmergeDeltaK<<<blocks(rows * perToken), 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m, n, f.toma.nm, NS, perToken);
+    tomaUnmergeDeltaK<<<blocks(rows * perToken), 256, 0, STREAM>>>(act, tomaActM, tomaActM0, tomaCur.d_tok2m, n, tomaCur.nm, NS, perToken);
   }
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
@@ -8681,15 +8807,15 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
       if (lr.pending) {
         if (lr.act16) {
           auto kln = lr.actF16 ? tomaUnmergeAddLnHalf768K<true, true, true> : tomaUnmergeAddLnHalf768K<true, true, false>;
-          kln<<<gridU, 256, 0, STREAM>>>(act, reinterpret_cast<const float*>(lr.act16), tomaActM0, f.toma.d_tok2m,
-              lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+          kln<<<gridU, 256, 0, STREAM>>>(act, reinterpret_cast<const float*>(lr.act16), tomaActM0, tomaCur.d_tok2m,
+              lr.y, lr.g, lr.ld, n, tomaCur.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
         } else {
-          tomaUnmergeAddLnHalf768K<true, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
-              lr.y, lr.g, lr.ld, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+          tomaUnmergeAddLnHalf768K<true, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, tomaCur.d_tok2m,
+              lr.y, lr.g, lr.ld, n, tomaCur.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
         }
       } else {
-        tomaUnmergeAddLnHalf768K<false, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, f.toma.d_tok2m,
-            nullptr, nullptr, 0, n, f.toma.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+        tomaUnmergeAddLnHalf768K<false, false, false><<<gridU, 256, 0, STREAM>>>(act, tomaActM, tomaActM0, tomaCur.d_tok2m,
+            nullptr, nullptr, 0, n, tomaCur.nm, NS, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
       }
     } else if (lr.pending) {
       if (lr.act16) {
@@ -8756,7 +8882,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
-    const bool tomaStep = TOMA_ACTIVE && f.toma.ready && f.preTomaSteps > 0;
+    const bool tomaStep = TOMA_ACTIVE && f.toma2[0].ready && f.preTomaSteps > 0;
     const size_t gSlot = f.preWin ? 0 : s;          // (a window: this step's level made now, into its first slot)
     if (f.preWin && f.preG) preGFill(f, nullptr, (int)s, 1, false, tomaStep);
     const size_t rowOff = f.preWin
@@ -8794,11 +8920,39 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
-  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
-  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
+  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma2[0].ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
+  const bool stagStep = tomaNow && f.toma2[1].ready;
+  const int tPh = stagStep ? (TOMA_PHASE & 1) : 0;
+  const bool baseShapeChanged = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
+  if (stagStep) {
+    if (baseShapeChanged || !f.eagerToma) { f.eagerTomaDone[0] = f.eagerTomaDone[1] = false; }
+    const bool needG = !f.tomaGraph[tPh] || positionsNoisy != f.tomaGraphInput[tPh] || NS != f.tomaGraphNs[tPh] ||
+                       late1A != f.tomaGraphLate1A[tPh] || trimLate != f.tomaGraphTrimLate[tPh] ||
+                       atomaNow != f.tomaGraphAtoma[tPh] || lfmath::DIFF_QKVG8_WIN != f.tomaGraphQkWin[tPh];
+    if (!GRAPHS || STAGES || f.calls++ == 0 || (!f.eagerTomaDone[tPh] && needG)) {
+      f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = true; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
+      f.eagerTomaDone[tPh] = true;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
+    if (needG) {
+      if (f.tomaGraph[tPh]) CK(cudaGraphExecDestroy(f.tomaGraph[tPh]));
+      cudaGraph_t g;
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseCore(f, positionsNoisy, noiseLevel);
+      CK(cudaStreamEndCapture(STREAM, &g));
+      CK(cudaGraphInstantiate(&f.tomaGraph[tPh], g, 0));
+      CK(cudaGraphDestroy(g));
+      f.tomaGraphInput[tPh] = positionsNoisy; f.tomaGraphNs[tPh] = NS; f.tomaGraphLate1A[tPh] = late1A;
+      f.tomaGraphTrimLate[tPh] = trimLate; f.tomaGraphAtoma[tPh] = atomaNow; f.tomaGraphQkWin[tPh] = lfmath::DIFF_QKVG8_WIN;
+    }
+    CK(cudaGraphLaunch(f.tomaGraph[tPh], STREAM));
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
+  const bool newShape = baseShapeChanged || tomaNow != f.eagerToma;
   const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
+    f.eagerTomaDone[0] = f.eagerTomaDone[1] = false;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (needGraph) {     // (a batch of another size or phase: its own graph)
