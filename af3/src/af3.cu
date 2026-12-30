@@ -989,8 +989,10 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::SPARSE_PASS = false;
     fl90::SPARSE_CALLS = 0; fl90::SPARSE_LM64_CALLS = 0; fl90::SPARSE_LM64_QKVG_CALLS = 0; fl90::SPARSE_PLAIN_CALLS = 0; fl90::SPARSE_DENSE_CALLS = 0;
+    fl90::SPARSE_TRUNK_PASSES = 0; fl90::SPARSE_TRUNK_TOTAL = lastPass + 1; fl90::SPARSE_TRUNK_REASON = "none";
     static const bool spModeExplicit = getenv("AF3_FL_SP_MODE") != nullptr;
-    const bool spAllowedByMode = !lfmath::allowToma() || spModeExplicit;
+    static const bool tomaWithSparse = getenv("AF3_TOMA_WITH_SPARSE") && atoi(getenv("AF3_TOMA_WITH_SPARSE")) != 0;
+    const bool spAllowedByMode = !lfmath::allowToma() || spModeExplicit || tomaWithSparse;
     if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
@@ -1503,6 +1505,15 @@ static int foldMain(int argc, char** argv) {
     lfmath::TRUNK_COARSE = false;
     fl90::TRI_KEY_PASS = false;
     fl90::SPARSE_PASS = false;
+    fl90::SPARSE_TRUNK_PASSES = spPassIdx;
+    fl90::SPARSE_TRUNK_TOTAL = lastPass + 1;
+    if (spPassIdx > 0) fl90::SPARSE_TRUNK_REASON = "active";
+    else if (!spAllowedByMode) fl90::SPARSE_TRUNK_REASON = "toma_sparse_off";
+    else if (!(fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9)) fl90::SPARSE_TRUNK_REASON = "sp_mode_off";
+    else if (!fl90::spLenOk(t.n, fp8TriHopper())) fl90::SPARSE_TRUNK_REASON = "len_out_of_range";
+    else if (trunkRedo || pvRedo || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) fl90::SPARSE_TRUNK_REASON = "pv_hacc_off";
+    else if (lastPass == 0) fl90::SPARSE_TRUNK_REASON = "recycles_0";
+    else fl90::SPARSE_TRUNK_REASON = "ineligible";
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }
@@ -1931,7 +1942,7 @@ static int foldMain(int argc, char** argv) {
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      destroyDiffusionGraphs(df);
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -2740,7 +2751,7 @@ static int foldMain(int argc, char** argv) {
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
     if (profiling) prof::stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    destroyDiffusionGraphs(df);
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
