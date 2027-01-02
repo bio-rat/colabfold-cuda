@@ -1072,7 +1072,8 @@ static int foldMain(int argc, char** argv) {
         fl90::SP_POLY_CHAINS = (int)c.size(); fl90::SP_CX16 = !fp8TriHopper() && c.size() > 1;
         if (fp8TriHopper()) fl90::SP_CXP = c.size() > 1, fl90::SP_CX = fl90::SP_CXP || (fl90::spCxEnv() > 1 && c.size() == 1 && anyLig);
       }
-      fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n, fp8TriHopper());
+      fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n, fp8TriHopper(),
+                         M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr);
       // (the covered rule needs an alignment behind it: a chain with fewer than AF3_FL_SP_COVER_ROWS own rows keeps the stock masks)
       fl90::SP_THIN_MSA = fp8TriHopper() && fl90::spCoverRowsEnv() > 0 && !msaChainsReach(t, fl90::spCoverRowsEnv());
       fl90::SP_ONE_PROTEIN = false;

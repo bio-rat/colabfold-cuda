@@ -261,7 +261,17 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
 }
 
 // Kernel 2: 2-WG Fused WGMMA-V2 true-softmax selector (256 threads = 2 independent WGs for hf=0 & hf=1 + fused Pool + Mask).
-struct SpXcTable { uint32_t cross[32]; uint32_t inter[32]; };     // (inter[t]: tiles holding a token of another chain than SOME token of t - a tile of two chains counts)
+struct SpXcTable {
+  uint32_t cross[32];
+  uint32_t inter[32];
+  uint32_t tileChains[32];
+  uint32_t polyTiles[16];
+  uint8_t  rgChain[512];
+  uint8_t  nPoly;
+  uint8_t  wppFlags;
+  uint8_t  wppPfPct;
+  uint8_t  wppMinP;
+};     // (inter[t]: tiles holding a token of another chain than SOME token of t - a tile of two chains counts)
 static thread_local SpXcTable gXcTbl = {};
 static thread_local int gXcKeep = 0;
 static thread_local int gXcActive = 0;
@@ -606,13 +616,21 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
 
   const float thr = 0.01f * (float)thrPct;
   const bool forceDense = (sBad != 0u) || (massFloor >= 1.f);
-  // (bits 8.. of xcArg, AF3_FL_SP_INTER_F: floor in pct for items whose queries lie in another chain than the row - the pairs of an interface)
+  // (bits 8..15 of xcArg, AF3_FL_SP_INTER_F: floor in pct for items whose queries lie in another chain than the row; bit 16 = WPP active)
   const int xcKeep = xcArg & 255;
-  const float interFloor = 0.01f * (float)(xcArg >> 8);
+  const float interFloor = 0.01f * (float)((xcArg >> 8) & 255);
+  const uint8_t wppFlags = ((xcArg & 0x10000) != 0) ? xcTbl.wppFlags : 0u;
+  auto calcInterQ = [&](int rg) -> uint32_t {
+    const uint8_t rc = xcTbl.rgChain[rg];
+    const bool cross = (lane < tiles) && (rc >= 31u || xcTbl.tileChains[lane] != (1u << rc));
+    return __ballot_sync(~0u, cross);
+  };
   auto pickMask = [&](float myP, uint32_t fMask, bool all, uint32_t xcMask, uint32_t interM, int start, int width, int halfId) -> uint32_t {
     const uint32_t itemQ = ((1u << width) - 1u) << start;
-    const float massFloorI = (interFloor > massFloor && (interM & itemQ & fullM) != 0u) ? interFloor : massFloor;
-    if (forceDense || all || (interFloor >= 1.f && massFloorI >= 1.f)) return fullM;
+    const uint32_t interQ = (interFloor > massFloor) ? (interM & itemQ & fullM) : 0u;
+    const bool wppBit0 = (wppFlags & 1u) != 0u;
+    const float massFloorI = (!wppBit0 && interQ != 0u) ? interFloor : massFloor;
+    if (forceDense || all || (interFloor >= 1.f && interQ != 0u)) return fullM;
     const float pSum = wsum32(myP);
     myP = (pSum > 0.f) ? (myP / pSum) : ((lane < tiles) ? (1.f / (float)tiles) : 0.f);
     uint32_t m = fMask & fullM;
@@ -659,6 +677,74 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       m |= (1u << pick);
       if (trueV > 0.f) kept += trueV;
     }
+    if (wppBit0 && interQ != 0u && m != fullM) {
+      const int qEnd = (start + width < tiles) ? (start + width) : tiles;
+      for (int q = start; q < qEnd && m != fullM; ++q) {
+        if (!((interQ >> q) & 1u)) continue;
+        float pq = (lane < tiles) ? sAcc[halfId < 0 ? 0 : halfId][q][lane] : 0.f;
+        if (halfId < 0 && nLiveHf == 2 && lane < tiles) pq += sAcc[1][q][lane];
+        const float pqSum = wsum32(pq);
+        if (!(pqSum > 0.f)) continue;
+        pq /= pqSum;
+        float kq = wsum32((((m >> lane) & 1u) != 0u) ? pq : 0.f);
+        while (kq < interFloor && m != fullM) {
+          const bool av = (lane < tiles) && (((m >> lane) & 1u) == 0u);
+          const float rq = pq * xcMul;
+          const uint32_t cu = (av && rq > 0.f) ? __float_as_uint(rq) : 0u;
+          uint32_t bu;
+          asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bu) : "r"(cu));
+          if (bu == 0u) break;
+          const uint32_t tie = __ballot_sync(~0u, av && cu == bu);
+          if (!tie) break;
+          const int pick = __ffs((int)tie) - 1;
+          m |= (1u << pick);
+          const float tv = __shfl_sync(~0u, pq, pick);
+          if (tv > 0.f) kq += tv;
+        }
+      }
+    }
+    if ((wppFlags & 2u) && xcTbl.nPoly >= 2u && m != fullM) {
+      const int nPoly = (int)xcTbl.nPoly;
+      const float minPThr = 0.01f * (float)xcTbl.wppMinP;
+      const float pfFrac = 0.01f * (float)xcTbl.wppPfPct;
+      for (int c = 0; c < nPoly && m != fullM; ++c) {
+        const uint32_t cMask = xcTbl.polyTiles[c] & fullM;
+        if (!cMask) continue;
+        const bool inC = ((cMask >> lane) & 1u) != 0u;
+        const float cP = inC ? myP : 0.f;
+        if ((m & cMask) == 0u) {
+          const uint32_t cu = (inC && myP > 0.f) ? __float_as_uint(myP) : 0u;
+          uint32_t bu;
+          asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bu) : "r"(cu));
+          const float bestV = (bu > 0u) ? __uint_as_float(bu) : 0.f;
+          if (xcTbl.wppMinP == 0u || bestV * (float)tiles >= minPThr) {
+            const int pick = (bu > 0u) ? (__ffs((int)__ballot_sync(~0u, inC && cu == bu)) - 1)
+                                       : (__ffs((int)cMask) - 1);
+            m |= (1u << pick);
+          }
+        }
+        if (xcTbl.wppPfPct > 0u) {
+          const float cSum = wsum32(cP);
+          if (cSum >= 0.015f) {
+            float cKept = wsum32((((m & cMask) >> lane) & 1u) ? myP : 0.f);
+            const float cTarget = pfFrac * cSum;
+            while (cKept < cTarget && (m & cMask) != cMask) {
+              const bool avC = inC && (((m >> lane) & 1u) == 0u);
+              const uint32_t cu = (avC && myP > 0.f) ? __float_as_uint(myP) : 0u;
+              uint32_t bu;
+              asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bu) : "r"(cu));
+              if (bu == 0u) break;
+              const uint32_t tie = __ballot_sync(~0u, avC && cu == bu);
+              if (!tie) break;
+              const int pick = __ffs((int)tie) - 1;
+              m |= (1u << pick);
+              const float tv = __shfl_sync(~0u, myP, pick);
+              if (tv > 0.f) cKept += tv;
+            }
+          }
+        }
+      }
+    }
     if (__popc(m) < 3 && !(allowTwo && __popc(m) == 2 && !(m & physicalLast)))
       m = (m | 7u) & fullM;
     return m & fullM;
@@ -691,49 +777,60 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       if (tlI * (float)tiles >= 0.5f * thr) fBase |= (1u << (tiles - 1));
     }
 
-    if (isP8) {
+    const int nSub = isP8 ? 1 : nLiveHf;
+    for (int sub = 0; sub < nSub; ++sub) {
+      const int halfId = isP8 ? -1 : sub;
       float myP = 0.f;
       if (lane < tiles) {
-        for (int hf = 0; hf < nLiveHf; ++hf)
+        if (isP8) {
+          for (int hf = 0; hf < nLiveHf; ++hf)
+            for (int q = qt0; q < qt0 + nq && q < tiles; ++q)
+              myP += sAcc[hf][q][lane];
+        } else {
           for (int q = qt0; q < qt0 + nq && q < tiles; ++q)
-            myP += sAcc[hf][q][lane];
+            myP += sAcc[sub][q][lane];
+        }
       }
       uint32_t fMask = fBase;
       if (spDiag & 2) {
-        const int rt0 = (8 * g8) >> 6;
-        if (rt0 < tiles) fMask |= (1u << rt0);
-        if (spDiag & 8) { if (rt0 > 0) fMask |= (1u << (rt0 - 1)); if (rt0 + 1 < tiles) fMask |= (1u << (rt0 + 1)); }
-        if (8 * g8 + 4 < N) {
-          const int rt1 = (8 * g8 + 4) >> 6;
-          if (rt1 < tiles) fMask |= (1u << rt1);
-          if (spDiag & 8) { if (rt1 > 0) fMask |= (1u << (rt1 - 1)); if (rt1 + 1 < tiles) fMask |= (1u << (rt1 + 1)); }
-        }
-      }
-      const uint32_t xcM = (xcArg > 0) ? (xcTbl.cross[(8 * g8) >> 6] | ((8 * g8 + 4 < N) ? xcTbl.cross[(8 * g8 + 4) >> 6] : 0u)) : 0u;
-      const uint32_t m = pickMask(myP, fMask, all, xcM, (xcArg > 255) ? (xcTbl.inter[(8 * g8) >> 6] | ((8 * g8 + 4 < N) ? xcTbl.inter[(8 * g8 + 4) >> 6] : 0u)) : 0u, qt0, nq, -1);
-      if (lane == 0) {
-        for (int hf = 0; hf < nLiveHf; ++hf) {
-          uint32_t* dst = itemMaskG + ((2 * g8 + hf) * H + h) * 32;
-          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
-        }
-      }
-    } else {
-      for (int hf = 0; hf < nLiveHf; ++hf) {
-        const int rg = 2 * g8 + hf;
-        float myP = 0.f;
-        if (lane < tiles) {
-          for (int q = qt0; q < qt0 + nq && q < tiles; ++q) myP += sAcc[hf][q][lane];
-        }
-        uint32_t fMask = fBase;
-        if (spDiag & 2) {
-          const int rt = (rg * 4) >> 6;
+        if (isP8) {
+          const int rt0 = (8 * g8) >> 6;
+          if (rt0 < tiles) fMask |= (1u << rt0);
+          if (spDiag & 8) { if (rt0 > 0) fMask |= (1u << (rt0 - 1)); if (rt0 + 1 < tiles) fMask |= (1u << (rt0 + 1)); }
+          if (8 * g8 + 4 < N) {
+            const int rt1 = (8 * g8 + 4) >> 6;
+            if (rt1 < tiles) fMask |= (1u << rt1);
+            if (spDiag & 8) { if (rt1 > 0) fMask |= (1u << (rt1 - 1)); if (rt1 + 1 < tiles) fMask |= (1u << (rt1 + 1)); }
+          }
+        } else {
+          const int rt = ((2 * g8 + sub) * 4) >> 6;
           if (rt < tiles) fMask |= (1u << rt);
           if (spDiag & 8) { if (rt > 0) fMask |= (1u << (rt - 1)); if (rt + 1 < tiles) fMask |= (1u << (rt + 1)); }
         }
-        const uint32_t xcM = (xcArg > 0) ? xcTbl.cross[(rg * 4) >> 6] : 0u;
-        const uint32_t m = pickMask(myP, fMask, all, xcM, (xcArg > 255) ? xcTbl.inter[(rg * 4) >> 6] : 0u, qt0, nq, hf);
-        if (lane == 0) {
-          uint32_t* dst = itemMaskG + (rg * H + h) * 32;
+      }
+      uint32_t xcM = 0u, interM = 0u;
+      if (xcKeep > 0) {
+        xcM = isP8 ? (xcTbl.cross[(8 * g8) >> 6] | ((8 * g8 + 4 < N) ? xcTbl.cross[(8 * g8 + 4) >> 6] : 0u))
+                   : xcTbl.cross[((2 * g8 + sub) * 4) >> 6];
+      }
+      if (interFloor > 0.f) {
+        if (wppFlags & 1u) {
+          interM = isP8 ? (calcInterQ(2 * g8) | ((nLiveHf == 2) ? calcInterQ(2 * g8 + 1) : 0u))
+                        : calcInterQ(2 * g8 + sub);
+        } else {
+          interM = isP8 ? (xcTbl.inter[(8 * g8) >> 6] | ((8 * g8 + 4 < N) ? xcTbl.inter[(8 * g8 + 4) >> 6] : 0u))
+                        : xcTbl.inter[((2 * g8 + sub) * 4) >> 6];
+        }
+      }
+      const uint32_t m = pickMask(myP, fMask, all, xcM, interM, qt0, nq, halfId);
+      if (lane == 0) {
+        if (isP8) {
+          for (int hf = 0; hf < nLiveHf; ++hf) {
+            uint32_t* dst = itemMaskG + ((2 * g8 + hf) * H + h) * 32;
+            for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
+          }
+        } else {
+          uint32_t* dst = itemMaskG + ((2 * g8 + sub) * H + h) * 32;
           for (int q = qt0; q < qt0 + nq && q < tiles; ++q) dst[q] = m;
         }
       }
@@ -795,6 +892,19 @@ struct SoftWgState {
 }  // namespace spsw
 
 extern "C" void spSoftSetInterMasks(const uint32_t* m) { for (int i = 0; i < 32; ++i) spsw::gXcTbl.inter[i] = m[i]; }
+extern "C" void spSoftSetWppTable(
+    const uint32_t* tileChains, const uint32_t* polyTiles, int nPoly,
+    const uint8_t* rgChain, int nRg, uint8_t wppFlags, uint8_t wppPfPct, uint8_t wppMinP) {
+  for (int i = 0; i < 32; ++i) spsw::gXcTbl.tileChains[i] = tileChains ? tileChains[i] : 0u;
+  const int np = (polyTiles && nPoly > 0) ? (nPoly < 16 ? nPoly : 16) : 0;
+  for (int i = 0; i < 16; ++i) spsw::gXcTbl.polyTiles[i] = (i < np) ? polyTiles[i] : 0u;
+  const int nr = (rgChain && nRg > 0) ? (nRg < 512 ? nRg : 512) : 0;
+  for (int i = 0; i < 512; ++i) spsw::gXcTbl.rgChain[i] = (i < nr) ? rgChain[i] : 0xFFu;
+  spsw::gXcTbl.nPoly = (uint8_t)np;
+  spsw::gXcTbl.wppFlags = wppFlags;
+  spsw::gXcTbl.wppPfPct = wppPfPct;
+  spsw::gXcTbl.wppMinP = wppMinP;
+}
 extern "C" void spSoftSetXcMasks(const uint32_t* crossMasks, int xcKeep) {
   if (crossMasks) {
     for (int i = 0; i < 32; ++i) spsw::gXcTbl.cross[i] = crossMasks[i];

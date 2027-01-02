@@ -92,6 +92,11 @@ inline LF_TLS bool SP_CX16 = false;         // the 16-bit counterpart, two or mo
 inline int spCxEnv() { static const int v = getenv("AF3_FL_SP_CX") ? atoi(getenv("AF3_FL_SP_CX")) : 1; return v; }
 inline int spCxLoEnv() { static const int v = getenv("AF3_FL_SP_CX_LO") ? std::min(999, std::max(0, atoi(getenv("AF3_FL_SP_CX_LO")))) : 2; return v; }
 inline int spInterFloorEnv() { static const int v = getenv("AF3_FL_SP_INTER_F") ? std::min(100, std::max(0, atoi(getenv("AF3_FL_SP_INTER_F")))) : 90; return v; }
+// 8-bit multi-chain --spatt weaker-partner protection (default WPP=15, PF=60; rollback AF3_FL_SP_WPP=0):
+//   bit 0: exact per-rg4 cross-chain query floor; bit 1: per-polymer-chain coverage + PF% mass floor;
+//   bit 2: full-row/key protection for chains without a full 64-token tile; bit 3: extend CX protection to MSA slots + XC boost.
+inline int spWppEnv()   { static const int v = getenv("AF3_FL_SP_WPP")    ? std::min(15, std::max(0, atoi(getenv("AF3_FL_SP_WPP"))))    : 15; return v; }
+inline int spWppPfEnv() { static const int v = getenv("AF3_FL_SP_WPP_PF") ? std::min(100, std::max(0, atoi(getenv("AF3_FL_SP_WPP_PF")))) : 60; return v; }
 inline int spFloorEnv(bool is8, int n) { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : -1; return v >= 0 ? v : SP_CX ? 70 : (is8 && !sp8_600On(n) ? 65 : 70); }
 inline int spThrEnv(bool is8, int n) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : SP_CX ? 60 : (is8 ? (sp8_600On(n) ? 75 : 95) : 60); }
 inline int spPoolEnv() { static const int v = getenv("AF3_FL_SP_POOL") ? atoi(getenv("AF3_FL_SP_POOL")) : 50; return v; }
@@ -266,30 +271,55 @@ inline uint32_t* spBufDev() {
 extern "C" __attribute__((weak)) void spSoftSetXcMasks(const uint32_t* crossMasks, int xcKeep);
 extern "C" __attribute__((weak)) void spSoftSetXcActive(int xcKeep);
 extern "C" __attribute__((weak)) void spSoftSetInterMasks(const uint32_t* m);
+extern "C" __attribute__((weak)) void spSoftSetWppTable(
+    const uint32_t* tileChains, const uint32_t* polyTiles, int nPoly,
+    const uint8_t* rgChain, int nRg, uint8_t wppFlags, uint8_t wppPfPct, uint8_t wppMinP);
 inline int spXcEnv()       { static const int v = getenv("AF3_FL_SP_XC") ? atoi(getenv("AF3_FL_SP_XC")) : 2; return v; }
 inline int spShortEnv()    { static const int v = getenv("AF3_FL_SP_SHORT") ? atoi(getenv("AF3_FL_SP_SHORT")) : 128; return v; }
 inline int spShortLvlEnv() { static const int v = getenv("AF3_FL_SP_SHORT_LVL") ? atoi(getenv("AF3_FL_SP_SHORT_LVL")) : 2; return v; }
 inline LF_TLS uint32_t SP_SHORT_TILES = 0u;
+inline LF_TLS uint32_t SP_NOFULL_TILES = 0u;
 inline int spLate8Env();
 inline int spLate8MinNEnv();
 inline LF_TLS int SP_TWO_CHAINS = 0;
 inline LF_TLS bool SP_THIN_MSA = false;     // some chain has too few alignment rows of its own (af3.cu, once a fold)
 inline LF_TLS bool SP_ONE_PROTEIN = false;  // the job is one protein chain and nothing else (af3.cu, once a fold)
 inline int spCoverRowsEnv() { static const int v = getenv("AF3_FL_SP_COVER_ROWS") ? atoi(getenv("AF3_FL_SP_COVER_ROWS")) : 256; return v; }
-inline void spShortTiles(const int* asym, int n, bool is8 = false) {
+inline void spShortTiles(const int* asym, int n, bool is8 = false, const int* isLig = nullptr) {
   SP_TWO_CHAINS = 0;
   if (is8 && asym && n > 0 && n <= 2048)     // (0 = unknown or not counted: the covered rule stays off)
     SP_TWO_CHAINS = (int)std::set<int>(asym, asym+n).size();
   SP_SHORT_TILES = 0u;
-  uint32_t cross[32] = {}, inter[32] = {};
-  const int xc = (is8 && spLate8Env() == 3 && n >= spLate8MinNEnv() && spXcEnv() > 0 && asym && n > 0 && n <= 2048) ? spXcEnv() : (is8 && SP_CXP && spInterFloorEnv() > 0 && asym && n > 0 && n <= 2048) ? 1 : 0;
+  SP_NOFULL_TILES = 0u;
+  uint32_t cross[32] = {}, inter[32] = {}, tileChains[32] = {}, polyTiles[16] = {};
+  uint8_t rgChain[512];
+  for (int i = 0; i < 512; ++i) rgChain[i] = 0xFFu;
+  int nPoly = 0;
+  const bool wppComplex = is8 && SP_CXP;
+  const bool wantWppTbl = wppComplex && spWppEnv() > 0 && asym && n > 0 && n <= 2048;
+  const int xc = (is8 && spLate8Env() == 3 && n >= spLate8MinNEnv() && spXcEnv() > 0 && asym && n > 0 && n <= 2048) ? spXcEnv()
+               : (wantWppTbl && (spWppEnv() & 8) && spXcEnv() > 0) ? spXcEnv()
+               : (is8 && SP_CXP && (spInterFloorEnv() > 0 || spWppEnv() > 0) && asym && n > 0 && n <= 2048) ? 1 : 0;
   if (asym && n > 0 && n <= 2048) {
+    const int tiles = (n + 63) >> 6;
     if (spShortEnv() > 0) {
       std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
       for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
     }
+    {
+      std::set<int> hasFull;
+      for (int t = 0; t < tiles; ++t) {
+        const int t0 = t * 64, t1 = t0 + 64;
+        if (t1 <= n) {
+          const int c0 = asym[t0];
+          bool pure = true;
+          for (int i = t0 + 1; i < t1; ++i) if (asym[i] != c0) { pure = false; break; }
+          if (pure) hasFull.insert(c0);
+        }
+      }
+      for (int i = 0; i < n; ++i) if (hasFull.find(asym[i]) == hasFull.end()) SP_NOFULL_TILES |= 1u << (i >> 6);
+    }
     if (xc > 0) {
-      const int tiles = (n + 63) >> 6;
       for (int t = 0; t < tiles; ++t) {
         uint32_t m = 0u;
         const int t0 = t * 64, t1 = (t0 + 64 < n) ? (t0 + 64) : n;
@@ -314,9 +344,50 @@ inline void spShortTiles(const int* asym, int n, bool is8 = false) {
         }
       }
     }
+    if (wantWppTbl) {
+      std::map<int, int> cidMap;
+      int nextCid = 0;
+      auto getCid = [&](int a) -> int {
+        auto it = cidMap.find(a);
+        if (it != cidMap.end()) return it->second;
+        const int cid = (nextCid < 31) ? nextCid++ : 31;
+        cidMap[a] = cid;
+        return cid;
+      };
+      for (int i = 0; i < n; ++i) {
+        const int cid = getCid(asym[i]);
+        tileChains[i >> 6] |= (1u << cid);
+      }
+      const int nRg = (n + 3) >> 2;
+      for (int rg = 0; rg < nRg; ++rg) {
+        const int r0 = rg * 4, r1 = (r0 + 4 < n) ? (r0 + 4) : n;
+        const int c0 = cidMap[asym[r0]];
+        bool same = (c0 < 31);
+        for (int i = r0 + 1; i < r1 && same; ++i) if (cidMap[asym[i]] != c0) same = false;
+        rgChain[rg] = same ? (uint8_t)c0 : 0xFFu;
+      }
+      std::map<int, int> polyIdx;
+      for (int i = 0; i < n; ++i) {
+        if (isLig && isLig[i] != 0) continue;
+        const int a = asym[i];
+        auto it = polyIdx.find(a);
+        int pid = -1;
+        if (it != polyIdx.end()) pid = it->second;
+        else if (nPoly < 16) { pid = nPoly++; polyIdx[a] = pid; }
+        if (pid >= 0) polyTiles[pid] |= (1u << (i >> 6));
+      }
+    }
   }
   if (spSoftSetXcMasks) spSoftSetXcMasks(cross, xc);
   if (spSoftSetInterMasks) spSoftSetInterMasks(inter);
+  if (spSoftSetWppTable) {
+    if (wantWppTbl) {
+      spSoftSetWppTable(tileChains, polyTiles, nPoly, rgChain, (n + 3) >> 2,
+                        (uint8_t)(spWppEnv() & 0xFF), (uint8_t)spWppPfEnv(), 0u);
+    } else {
+      spSoftSetWppTable(nullptr, nullptr, 0, nullptr, 0, 0u, 0u, 0u);
+    }
+  }
   if (spSoftSetXcActive) spSoftSetXcActive(0);
 }
 // Block-adaptive & Reverse-2D (b,r) dynamic TriAttn sparsity for 16-bit Pairformer trunk slots 0..95 (default 3; requires --spatt; rollback AF3_FL_SP_LATE16=0;
@@ -396,6 +467,8 @@ inline uint32_t* spSlotBase() {
 inline uint32_t* spCurDev() { return (spReuse() && SP_SLOT >= 0) ? (spSlotBase() + (size_t)SP_SLOT * SP_SLOT_WORDS) : spBufDev(); }
 inline LF_TLS bool SP_LIST_RESET = false;      // (the lists of the fold before are void: splist below)
 inline void spFoldReset() {
+  SP_SHORT_TILES = 0u;
+  SP_NOFULL_TILES = 0u;
 #if LF_FL_SP_DYN
   spDynPrepare();
 #endif
@@ -3770,8 +3843,16 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.qBias = spSoftEnv() ? spSmpDev() : nullptr;     // (#1247)
   psSel.tailHA = spKEnv();
   const bool isConfSlot = GATE_OUT.spKey >= SP_CONF_SLOT_BASE && GATE_OUT.spKey < SP_CONF_SLOT_BASE + SP_CONF_SLOT_CNT;
+  const bool wppActive = is8 && SP_CXP && !isConfSlot && spWppEnv() > 0;
+  const bool wppMsaOn = wppActive && ((spWppEnv() & 8) != 0);
+  const bool isTrunkSlotSel = GATE_OUT.spKey >= 0 && (wppMsaOn ? !isConfSlot : (GATE_OUT.spKey < SP_CONF_SLOT_BASE));
   psSel.tailHB = ((!spDiagSetEnv() && isConfSlot && spModeEnv() == 2) ? 3 : ((spDiagEnv() | ((!isConfSlot && (spOwnEnv() & (is8 ? 1 : 2))) ? 2 : 0)) & ~96)) | ((!is8 && spTailEnv() > 0) ? (spTailEnv() >= 2 ? 96 : 32) : 0);     // (#1270)
-  psSel.tailP = (int)SP_SHORT_TILES; psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_SHORT_TILES : 0;     // (#1245)
+  if (wppActive && (spWppEnv() & 4)) {
+    psSel.tailP = (int)(SP_SHORT_TILES | SP_NOFULL_TILES);
+    psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_NOFULL_TILES : 0;
+  } else {
+    psSel.tailP = (int)SP_SHORT_TILES; psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_SHORT_TILES : 0;     // (#1245)
+  }
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;
   // (#1269) two staggered rows in the last selection pass of the pairformer slots (and pass 1 rem==2 under 16-bit Reverse-2D)
@@ -3781,7 +3862,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
                           GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
                           spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
   const bool spLast2 = (spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 &&
-                        GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
+                        isTrunkSlotSel &&
                         spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0) || spEarlyNr2;
   const bool spLastStag = spLast2 && spStagEnv() > 0;
   int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8, pIn.n);
@@ -3886,8 +3967,11 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
-      const int spXcUse = (is8 && spLate8Env() == 3 && pIn.n >= spLate8MinNEnv() && !isConfSlot && spXcEnv() > 0) ? spXcEnv() : 0;
-      const int spXcArg = spXcUse | ((is8 && SP_CXP && !isConfSlot && GATE_OUT.spKey < SP_CONF_SLOT_BASE) ? spInterFloorEnv() << 8 : 0);
+      const int spXcUse = ((is8 && spLate8Env() == 3 && pIn.n >= spLate8MinNEnv() && !isConfSlot && spXcEnv() > 0) ||
+                           (wppMsaOn && spXcEnv() > 0)) ? spXcEnv() : 0;
+      const bool wppSlotOn = wppActive && isTrunkSlotSel;
+      const int spInterUse = (is8 && SP_CXP && !isConfSlot && isTrunkSlotSel) ? spInterFloorEnv() : 0;
+      const int spXcArg = spXcUse | (spInterUse << 8) | (wppSlotOn ? 0x10000 : 0);
       if (spSoftSetXcActive) spSoftSetXcActive(spXcArg);
       int wgDiag = psSel.tailHB, wgMin = psSel.tailHA, wgThr = spThrUse, wgFloor = spFloorUse;
       if (is8 && spReuse() && SPARSE_SELECT_PASS && SP_SLOT == GATE_OUT.spKey)
